@@ -1342,7 +1342,7 @@ def install_library_tool(
                 first_err = (proc.stderr.strip() or proc.stdout.strip() or "git clone error").splitlines()[0]
                 return False, "", f"git: {first_err}", raw
             msg = f"Git deposu kuruldu: {dest_dir}" if is_tr else f"Cloned repository to {dest_dir}"
-            return True, tool.version, msg, raw
+            return True, (tool.latest_version or tool.version), msg, raw
 
         return update_single_tool(tool, active_skills, install_if_missing=True, lang=lang)
     except subprocess.TimeoutExpired:

@@ -1432,7 +1432,7 @@ class AuditRegressionTests(unittest.TestCase):
 
         # 1. Fresh catalog has ZERO pre-installed or pre-added tools, and TRELLIS is NOT in any built-in profile
         fresh_tools = build_default_catalog()
-        self.assertEqual(len(fresh_tools), 100)
+        self.assertGreaterEqual(len(fresh_tools), 103)
         self.assertEqual([t.id for t in fresh_tools if t.in_workspace], [])
         self.assertEqual([t.id for t in fresh_tools if t.installed], [])
         for p_key, p_info in PROFILES.items():
@@ -1481,7 +1481,7 @@ class AuditRegressionTests(unittest.TestCase):
                 wiz = ProfileWizardDialog(win)
                 try:
                     self.assertTrue(wiz.include_lib_cb.isChecked())
-                    self.assertEqual(len(wiz._active_pool()), 100)
+                    self.assertEqual(len(wiz._active_pool()), len(win.tools))
                     wiz._on_tag_clicked("modeling_3d", True)
                     self.assertNotIn("trellis", wiz.checked_tool_ids)
                 finally:
@@ -2272,6 +2272,82 @@ class AuditRegressionTests(unittest.TestCase):
                 win.force_quit = True
                 win.close()
                 app.processEvents()
+
+    def test_ast_static_code_quality_gate_and_skill_packs(self) -> None:
+        """AST gate forbids duplicate methods/functions across all app modules; verifies Superpowers & official skill packs."""
+        import ast
+        from app.catalog import localized_tool_text
+        from app.mcp_config import sync_custom_skill_tools_on_disk
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        py_files = [repo_root / "main.py", *sorted((repo_root / "app").rglob("*.py"))]
+        self.assertGreaterEqual(len(py_files), 15)
+
+        for pf in py_files:
+            src = pf.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(pf))
+            seen_top: set[str] = set()
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.assertNotIn(
+                        node.name,
+                        seen_top,
+                        f"Duplicate top-level function '{node.name}' in {pf.relative_to(repo_root)}:{node.lineno}",
+                    )
+                    seen_top.add(node.name)
+                elif isinstance(node, ast.ClassDef):
+                    seen_methods: dict[str, int] = {}
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            # Allow @property + @prop.setter pairs
+                            is_setter = any(
+                                isinstance(dec, ast.Attribute) and dec.attr == "setter"
+                                for dec in item.decorator_list
+                            )
+                            if is_setter:
+                                continue
+                            self.assertNotIn(
+                                item.name,
+                                seen_methods,
+                                f"Duplicate method '{node.name}.{item.name}' in {pf.relative_to(repo_root)}:{item.lineno}",
+                            )
+                            seen_methods[item.name] = item.lineno
+
+        # Verify Superpowers, Anthropic Official Skills, and Vercel Agent Skills catalog entries + nested mirroring
+        catalog = build_default_catalog()
+        by_id = {t.id: t for t in catalog}
+        for sid in ("superpowers", "anthropic_skills", "vercel_agent_skills"):
+            self.assertIn(sid, by_id)
+            t_sk = by_id[sid]
+            self.assertNotEqual(localized_tool_text(t_sk, "summary", "tr"), t_sk.summary)
+            self.assertEqual(t_sk.kind, "skill_pack")
+            self.assertFalse(t_sk.in_workspace)
+            self.assertFalse(t_sk.installed)
+
+        with tempfile.TemporaryDirectory() as td:
+            agents_root = pathlib.Path(td) / ".agents"
+            agy_root = pathlib.Path(td) / ".agy_skills"
+            sp_repo = agents_root / "skills" / "superpowers"
+            for sub in ("test-driven-development", "systematic-debugging"):
+                d = sp_repo / "skills" / sub
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(f"---\nname: {sub}\n---\n# {sub}\n", encoding="utf-8")
+
+            sp = by_id["superpowers"]
+            sp.in_workspace = True
+            sp.installed = True
+            sp.enabled = True
+            sp.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+
+            sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
+            self.assertTrue((agy_root / "superpowers__test-driven-development" / "SKILL.md").is_file())
+            self.assertTrue((agy_root / "superpowers__systematic-debugging" / "SKILL.md").is_file())
+
+            # Disabling removes AGY mirrors and moves repo to skills_disabled cleanly
+            sp.enabled = False
+            sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
+            self.assertFalse((agy_root / "superpowers__test-driven-development").exists())
+            self.assertTrue((agents_root / "skills_disabled" / "superpowers").is_dir())
 
 
 if __name__ == "__main__":

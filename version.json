@@ -1,5 +1,5 @@
 {
-  "version": "1.7.4",
+  "version": "1.7.5",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.7.4 hotfix: fixes Start Tools button staying disabled on startup (MainWindow.__init__ startup timers were inadvertently split in v1.7.2) and adds try/finally protection plus a Qt event-loop startup regression test."
+  "changelog": "v1.7.5 release: adds Superpowers (15 engineering skills), Anthropic Official Skills (20 skills), and Vercel Agent Skills (9 skills) to the Plugins library, adds repo engineering discipline rules (AGENTS.md), AST static quality gate forbidding duplicate methods/functions, and enforces full regression tests inside GitHub Actions before publishing releases."
 }

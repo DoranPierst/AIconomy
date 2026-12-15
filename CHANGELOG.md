@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.5] - 2026-12-15
+
+Disciplined engineering skill packs in the Plugins library and mandatory CI/AST quality gates.
+
+- **Official Engineering Skill Packs Added to Library (`app/catalog.py`):**
+  - **Superpowers (`obra/superpowers`, v7.1.0):** 15 disciplined engineering workflow skills (`brainstorming`, `writing-plans`, `executing-plans`, `test-driven-development`, `systematic-debugging`, `verification-before-completion`, `requesting-code-review`, `receiving-code-review`, `git-worktrees`, parallel subagents).
+  - **Anthropic Official Skills (`anthropics/skills`):** 20 official Anthropic agent skills (`frontend-design`, `webapp-testing`, `mcp-builder`, `skill-creator`, `pdf`/`docx`/`pptx`/`xlsx`, `doc-coauthoring`).
+  - **Vercel Agent Skills (`vercel-labs/agent-skills`):** 9 official React, Next.js, web design, and optimization engineering skills.
+- **Mandatory AST & CI Release Quality Gate (`.github/workflows/release.yml`, `tests/test_audit_regressions.py`, `AGENTS.md`):** Added `test_ast_static_code_quality_gate_and_skill_packs` validating every `.py` module for duplicate methods/functions/syntax errors, added repo-level engineering rules in `AGENTS.md`, and wired the full regression suite into GitHub Actions so no broken build can ever be released.
+
 ## [1.7.4] - 2026-12-15
 
 Critical hotfix resolving the disabled **Start Tools** button on startup introduced in `v1.7.2`.
