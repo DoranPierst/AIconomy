@@ -2245,6 +2245,34 @@ class AuditRegressionTests(unittest.TestCase):
                     self.assertNotIn(bad_k, passed_env)
                 self.assertNotIn("_MEI999", passed_env.get("PATH", ""))
 
+        # 5. MainWindow startup event-loop MUST initialize tick_timer and transition probing -> stopped (Start Tools enabled!)
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+        from app.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            win = MainWindow(data_dir=pathlib.Path(td), sync_live_environment=False)
+            try:
+                self.assertTrue(hasattr(win, "tick_timer"), "MainWindow.__init__ must create tick_timer!")
+                # Enable one tool so Start Tools button becomes enabled once probing completes
+                c7_w = next(t for t in win.tools if t.id == "context7")
+                c7_w.in_workspace = True
+                c7_w.installed = True
+                c7_w.enabled = True
+                import time as _t
+
+                deadline = _t.monotonic() + 4.0
+                while _t.monotonic() < deadline and win._runtime_state == "probing":
+                    app.processEvents()
+                    _t.sleep(0.05)
+                self.assertEqual(win._runtime_state, "stopped")
+                self.assertTrue(win.btn_runtime.isEnabled())
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

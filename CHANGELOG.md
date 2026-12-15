@@ -2,6 +2,12 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.4] - 2026-12-15
+
+Critical hotfix resolving the disabled **Start Tools** button on startup introduced in `v1.7.2`.
+
+- **Startup Probe & Timers Restored (`app/ui/main_window.py`):** Fixed an accidental method insertion inside `MainWindow.__init__` that detached `self.tick_timer`, `_run_initial_runtime_probe()`, `_run_env_readiness_scan()`, and startup update checks, leaving the runtime state stuck in `"probing"` (`Start Tools` disabled). Wrapped `_run_initial_runtime_probe`'s background worker in `try/finally` so the UI can never deadlock in `"probing"`, and added an end-to-end Qt event-loop startup regression test.
+
 ## [1.7.3] - 2026-12-15
 
 Hotfix release resolving the PyInstaller `Failed to load Python DLL` error on Windows during in-app self-update relaunch.

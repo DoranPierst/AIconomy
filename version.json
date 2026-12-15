@@ -1,5 +1,5 @@
 {
-  "version": "1.7.3",
+  "version": "1.7.4",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.7.3 patch: fixes PyInstaller 'Failed to load Python DLL (_MEI.../python312.dll)' error during in-app self-update relaunch by scrubbing all _MEI* and _PYI_* environment variables and waiting for bootloader cleanup."
+  "changelog": "v1.7.4 hotfix: fixes Start Tools button staying disabled on startup (MainWindow.__init__ startup timers were inadvertently split in v1.7.2) and adds try/finally protection plus a Qt event-loop startup regression test."
 }
