@@ -1,5 +1,5 @@
 {
-  "version": "1.7.2",
+  "version": "1.7.3",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.7.2 patch: permanent Unity MCP auto-reconnect & live startup preservation, plus comprehensive on-disk/registry version checking across all 100+ npm/PyPI/GitHub tools and automatic Blender mcp-for-blender addon protocol sync."
+  "changelog": "v1.7.3 patch: fixes PyInstaller 'Failed to load Python DLL (_MEI.../python312.dll)' error during in-app self-update relaunch by scrubbing all _MEI* and _PYI_* environment variables and waiting for bootloader cleanup."
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.3] - 2026-12-15
+
+Hotfix release resolving the PyInstaller `Failed to load Python DLL` error on Windows during in-app self-update relaunch.
+
+- **Clean Self-Update Relaunch Environment (`app/updater.py`, `app/host_apps.py`):** Switched the frozen and source update relaunchers from raw `os.environ.copy()` to `clean_desktop_launch_env()`, stripping all `_MEI*` / `_PYI_*` PyInstaller variables (including `_PYI_APPLICATION_HOME_DIR` and `_PYI_PARENT_PROCESS_LEVEL`) and `_MEI` `PATH` entries in both Python and PowerShell before `Start-Process`, with a 400ms bootloader cleanup grace delay so newly updated `AIconomy.exe` instances always extract a fresh runtime cleanly.
+
 ## [1.7.2] - 2026-12-15
 
 Patch release eliminating false `0 sessions` Unity MCP warnings and fixing Unity Bridge Auto-Heal end-to-end.

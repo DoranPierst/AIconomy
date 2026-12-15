@@ -521,11 +521,20 @@ def perform_exe_atomic_swap(
         swapped_in_proc = True
 
     if spawn_relauncher:
-        env = os.environ.copy()
-        env["AICONOMY_CUR_EXE"] = str(current_exe)
-        env["AICONOMY_NEW_EXE"] = str(new_exe)
-        env["AICONOMY_OLD_EXE"] = str(old_exe)
-        env["AICONOMY_PARENT_PID"] = str(os.getpid())
+        from .host_apps import clean_desktop_launch_env
+
+        env = clean_desktop_launch_env(
+            {
+                "AICONOMY_CUR_EXE": str(current_exe),
+                "AICONOMY_NEW_EXE": str(new_exe),
+                "AICONOMY_OLD_EXE": str(old_exe),
+                "AICONOMY_PARENT_PID": str(os.getpid()),
+            }
+        )
+        scrub_ps = (
+            "Get-ChildItem Env: | Where-Object { $_.Name -match '^(_MEI|_PYI_)' } | "
+            "ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) -ErrorAction SilentlyContinue }; "
+        )
         if swapped_in_proc:
             ps_script = (
                 "$ppid = [int]$env:AICONOMY_PARENT_PID; "
@@ -533,8 +542,10 @@ def perform_exe_atomic_swap(
                 "  if (-not (Get-Process -Id $ppid -ErrorAction SilentlyContinue)) { break } "
                 "  Start-Sleep -Milliseconds 250 "
                 "} "
+                "Start-Sleep -Milliseconds 400; "
                 "Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
-                "Start-Process -FilePath $env:AICONOMY_CUR_EXE"
+                + scrub_ps
+                + "Start-Process -FilePath $env:AICONOMY_CUR_EXE"
             )
         else:
             ps_script = (
@@ -543,6 +554,7 @@ def perform_exe_atomic_swap(
                 "  if (-not (Get-Process -Id $ppid -ErrorAction SilentlyContinue)) { break } "
                 "  Start-Sleep -Milliseconds 500 "
                 "} "
+                "Start-Sleep -Milliseconds 400; "
                 "$swapped = $false; "
                 "for ($t = 0; $t -lt 20; $t++) { "
                 "  try { "
@@ -561,7 +573,8 @@ def perform_exe_atomic_swap(
                 "} "
                 "if ($swapped) { "
                 "  Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
-                "  Start-Process -FilePath $env:AICONOMY_CUR_EXE "
+                + scrub_ps
+                + "  Start-Process -FilePath $env:AICONOMY_CUR_EXE "
                 "} elseif ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
                 "  Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
                 "}"
@@ -791,10 +804,15 @@ def restart_running_python_app() -> None:
         "    time.sleep(1.5)\n"
         "subprocess.Popen(argv, cwd=cwd)\n"
     )
-    env = os.environ.copy()
-    env["AICONOMY_PARENT_PID"] = str(os.getpid())
-    env["AICONOMY_RELAUNCH_ARGV"] = json.dumps([sys.executable, *sys.argv])
-    env["AICONOMY_RELAUNCH_CWD"] = str(get_source_root())
+    from .host_apps import clean_desktop_launch_env
+
+    env = clean_desktop_launch_env(
+        {
+            "AICONOMY_PARENT_PID": str(os.getpid()),
+            "AICONOMY_RELAUNCH_ARGV": json.dumps([sys.executable, *sys.argv]),
+            "AICONOMY_RELAUNCH_CWD": str(get_source_root()),
+        }
+    )
     subprocess.Popen(
         [sys.executable, "-c", helper],
         env=env,

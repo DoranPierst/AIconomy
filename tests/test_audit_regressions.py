@@ -2219,6 +2219,32 @@ class AuditRegressionTests(unittest.TestCase):
                 chk = check_single_tool_update(bm)
                 self.assertTrue(chk.has_update)
 
+        # 4. Self-update relauncher MUST strip PyInstaller _MEI* / _PYI_* vars so new EXE never loads deleted _MEI DLLs
+        from app.updater import perform_exe_atomic_swap
+
+        with tempfile.TemporaryDirectory() as td:
+            cur_e = pathlib.Path(td) / "AIconomy.exe"
+            new_e = pathlib.Path(td) / "AIconomy.exe.new"
+            cur_e.write_bytes(b"old")
+            new_e.write_bytes(b"new")
+            polluted = {
+                "_MEIPASS": r"C:\Temp\_MEI999",
+                "_MEIPASS2": r"C:\Temp\_MEI999",
+                "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI999",
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
+                "PATH": r"C:\Temp\_MEI999;C:\Windows\System32",
+            }
+            with (
+                mock.patch.dict(os.environ, polluted, clear=False),
+                mock.patch("subprocess.Popen") as m_pop,
+            ):
+                perform_exe_atomic_swap(cur_e, new_e, spawn_relauncher=True)
+                self.assertTrue(m_pop.called)
+                passed_env = m_pop.call_args.kwargs.get("env") or {}
+                for bad_k in ("_MEIPASS", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL"):
+                    self.assertNotIn(bad_k, passed_env)
+                self.assertNotIn("_MEI999", passed_env.get("PATH", ""))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

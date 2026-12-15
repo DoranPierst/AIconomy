@@ -31,6 +31,8 @@ def clean_desktop_launch_env(extra: dict[str, str] | None = None) -> dict[str, s
     meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
     for k in _PYINSTALLER_LEAK_VARS:
         env.pop(k, None)
+    for k in [key for key in list(env.keys()) if key.upper().startswith(("_PYI_", "_MEI"))]:
+        env.pop(k, None)
     if meipass:
         norm_mei = os.path.normcase(os.path.abspath(meipass))
         raw_path = env.get("PATH", "")
@@ -40,6 +42,11 @@ def clean_desktop_launch_env(extra: dict[str, str] | None = None) -> dict[str, s
             if p and not os.path.normcase(os.path.abspath(p.strip('"'))).startswith(norm_mei)
         ]
         env["PATH"] = os.pathsep.join(kept)
+    else:
+        raw_path = env.get("PATH", "")
+        if "_mei" in raw_path.lower():
+            kept = [p for p in raw_path.split(os.pathsep) if p and "_mei" not in p.lower()]
+            env["PATH"] = os.pathsep.join(kept)
     if os.name == "nt":
         env["NoDefaultCurrentDirectoryInExePath"] = "1"
     if extra:
