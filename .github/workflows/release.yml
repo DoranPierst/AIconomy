@@ -69,11 +69,53 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $PWD "dist/AIconomy.exe.sha256"), "$sha  AIconomy.exe`n", (New-Object System.Text.UTF8Encoding($false)))
 
       - name: Publish GitHub Release with AIconomy.exe & SHA-256 manifest
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "AIconomy ${{ steps.meta.outputs.tag }}"
-          body_path: release_notes.md
-          files: |
-            dist/AIconomy.exe
-            dist/AIconomy.exe.sha256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $title = "AIconomy $tag"
+          $existing = $null
+          try {
+            $listJson = gh release list --limit 30 --json tagName,isDraft
+            if ($LASTEXITCODE -eq 0 -and $listJson) {
+              $existing = ($listJson | ConvertFrom-Json) | Where-Object { $_.tagName -eq $tag } | Select-Object -First 1
+            }
+          } catch {}
+
+          if ($existing -and $existing.isDraft) {
+            Write-Host "Removing stale draft release for $tag..."
+            gh release delete "$tag" --yes
+            $existing = $null
+          }
+
+          if (-not $existing) {
+            gh release create "$tag" --draft --title "$title" --notes-file "release_notes.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release edit "$tag" --title "$title" --notes-file "release_notes.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $files = @("dist/AIconomy.exe", "dist/AIconomy.exe.sha256")
+          foreach ($f in $files) {
+            $uploaded = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              Write-Host "Uploading $f (attempt $attempt/3)..."
+              gh release upload "$tag" "$f" --clobber
+              if ($LASTEXITCODE -eq 0) {
+                $uploaded = $true
+                break
+              }
+              Write-Warning "Upload failed for $f on attempt $attempt/3 (exit $LASTEXITCODE)."
+              if ($attempt -lt 3) { Start-Sleep -Seconds 15 }
+            }
+            if (-not $uploaded) {
+              Write-Error "Failed to upload $f after 3 attempts."
+              exit 1
+            }
+          }
+
+          gh release edit "$tag" --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
