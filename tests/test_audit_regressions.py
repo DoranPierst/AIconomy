@@ -1969,6 +1969,24 @@ class AuditRegressionTests(unittest.TestCase):
                 finally:
                     setup_dyn.close()
 
+                # Plugins tab multi-select checkbox status filter supports arbitrary free combinations
+                win.set_plugin_status_filters({"HIDDEN_INSTALLED"})
+                hid_ids = {t.id for t in win._filtered_plugin_tools()}
+                self.assertEqual(hid_ids, {"blender_mcp", "trellis", "serena"})
+
+                win.set_plugin_status_filters({"WORKSPACE", "HIDDEN_INSTALLED"})
+                both_inst_ids = {t.id for t in win._filtered_plugin_tools()}
+                self.assertEqual(both_inst_ids, {"context7", "renderdoc_mcp", "blender_mcp", "trellis", "serena"})
+
+                win.set_plugin_status_filters({"WORKSPACE", "LIBRARY"})
+                ws_and_lib_ids = {t.id for t in win._filtered_plugin_tools()}
+                self.assertIn("context7", ws_and_lib_ids)
+                self.assertTrue(hid_ids.isdisjoint(ws_and_lib_ids))
+                self.assertEqual(len(ws_and_lib_ids), len(win.tools) - len(hid_ids))
+
+                win.set_plugin_status_filters(set())
+                self.assertEqual(len(win._filtered_plugin_tools()), len(win.tools))
+
                 # Corrupt half-extracted _npx cache cleanup keeps valid caches and removes broken ones
                 import time
                 from app.diagnostics import _prune_corrupt_npx_cache_dirs

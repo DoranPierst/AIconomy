@@ -1,5 +1,5 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "Major v1.7.0 dynamic architecture & zero-to-ready setup release: zero pre-installed tools on fresh installs with empty-workspace guide & startup splash screen, fully dynamic Setup & Readiness Center (opt-in winget installers for all 4 AI editors, dynamic uv/Node.js/Git runtime detection, Unity/Blender/RenderDoc/TRELLIS bridges), automatic resumable SHA-256 verified TRELLIS GGUF tier installer (Q4 8GB+ / Q8 12-16GB+ / F16 24GB+, CUDA/Vulkan/ROCm) with live GPU VRAM warnings, Unity MCP canonical 'unityMCP' config + EditorPrefs Auto-Start + live /api/instances verification, dynamic ports/clients/filters/reports/tray across the entire app, and automatic corrupt _npx cache pruning with 30s package-runner stdio handshake timeout."
+  "changelog": "v1.7.1 patch: free multi-select checkbox status filter in Plugins (Installed in Tools, Installed Hidden, Not downloaded, Free/No-Key, Updates — combinable arbitrarily with live counts) and verified GitHub Actions release workflow SHAs."
 }

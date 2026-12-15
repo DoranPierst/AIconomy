@@ -2,6 +2,13 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.1] - 2026-12-15
+
+Patch release adding a free multi-select checkbox filter in the Plugins library and fixing the GitHub Actions release workflow.
+
+- **Multi-Select Checkbox Status Filter (Plugins):** Replaced the single-select status dropdown with a free multi-select checkbox menu (`Installed (in Tools)`, `Installed (Hidden)`, `Not downloaded (Library)`, `No API key required`, `Updates available`, plus `Clear filters`) with live counts so any combination can be toggled freely (e.g., `Installed (Hidden)` only, all installed together, or `Installed + Not downloaded`).
+- **GitHub Actions Release Workflow Fix:** Updated `.github/workflows/release.yml` action commit SHAs to verified upstream releases (`actions/checkout` v7.0.1, `astral-sh/setup-uv` v10.4.2, `softprops/action-gh-release` v3.0.6), resolving the `Unable to resolve action astral-sh/setup-uv` failure in `v1.7.0`.
+
 ## [1.7.0] - 2026-12-15
 
 Major dynamic architecture, zero-to-ready setup, TRELLIS GPU tier installer, and Unity/stdio reliability release (100% EN & TR).

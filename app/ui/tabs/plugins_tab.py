@@ -7,19 +7,23 @@ import time
 from typing import Any
 
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from ...catalog import (
@@ -84,10 +88,14 @@ class PluginsTabMixin:
         self.plug_tag_cmb.currentIndexChanged.connect(self._refresh_plugins_tab)
         flt.addWidget(self.plug_tag_cmb)
 
-        self.plug_status_cmb = QComboBox()
-        self.plug_status_cmb.setMinimumWidth(155)
-        self.plug_status_cmb.currentIndexChanged.connect(self._refresh_plugins_tab)
-        flt.addWidget(self.plug_status_cmb)
+        self.plug_status_checks: dict[str, QCheckBox] = {}
+        self.plug_status_menu = QMenu(tab)
+        self.plug_status_btn = QPushButton(tr(self.lang, "plug_flt_all"))
+        self.plug_status_btn.setMinimumWidth(175)
+        self.plug_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.plug_status_btn.setMenu(self.plug_status_menu)
+        self._build_plugin_status_menu()
+        flt.addWidget(self.plug_status_btn)
 
         lay.addLayout(flt)
 
@@ -176,19 +184,104 @@ class PluginsTabMixin:
         self.plug_tag_cmb.setCurrentIndex(max(0, idx_t))
         self.plug_tag_cmb.blockSignals(False)
 
-        cur_st = self.plug_status_cmb.currentData() if self.plug_status_cmb.count() else "ALL"
+        self._update_plugin_status_menu_labels()
+
+    def _build_plugin_status_menu(self) -> None:
+        self.plug_status_menu.clear()
+        self.plug_status_checks.clear()
+
+        def _add_cb_item(code: str) -> None:
+            w = QWidget(self.plug_status_menu)
+            w.setObjectName("cellBox")
+            rl = QHBoxLayout(w)
+            rl.setContentsMargins(10, 4, 12, 4)
+            cb = QCheckBox("", w)
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.toggled.connect(self._on_plugin_status_filter_changed)
+            rl.addWidget(cb)
+            wa = QWidgetAction(self.plug_status_menu)
+            wa.setDefaultWidget(w)
+            self.plug_status_menu.addAction(wa)
+            self.plug_status_checks[code] = cb
+
+        for code in ("WORKSPACE", "HIDDEN_INSTALLED", "LIBRARY"):
+            _add_cb_item(code)
+        self.plug_status_menu.addSeparator()
+        for code in ("FREE", "UPDATES"):
+            _add_cb_item(code)
+        self.plug_status_menu.addSeparator()
+        self.act_plug_flt_clear = QAction(tr(self.lang, "plug_flt_clear"), self.plug_status_menu)
+        self.act_plug_flt_clear.triggered.connect(lambda: self.set_plugin_status_filters(set()))
+        self.plug_status_menu.addAction(self.act_plug_flt_clear)
+
+    def get_plugin_status_filters(self) -> set[str]:
+        return {code for code, cb in getattr(self, "plug_status_checks", {}).items() if cb.isChecked()}
+
+    def set_plugin_status_filters(self, codes: set[str]) -> None:
+        target = set(codes)
+        for code, cb in getattr(self, "plug_status_checks", {}).items():
+            cb.blockSignals(True)
+            cb.setChecked(code in target)
+            cb.blockSignals(False)
+        self._update_plugin_status_menu_labels()
+        self._refresh_plugins_tab()
+
+    def _on_plugin_status_filter_changed(self, _checked: bool = False) -> None:
+        self._update_plugin_status_menu_labels()
+        self._refresh_plugins_tab()
+
+    def _update_plugin_status_menu_labels(self) -> tuple[int, int, int]:
         ws_cnt = sum(1 for t in self.tools if getattr(t, "in_workspace", True))
-        lib_cnt = len(self.tools) - ws_cnt
-        self.plug_status_cmb.blockSignals(True)
-        self.plug_status_cmb.clear()
-        self.plug_status_cmb.addItem(tr(self.lang, "plug_flt_all"), "ALL")
-        self.plug_status_cmb.addItem(f"{tr(self.lang, 'plug_flt_workspace')} ({ws_cnt})", "WORKSPACE")
-        self.plug_status_cmb.addItem(f"{tr(self.lang, 'plug_flt_library')} ({lib_cnt})", "LIBRARY")
-        self.plug_status_cmb.addItem(tr(self.lang, "plug_flt_free"), "FREE")
-        self.plug_status_cmb.addItem(tr(self.lang, "plug_flt_updates"), "UPDATES")
-        idx_s = self.plug_status_cmb.findData(cur_st)
-        self.plug_status_cmb.setCurrentIndex(max(0, idx_s))
-        self.plug_status_cmb.blockSignals(False)
+        hidden_cnt = sum(
+            1 for t in self.tools if not getattr(t, "in_workspace", True) and getattr(t, "installed", False)
+        )
+        lib_cnt = len(self.tools) - ws_cnt - hidden_cnt
+        if not hasattr(self, "plug_status_btn") or not hasattr(self, "plug_status_checks"):
+            return ws_cnt, hidden_cnt, lib_cnt
+        upd_cnt = sum(1 for t in self.tools if getattr(t, "in_workspace", True) and t.has_update)
+
+        labels = {
+            "WORKSPACE": f"{tr(self.lang, 'plug_flt_workspace')} ({ws_cnt})",
+            "HIDDEN_INSTALLED": f"{tr(self.lang, 'plug_flt_hidden')} ({hidden_cnt})",
+            "LIBRARY": f"{tr(self.lang, 'plug_flt_library')} ({lib_cnt})",
+            "FREE": tr(self.lang, "plug_flt_free"),
+            "UPDATES": f"{tr(self.lang, 'plug_flt_updates')} ({upd_cnt})",
+        }
+        active_labels: list[str] = []
+        for code, txt in labels.items():
+            cb = self.plug_status_checks.get(code)
+            if cb is not None:
+                cb.setText(txt.replace("&", "&&"))
+                if cb.isChecked():
+                    active_labels.append(txt)
+        if hasattr(self, "act_plug_flt_clear"):
+            self.act_plug_flt_clear.setText(tr(self.lang, "plug_flt_clear"))
+            self.act_plug_flt_clear.setEnabled(bool(active_labels))
+
+        if not active_labels:
+            btn_txt = tr(self.lang, "plug_flt_all")
+            self.plug_status_btn.setToolTip(btn_txt)
+            self.plug_status_btn.setStyleSheet("")
+        elif len(active_labels) == 1:
+            btn_txt = active_labels[0]
+            self.plug_status_btn.setToolTip(btn_txt)
+            is_light = self.meta.get("theme", "dark") == "light"
+            self.plug_status_btn.setStyleSheet(
+                "QPushButton { border: 1px solid #2563eb; color: #1d4ed8; font-weight: 600; }"
+                if is_light
+                else "QPushButton { border: 1px solid #3b82f6; color: #93c5fd; font-weight: 600; }"
+            )
+        else:
+            btn_txt = tr(self.lang, "plug_flt_selected", n=len(active_labels))
+            self.plug_status_btn.setToolTip("\n".join(active_labels))
+            is_light = self.meta.get("theme", "dark") == "light"
+            self.plug_status_btn.setStyleSheet(
+                "QPushButton { border: 1px solid #2563eb; color: #1d4ed8; font-weight: 600; }"
+                if is_light
+                else "QPushButton { border: 1px solid #3b82f6; color: #93c5fd; font-weight: 600; }"
+            )
+        self.plug_status_btn.setText(btn_txt.replace("&", "&&"))
+        return ws_cnt, hidden_cnt, lib_cnt
 
     def _filter_plugins_by_tag(self, tag_code: str) -> None:
         cur = str(self.plug_tag_cmb.currentData() or "ALL")
@@ -232,23 +325,25 @@ class PluginsTabMixin:
         q = self.plug_search_inp.text().strip().lower()
         cat_f = str(self.plug_cat_cmb.currentData() or "ALL")
         tag_f = str(self.plug_tag_cmb.currentData() or "ALL")
-        st_f = str(self.plug_status_cmb.currentData() or "ALL")
+        selected_flt = self.get_plugin_status_filters()
+        selected_states = selected_flt & {"WORKSPACE", "HIDDEN_INSTALLED", "LIBRARY"}
 
         out: list[ToolSpec] = []
         for t in self.tools:
             in_ws = bool(getattr(t, "in_workspace", True))
+            is_inst = bool(getattr(t, "installed", False))
             t_cat = getattr(t, "category", "coding_dev")
             if cat_f != "ALL" and t_cat != cat_f:
                 continue
             if tag_f != "ALL" and tag_f not in t.tags:
                 continue
-            if st_f == "WORKSPACE" and not in_ws:
+            if selected_states:
+                tool_state = "WORKSPACE" if in_ws else ("HIDDEN_INSTALLED" if is_inst else "LIBRARY")
+                if tool_state not in selected_states:
+                    continue
+            if "FREE" in selected_flt and bool(t.vault_key_required) and not supports_oauth(t.id):
                 continue
-            if st_f == "LIBRARY" and in_ws:
-                continue
-            if st_f == "FREE" and bool(t.vault_key_required) and not supports_oauth(t.id):
-                continue
-            if st_f == "UPDATES" and not (in_ws and t.has_update):
+            if "UPDATES" in selected_flt and not (in_ws and t.has_update):
                 continue
             if q:
                 summary = localized_tool_text(t, "summary", self.lang).lower()
@@ -551,12 +646,8 @@ class PluginsTabMixin:
 
     def _refresh_plugins_tab_inner(self) -> None:
 
-        # Keep status combo counts fresh without re-triggering signal recursion
-        ws_cnt = sum(1 for t in self.tools if getattr(t, "in_workspace", True))
-        lib_cnt = len(self.tools) - ws_cnt
-        if self.plug_status_cmb.count() >= 3:
-            self.plug_status_cmb.setItemText(1, f"{tr(self.lang, 'plug_flt_workspace')} ({ws_cnt})")
-            self.plug_status_cmb.setItemText(2, f"{tr(self.lang, 'plug_flt_library')} ({lib_cnt})")
+        # Keep multi-select status checkbox counts fresh without re-triggering signal recursion
+        ws_cnt, _hidden_cnt, lib_cnt = self._update_plugin_status_menu_labels()
 
         upd_count = sum(1 for t in self.tools if getattr(t, "in_workspace", True) and t.has_update)
         self.btn_plugins_update_all.setText(tr(self.lang, "plug_upd_avail", n=upd_count))
