@@ -269,7 +269,14 @@ class LogsTabMixin:
         selected_entries = [e for e in all_recent if int(e["id"]) in self.checked_log_ids]
         selected_entries.sort(key=lambda x: int(x["id"]))
 
-        gpu_txt = self.vram_lbl.text().strip() if hasattr(self, "vram_lbl") else ""
+        gpu_relevant = bool(
+            (hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls())
+            or any(
+                any(k in f"{e.get('tool', '')} {e.get('summary', '')} {e.get('raw_detail', '')}".lower() for k in ("trellis", "vram", "cuda", "gpu"))
+                for e in selected_entries
+            )
+        )
+        gpu_txt = (self.vram_lbl.text().strip() if (gpu_relevant and hasattr(self, "vram_lbl")) else "")
         prompt = build_logs_ai_prompt(
             selected_entries,
             self.tools,
@@ -293,7 +300,7 @@ class LogsTabMixin:
             self.style().unpolish(self.btn_copy_logs_ai)
             self.style().polish(self.btn_copy_logs_ai)
 
-        QTimer.singleShot(1800, _restore_log_btn)
+        QTimer.singleShot(1800, self, _restore_log_btn)
 
     def _clear_all_logs(self) -> None:
         self.logs.clear()

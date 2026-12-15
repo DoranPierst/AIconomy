@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import pathlib
-import shutil
+import re
 from typing import Any, Callable
 
 from .catalog import (
@@ -13,6 +14,8 @@ from .catalog import (
     BLENDER_SKILLS_94,
     ToolSpec,
 )
+from .oauth import check_cli_oauth_ready, get_oauth_spec, supports_oauth
+from .security import resolve_executable_no_cwd
 
 CONTEXT_WINDOW_TOKENS: int = 200_000
 
@@ -81,14 +84,93 @@ def fmt_tokens(tok: int) -> str:
     return f"{round(val / 1000.0):.0f}K tok"
 
 
+def _default_which_no_cwd(cmd: str) -> str | None:
+    resolved = resolve_executable_no_cwd(cmd)
+    return resolved or None
+
+
+def _extract_pkg_for_cache_probe(tool: ToolSpec) -> tuple[str, str]:
+    """Return (manager, base_pkg_name) for npx/uvx tools to check actual local package presence."""
+    if tool.mcp_command == "npx":
+        for a in tool.mcp_args:
+            if not a.startswith("-") and a != "mcp":
+                if a.startswith("@"):
+                    slash = a.find("/")
+                    if slash > 0 and "@" in a[slash + 1 :]:
+                        return "npm", a[: a.rfind("@")]
+                    return "npm", a
+                return "npm", a.split("@", 1)[0]
+    elif tool.mcp_command == "uvx":
+        skip = False
+        for a in tool.mcp_args:
+            if skip:
+                skip = False
+                if not a.startswith("git+"):
+                    return "uv", re.split(r"==|@", a, maxsplit=1)[0]
+                continue
+            if a == "--from":
+                skip = True
+                continue
+            if not a.startswith("-"):
+                return "uv", re.split(r"==|@", a, maxsplit=1)[0]
+    return "", ""
+
+
+def _is_mcp_pkg_cached_on_disk(tool: ToolSpec, home: pathlib.Path, explicit_home: bool) -> bool:
+    mgr, pkg = _extract_pkg_for_cache_probe(tool)
+    if not mgr or not pkg:
+        return True
+    if explicit_home:
+        roam = home / "AppData" / "Roaming"
+        local = home / "AppData" / "Local"
+    else:
+        roam = pathlib.Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        local = pathlib.Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+
+    if mgr == "npm":
+        parts = pkg.split("/")
+        if (roam / "npm" / "node_modules").joinpath(*parts).is_dir():
+            return True
+        for npx_root in (local / "npm-cache" / "_npx", home / ".npm" / "_npx"):
+            if npx_root.is_dir():
+                try:
+                    for sub in npx_root.iterdir():
+                        if (sub / "node_modules").joinpath(*parts).is_dir():
+                            return True
+                except OSError:
+                    pass
+        return False
+
+    if mgr == "uv":
+        norm = re.sub(r"[-_.]+", "-", pkg).lower()
+        for uv_tools in (roam / "uv" / "tools", local / "uv" / "tools", home / ".local" / "share" / "uv" / "tools"):
+            if (uv_tools / pkg).is_dir() or (uv_tools / norm).is_dir():
+                return True
+        if (home / ".local" / "bin" / f"{pkg}.exe").is_file() or (home / ".local" / "bin" / pkg).is_file():
+            return True
+        uv_cache = local / "uv" / "cache"
+        if uv_cache.is_dir():
+            try:
+                for sub in uv_cache.iterdir():
+                    if sub.name.startswith("wheels-") and (sub / "pypi" / norm).is_dir():
+                        return True
+            except OSError:
+                pass
+        return False
+    return True
+
+
 def is_tool_installed_for_tokens(
     tool: ToolSpec,
     projects_map: dict[str, str],
     home_dir: pathlib.Path | None = None,
     which_cache: dict[str, bool] | None = None,
-    which_fn: Callable[[str], str | None] = shutil.which,
+    which_fn: Callable[[str], str | None] = _default_which_no_cwd,
+    *,
+    require_cached_package: bool = False,
 ) -> bool:
     """Fast filesystem/PATH check so uninstalled tools are never counted as fake 'Saved' tokens."""
+    explicit_home = home_dir is not None
     home = home_dir or pathlib.Path.home()
 
     def _has_cmd(cmd: str) -> bool:
@@ -99,6 +181,9 @@ def is_tool_installed_for_tokens(
             which_cache[cmd] = found
         return found
 
+    if not getattr(tool, "installed", True):
+        return False
+
     if tool.id == "blender_skills":
         plug = home / ".gemini" / "config" / "plugins" / "blender-skills"
         return (plug / "skills").is_dir() or (plug / "skills_disabled").is_dir()
@@ -107,6 +192,7 @@ def is_tool_installed_for_tokens(
         return (
             (home / ".agents" / "skills" / "caveman" / "SKILL.md").is_file()
             or (home / ".agents" / "skills_disabled" / "caveman" / "SKILL.md").is_file()
+            or (home / ".gemini" / "config" / "skills" / "caveman" / "SKILL.md").is_file()
         )
 
     if tool.id == "trellis":
@@ -131,13 +217,13 @@ def is_tool_installed_for_tokens(
 
     if tool.id == "unity_mcp":
         local_bin = home / ".local" / "bin"
-        return (
-            (local_bin / "mcp-for-unity.exe").is_file()
-            or (local_bin / "unity-mcp.exe").is_file()
-            or _has_cmd("mcp-for-unity")
-            or _has_cmd("unity-mcp")
-            or _has_cmd("uvx")
-        )
+        if (local_bin / "mcp-for-unity.exe").is_file() or (local_bin / "unity-mcp.exe").is_file():
+            return True
+        if _has_cmd("mcp-for-unity") or _has_cmd("unity-mcp"):
+            return True
+        if not require_cached_package:
+            return _has_cmd("uvx")
+        return False
 
     if (
         tool.id not in ("blender_skills", "caveman")
@@ -155,7 +241,11 @@ def is_tool_installed_for_tokens(
         )
 
     if tool.mcp_command:
-        return _has_cmd(tool.mcp_command)
+        if not _has_cmd(tool.mcp_command):
+            return False
+        if require_cached_package and tool.mcp_command in ("npx", "uvx"):
+            return _is_mcp_pkg_cached_on_disk(tool, home, explicit_home=explicit_home)
+        return True
 
     return True
 
@@ -167,14 +257,14 @@ def compute_token_breakdown(
     missing_required_keys: set[str] | None = None,
     installed_clients: set[str] | None = None,
     home_dir: pathlib.Path | None = None,
-    which_fn: Callable[[str], str | None] = shutil.which,
+    which_fn: Callable[[str], str | None] = _default_which_no_cwd,
     schema_token_cache: dict[str, int] | None = None,
     locked_vault_keys: set[str] | None = None,
 ) -> TokenBreakdown:
     """Compute realistic active schema load, honest disabled savings, per-client totals, and per-tool % shares."""
     missing_keys = missing_required_keys or set()
     locked_keys = locked_vault_keys or set()
-    inst_clients = installed_clients if installed_clients is not None else {c for c, _ in AI_CLIENTS}
+    inst_clients = installed_clients if installed_clients else {c for c, _ in AI_CLIENTS}
     tok_cache = schema_token_cache or {}
     which_cache: dict[str, bool] = {}
 
@@ -191,21 +281,39 @@ def compute_token_breakdown(
         if not getattr(t, "in_workspace", True):
             continue
 
-        active_clients = [c for c, _ in AI_CLIENTS if t.clients.get(c, False)]
+        active_clients = [c for c, _ in AI_CLIENTS if t.clients.get(c, False) and c in inst_clients]
+        is_oauth = getattr(t, "auth_mode", "key") == "oauth" and supports_oauth(t.id)
+        ospec = get_oauth_spec(t.id) if is_oauth else None
         has_locked_vault = bool(
-            getattr(t, "auth_mode", "key") != "oauth"
+            not is_oauth
             and t.vault_key_name
             and t.vault_key_name in locked_keys
         )
+        has_missing_oauth = bool(
+            is_oauth
+            and ospec is not None
+            and ospec.kind == "cli_login"
+            and not check_cli_oauth_ready(t.id, home_dir=home_dir)
+        )
         has_missing_key = bool(
             not has_locked_vault
-            and getattr(t, "auth_mode", "key") != "oauth"
-            and t.vault_key_required
-            and t.vault_key_name
-            and t.vault_key_name in missing_keys
+            and (
+                has_missing_oauth
+                or (
+                    not is_oauth
+                    and t.vault_key_required
+                    and t.vault_key_name
+                    and t.vault_key_name in missing_keys
+                )
+            )
         )
         is_installed = is_tool_installed_for_tokens(
-            t, projects_map, home_dir=home_dir, which_cache=which_cache, which_fn=which_fn
+            t,
+            projects_map,
+            home_dir=home_dir,
+            which_cache=which_cache,
+            which_fn=which_fn,
+            require_cached_package=(not t.enabled),
         )
 
         is_measured = False
@@ -242,8 +350,8 @@ def compute_token_breakdown(
                 for c in active_clients:
                     client_totals[c] += eff
                     client_counts[c] += 1
-                if t.id == "blender_skills":
-                    saved_tokens += (len(BLENDER_SKILLS_94) - sk_clamped) * BLENDER_SKILL_INDEX_TOKENS
+            if not zero_reason and t.id == "blender_skills":
+                saved_tokens += (len(BLENDER_SKILLS_94) - sk_clamped) * BLENDER_SKILL_INDEX_TOKENS
 
             raw_shares.append(
                 ToolTokenShare(

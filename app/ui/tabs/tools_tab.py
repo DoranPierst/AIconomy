@@ -41,6 +41,7 @@ from ...i18n import tr
 from ...mcp_config import unique_project_key
 from ...oauth import supports_oauth
 from ...processes import query_gpu_vram, resolve_disk_location
+from ...security import turkish_casefold
 from ...tokens import compute_token_breakdown, fmt_tokens
 from ..dialogs.tool_info import ToolInfoDialog
 from ..icons import icon_color, make_icon
@@ -145,6 +146,51 @@ class ToolsTabMixin:
         self.table.horizontalScrollBar().valueChanged.connect(lambda *_: hdr.sync_ai_bar_geometry())
         lay.addWidget(self.table, stretch=1)
 
+        # Clean empty-workspace welcome guide (shown when 0 plugins are installed in the workspace)
+        self.empty_workspace_card = QFrame()
+        self.empty_workspace_card.setObjectName("card")
+        ew_lay = QVBoxLayout(self.empty_workspace_card)
+        ew_lay.setContentsMargins(28, 36, 28, 36)
+        ew_lay.setSpacing(12)
+        ew_lay.addStretch(1)
+
+        self.empty_ws_title_lbl = QLabel(tr(self.lang, "empty_ws_title"))
+        self.empty_ws_title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_ws_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
+        ew_lay.addWidget(self.empty_ws_title_lbl)
+
+        self.empty_ws_body_lbl = QLabel(tr(self.lang, "empty_ws_body", n=len(self.tools)))
+        self.empty_ws_body_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_ws_body_lbl.setWordWrap(True)
+        self.empty_ws_body_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        ew_lay.addWidget(self.empty_ws_body_lbl)
+
+        ew_btns = QHBoxLayout()
+        ew_btns.setSpacing(10)
+        ew_btns.addStretch(1)
+
+        self.btn_empty_open_plugins = QPushButton(tr(self.lang, "empty_ws_btn_plugins", n=len(self.tools)))
+        self.btn_empty_open_plugins.setObjectName("primaryBtn")
+        self.btn_empty_open_plugins.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_open_plugins.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        ew_btns.addWidget(self.btn_empty_open_plugins)
+
+        self.btn_empty_open_wizard = QPushButton(tr(self.lang, "empty_ws_btn_wizard"))
+        self.btn_empty_open_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_open_wizard.clicked.connect(self.open_profile_wizard)
+        ew_btns.addWidget(self.btn_empty_open_wizard)
+
+        self.btn_empty_open_setup = QPushButton(tr(self.lang, "empty_ws_btn_setup"))
+        self.btn_empty_open_setup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_open_setup.clicked.connect(self.open_setup_wizard)
+        ew_btns.addWidget(self.btn_empty_open_setup)
+
+        ew_btns.addStretch(1)
+        ew_lay.addLayout(ew_btns)
+        ew_lay.addStretch(1)
+        self.empty_workspace_card.hide()
+        lay.addWidget(self.empty_workspace_card, stretch=1)
+
         self._displayed_tools: list[ToolSpec] = []
         self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
@@ -154,11 +200,15 @@ class ToolsTabMixin:
 
     def _rebuild_kind_filter_combo(self) -> None:
         cur_data = self.kind_cmb.currentData() if self.kind_cmb.count() else "ALL"
+        present_kinds = {
+            normalize_tool_kind(t.kind) for t in self.tools if getattr(t, "in_workspace", True)
+        }
         self.kind_cmb.blockSignals(True)
         self.kind_cmb.clear()
         self.kind_cmb.addItem(tr(self.lang, "kind_all"), "ALL")
         for kind_code in TOOL_KINDS:
-            self.kind_cmb.addItem(tool_kind_label(kind_code, self.lang), kind_code)
+            if kind_code in present_kinds:
+                self.kind_cmb.addItem(tool_kind_label(kind_code, self.lang), kind_code)
         idx = self.kind_cmb.findData(cur_data)
         self.kind_cmb.setCurrentIndex(max(0, idx))
         self.kind_cmb.blockSignals(False)
@@ -207,6 +257,11 @@ class ToolsTabMixin:
             item = self.first_run_btns_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        btn_setup = QPushButton(tr(self.lang, "banner_btn_open_setup"))
+        btn_setup.setObjectName("primaryBtn")
+        btn_setup.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_setup.clicked.connect(self.open_setup_wizard)
+        self.first_run_btns_lay.addWidget(btn_setup)
         for p_key in PROFILES:
             btn = QPushButton(profile_title(p_key, self.lang).replace("&", "&&"))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -233,10 +288,11 @@ class ToolsTabMixin:
         p_path = pathlib.Path(folder)
         proj_key = unique_project_key(p_path, self.projects_map)
         self.projects_map[proj_key] = str(p_path)
-        if assign_tool is not None and assign_tool.scope_selectable:
-            assign_tool.project_scope = proj_key
         self._save_state()
         self._rebuild_project_filter_combo()
+        if assign_tool is not None and assign_tool.scope_selectable:
+            self._on_tool_scope_changed(assign_tool, proj_key)
+            return
         self.run_health_scan()
         self.set_status(tr(self.lang, "msg_proj_added", name=proj_key))
 
@@ -302,6 +358,10 @@ class ToolsTabMixin:
     def _format_scope_short(self, t: ToolSpec) -> str:
         if not t.scope_selectable:
             lbl = t.fixed_location_label
+            if lbl == "fixed_blender":
+                return f"Blender (:{int(t.port or 9876)})"
+            if lbl == "fixed_local_gpu":
+                return tr(self.lang, "fixed_local_gpu_port", port=int(t.port or 8790))
             if lbl and lbl.startswith("fixed_"):
                 return tr(self.lang, lbl)
             return lbl or tr(self.lang, "fixed_system")
@@ -309,8 +369,32 @@ class ToolsTabMixin:
             return tr(self.lang, "scope_global")
         return t.project_scope
 
+    def _retranslate_empty_workspace_card(self) -> None:
+        if not hasattr(self, "empty_workspace_card"):
+            return
+        tot = len(self.tools)
+        self.empty_ws_title_lbl.setText(tr(self.lang, "empty_ws_title"))
+        self.empty_ws_body_lbl.setText(tr(self.lang, "empty_ws_body", n=tot))
+        self.btn_empty_open_plugins.setText(tr(self.lang, "empty_ws_btn_plugins", n=tot))
+        self.btn_empty_open_wizard.setText(tr(self.lang, "empty_ws_btn_wizard"))
+        self.btn_empty_open_setup.setText(tr(self.lang, "empty_ws_btn_setup"))
+
     def _refresh_table(self) -> None:
-        q = self.search_inp.text().strip().lower()
+        ws_total = len(self.workspace_tools())
+        if hasattr(self, "empty_workspace_card"):
+            if ws_total == 0:
+                self._retranslate_empty_workspace_card()
+                is_light_empty = self.meta.get("theme", "dark") == "light"
+                self.empty_ws_body_lbl.setStyleSheet(
+                    f"color: {'#475569' if is_light_empty else '#94a3b8'}; font-size: 12px;"
+                )
+                self.table.hide()
+                self.empty_workspace_card.show()
+            else:
+                self.empty_workspace_card.hide()
+                self.table.show()
+
+        q = turkish_casefold(self.search_inp.text().strip())
         kf = str(self.kind_cmb.currentData() or "ALL")
         tf = str(self.tag_cmb.currentData() or "ALL")
         pf = self.proj_filter_cmb.currentData() or "ALL"
@@ -329,14 +413,14 @@ class ToolsTabMixin:
                 continue
             t_kind = normalize_tool_kind(t.kind)
             t_summary = localized_tool_text(t, "summary", self.lang)
-            tag_text_joined = " ".join(tag_label(tg, self.lang).lower() for tg in t.tags)
+            tag_text_joined = " ".join(turkish_casefold(tag_label(tg, self.lang)) for tg in t.tags)
             if q and (
-                q not in t.name.lower()
-                and q not in tool_kind_label(t_kind, self.lang).lower()
-                and q not in t_summary.lower()
+                q not in turkish_casefold(t.name)
+                and q not in turkish_casefold(tool_kind_label(t_kind, self.lang))
+                and q not in turkish_casefold(t_summary)
                 and q not in tag_text_joined
-                and q not in t.project_scope.lower()
-                and q not in t.live_location_detail.lower()
+                and q not in turkish_casefold(t.project_scope)
+                and q not in turkish_casefold(t.live_location_detail)
             ):
                 continue
             if kf != "ALL" and t_kind != kf:
@@ -641,18 +725,21 @@ class ToolsTabMixin:
         active_tok, saved_tok = self._calculate_token_economy()
         en_cnt = sum(1 for t in target_tools if t.enabled)
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        gpu_txt = (self.vram_lbl.text().strip() if hasattr(self, "vram_lbl") else "")
-        if not gpu_txt:
-            g_name, g_used, g_tot = query_gpu_vram()
-            if g_tot > 0:
-                short_gpu = g_name.replace("NVIDIA GeForce ", "")
-                gpu_txt = f"{short_gpu}: {g_used / 1024:.1f} / {g_tot / 1024:.1f} GB"
-        gpu_txt = gpu_txt or "N/A"
+        gpu_suffix = ""
+        if hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls():
+            gpu_txt = self.vram_lbl.text().strip() if hasattr(self, "vram_lbl") else ""
+            if not gpu_txt:
+                g_name, g_used, g_tot = query_gpu_vram()
+                if g_tot > 0:
+                    short_gpu = g_name.replace("NVIDIA GeForce ", "")
+                    gpu_txt = f"{short_gpu}: {g_used / 1024:.1f} / {g_tot / 1024:.1f} GB"
+            if gpu_txt:
+                gpu_suffix = f" | GPU: {gpu_txt}"
 
         lines = [
             f"=== AIconomy Status Report ({now_str}) ===",
             f"Tools: {len(target_tools)} ({en_cnt} enabled, {len(target_tools) - en_cnt} disabled)",
-            f"Token Budget: Active {fmt_tokens(active_tok)} | Saved +{fmt_tokens(saved_tok)} | GPU: {gpu_txt}",
+            f"Token Budget: Active {fmt_tokens(active_tok)} | Saved +{fmt_tokens(saved_tok)}{gpu_suffix}",
             "",
         ]
         for idx, t in enumerate(target_tools, start=1):
@@ -679,9 +766,6 @@ class ToolsTabMixin:
             on_clients = [c for c, _ in AI_CLIENTS if t.clients.get(c, False)]
             clients_str = ", ".join(on_clients) if on_clients else tr(self.lang, "none")
             lines.append(f"   - Status: {t.last_ping} | Mode: {mode_str} | Clients: {clients_str}")
-
-            if t.id == "blender_skills" and self.active_skills:
-                lines.append(f"   - Active skills ({len(self.active_skills)}): {', '.join(sorted(self.active_skills))}")
 
             if t.vault_key_name:
                 if getattr(t, "auth_mode", "key") == "oauth" and supports_oauth(t.id):
@@ -751,5 +835,5 @@ class ToolsTabMixin:
         self._refresh_logs_tab()
         self._sync_live_environment_async(
             target_tools=[tool],
-            restart_running=(is_rt_running and tool.id == "serena" and tool.enabled),
+            restart_running=(is_rt_running and tool.id in ("serena", "unity_mcp") and tool.enabled),
         )

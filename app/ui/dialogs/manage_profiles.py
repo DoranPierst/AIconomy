@@ -137,6 +137,7 @@ class ManageProfilesDialog(QDialog):
                 self.main_win.meta["active_profile"] = f"custom:{new_name}"
             self.main_win._save_state()
             self.main_win._rebuild_profile_combo()
+            self.main_win._rebuild_tray_menu()
             self._reload()
 
     def _delete_selected(self) -> None:
@@ -156,5 +157,6 @@ class ManageProfilesDialog(QDialog):
             self.main_win.meta["active_profile"] = ""
         self.main_win._save_state()
         self.main_win._rebuild_profile_combo()
+        self.main_win._rebuild_tray_menu()
         self.main_win.set_status(tr(self.lang, "msg_profile_deleted", name=name))
         self._reload()

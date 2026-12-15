@@ -1,6 +1,7 @@
 # Local user state, encrypted DPAPI vault, and SQLite logs (never commit)
 data/
 dist/data/
+logs/
 *.dpapi.json
 *.db
 *.db-journal

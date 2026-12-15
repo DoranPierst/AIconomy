@@ -10,6 +10,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 [assembly: AssemblyTitle("AIconomy MCP Bridge")]
@@ -146,6 +148,28 @@ internal static class Program
         out PROCESS_INFORMATION lpProcessInformation
     );
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES
+    {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public int bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr hThread);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
 
@@ -186,6 +210,22 @@ internal static class Program
         "REDIS_URL"
     };
 
+    private static readonly HashSet<string> HijackEnvExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "NODE_OPTIONS",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "DOTNET_STARTUP_HOOKS",
+        "COR_ENABLE_PROFILING",
+        "CORECLR_ENABLE_PROFILING",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT"
+    };
+
     private static readonly string[] SensitiveEnvSuffixes = new string[]
     {
         "_API_KEY",
@@ -204,14 +244,19 @@ internal static class Program
         "_CONNECTION_URI"
     };
 
-    private static readonly char[] BatchUnsafeChars = new char[]
-    {
-        ' ', '\t', '\n', '\v', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!', ';', ',', '='
-    };
-
     private static readonly Regex PgUriRegex = new Regex(
         @"^((?:postgres|postgresql)://)([^/\s:@""']*)(?::([^@\s/""']*))?(@.+)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled
+    );
+
+    private static readonly Regex BatchQuoteRegex = new Regex(
+        @"(\\*)" + "\"",
+        RegexOptions.Compiled
+    );
+
+    private static readonly Regex BatchTrailingSlashRegex = new Regex(
+        @"(\\*)$",
+        RegexOptions.Compiled
     );
 
     private static string DefaultDataDir()
@@ -262,17 +307,53 @@ internal static class Program
         password = "";
         if (string.IsNullOrEmpty(sanitizedUri)) return;
         Match m = PgUriRegex.Match(sanitizedUri);
-        if (!m.Success) return;
-        string scheme = m.Groups[1].Value;
-        string user = m.Groups[2].Value;
-        string rawPw = m.Groups[3].Success ? m.Groups[3].Value : "";
-        string hostPart = m.Groups[4].Value;
-        if (string.IsNullOrEmpty(rawPw)) return;
-        try { password = Uri.UnescapeDataString(rawPw); }
-        catch { password = rawPw; }
-        sanitizedUri = !string.IsNullOrEmpty(user)
-            ? (scheme + user + hostPart)
-            : (scheme + hostPart.TrimStart('@'));
+        if (m.Success)
+        {
+            string scheme = m.Groups[1].Value;
+            string user = m.Groups[2].Value;
+            string rawPw = m.Groups[3].Success ? m.Groups[3].Value : "";
+            string hostPart = m.Groups[4].Value;
+            if (!string.IsNullOrEmpty(rawPw))
+            {
+                try { password = Uri.UnescapeDataString(rawPw); }
+                catch { password = rawPw; }
+                sanitizedUri = !string.IsNullOrEmpty(user)
+                    ? (scheme + user + hostPart)
+                    : (scheme + hostPart.TrimStart('@'));
+            }
+        }
+        if ((sanitizedUri.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
+            || sanitizedUri.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+            && sanitizedUri.IndexOf('?') >= 0)
+        {
+            int qIdx = sanitizedUri.IndexOf('?');
+            string basePart = sanitizedUri.Substring(0, qIdx);
+            string queryPart = sanitizedUri.Substring(qIdx + 1);
+            List<string> kept = new List<string>();
+            foreach (string pair in queryPart.Split('&'))
+            {
+                int eq = pair.IndexOf('=');
+                if (eq > 0)
+                {
+                    string qk = pair.Substring(0, eq);
+                    string qv = pair.Substring(eq + 1);
+                    if ((string.Equals(qk, "password", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(qk, "passwd", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(qk, "pwd", StringComparison.OrdinalIgnoreCase))
+                        && !string.IsNullOrEmpty(qv))
+                    {
+                        if (string.IsNullOrEmpty(password))
+                        {
+                            try { password = Uri.UnescapeDataString(qv); }
+                            catch { password = qv; }
+                        }
+                        continue;
+                    }
+                }
+                if (!string.IsNullOrEmpty(pair)) kept.Add(pair);
+            }
+            sanitizedUri = kept.Count > 0 ? (basePart + "?" + string.Join("&", kept.ToArray())) : basePart;
+        }
     }
 
     private static string DecryptDpapiUnprotected(string cipherB64)
@@ -331,12 +412,18 @@ internal static class Program
             {
                 pipe.Connect(600);
                 string dirB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(fullDataDir));
-                byte[] req = Encoding.ASCII.GetBytes("resolve_launch:" + toolId + "|" + dirB64);
+                byte[] req = Encoding.ASCII.GetBytes("resolve_launch:" + toolId + "|" + dirB64 + "\n");
                 pipe.Write(req, 0, req.Length);
                 pipe.Flush();
                 using (StreamReader reader = new StreamReader(pipe, Encoding.ASCII, false, 4096, true))
                 {
-                    string resp = (reader.ReadLine() ?? "").Trim();
+                    Task<string> readTask = Task.Run(delegate { return reader.ReadLine(); });
+                    if (!readTask.Wait(4500))
+                    {
+                        lockedError = true;
+                        return null;
+                    }
+                    string resp = (readTask.Result ?? "").Trim();
                     if (resp == "LOCKED")
                     {
                         lockedError = true;
@@ -365,6 +452,61 @@ internal static class Program
         return null;
     }
 
+    private static string PrepBatchEnvValue(string arg)
+    {
+        if (arg.IndexOf('\r') >= 0 || arg.IndexOf('\n') >= 0 || arg.IndexOf('\0') >= 0)
+        {
+            throw new ArgumentException("Batch CLI argument must not contain newline or NUL characters.");
+        }
+        string s = BatchQuoteRegex.Replace(
+            arg,
+            delegate(Match m) { return new string('\\', m.Groups[1].Value.Length * 2) + "\"\""; }
+        );
+        return BatchTrailingSlashRegex.Replace(
+            s,
+            delegate(Match m) { return new string('\\', m.Groups[1].Value.Length * 2); }
+        );
+    }
+
+    private static string SystemCmdExePath()
+    {
+        string sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+        if (string.IsNullOrEmpty(sysRoot)) sysRoot = Environment.GetEnvironmentVariable("WINDIR");
+        if (string.IsNullOrEmpty(sysRoot)) sysRoot = @"C:\Windows";
+        return Path.Combine(sysRoot, "System32", "cmd.exe");
+    }
+
+    private static string PrepareBatchInvocation(
+        string exePath,
+        List<string> args,
+        IDictionary<string, string> targetEnv,
+        out string cmdExeOut
+    )
+    {
+        cmdExeOut = SystemCmdExePath();
+        if (exePath.IndexOf('\r') >= 0 || exePath.IndexOf('\n') >= 0 || exePath.IndexOf('"') >= 0)
+        {
+            throw new ArgumentException("Invalid batch executable path.");
+        }
+        List<string> refs = new List<string>();
+        for (int i = 0; i < args.Count; i++)
+        {
+            string raw = args[i] ?? "";
+            if (raw.Length == 0)
+            {
+                refs.Add("\"\"");
+            }
+            else
+            {
+                string envKey = "__AIC_ARG_" + i.ToString();
+                targetEnv[envKey] = PrepBatchEnvValue(raw);
+                refs.Add("\"%" + envKey + "%\"");
+            }
+        }
+        string tail = refs.Count > 0 ? (" " + string.Join(" ", refs.ToArray())) : "";
+        return "\"" + cmdExeOut + "\" /d /v:off /s /c \"\"" + exePath + "\"" + tail + "\"";
+    }
+
     private static string ResolveCliOAuthToken(string cliBin, List<string> tokenArgs)
     {
         if (string.IsNullOrEmpty(cliBin) || tokenArgs == null || tokenArgs.Count == 0) return "";
@@ -374,10 +516,21 @@ internal static class Program
         {
             bool isBatch = exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
                 || exe.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
-            string fName = isBatch ? "cmd.exe" : exe;
-            string fArgs = isBatch
-                ? ("/d /s /c \"" + QuoteBatchArg(exe) + " " + JoinBatchArgs(tokenArgs) + "\"")
-                : JoinWindowsArgs(tokenArgs);
+            Dictionary<string, string> extraEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string cmdExePath = null;
+            string fName = exe;
+            string fArgs = "";
+            if (isBatch)
+            {
+                string fullBatch = PrepareBatchInvocation(exe, tokenArgs, extraEnv, out cmdExePath);
+                fName = cmdExePath;
+                int switchIdx = fullBatch.IndexOf(" /d /v:off /s /c ", StringComparison.OrdinalIgnoreCase);
+                fArgs = switchIdx >= 0 ? fullBatch.Substring(switchIdx + 1) : ("/d /v:off /s /c \"\"" + exe + "\"\"");
+            }
+            else
+            {
+                fArgs = JoinWindowsArgs(tokenArgs);
+            }
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = fName,
@@ -393,10 +546,16 @@ internal static class Program
             foreach (DictionaryEntry de in psi.EnvironmentVariables)
             {
                 string k = de.Key != null ? de.Key.ToString() : "";
-                if (!string.IsNullOrEmpty(k) && IsSensitiveKey(k)) scrubKeys.Add(k);
+                if (string.IsNullOrEmpty(k)) continue;
+                if (IsSensitiveKey(k) || HijackEnvExact.Contains(k) || string.Equals(k, "npm_config_ignore_scripts", StringComparison.OrdinalIgnoreCase))
+                {
+                    scrubKeys.Add(k);
+                }
             }
             foreach (string rk in scrubKeys) psi.EnvironmentVariables.Remove(rk);
             psi.EnvironmentVariables["npm_config_ignore_scripts"] = "true";
+            psi.EnvironmentVariables["NoDefaultCurrentDirectoryInExePath"] = "1";
+            foreach (KeyValuePair<string, string> kv in extraEnv) psi.EnvironmentVariables[kv.Key] = kv.Value;
 
             StringBuilder sbOut = new StringBuilder();
             using (Process p = new Process())
@@ -435,20 +594,38 @@ internal static class Program
     private static string ResolveExecutable(string cmd)
     {
         if (string.IsNullOrEmpty(cmd)) return "";
-        if (File.Exists(cmd)) return Path.GetFullPath(cmd);
+        try
+        {
+            if (Path.IsPathRooted(cmd))
+            {
+                return File.Exists(cmd) ? Path.GetFullPath(cmd) : cmd;
+            }
+        }
+        catch { }
         string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
         string[] dirs = pathEnv.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
-        string[] exts = new string[] { ".cmd", ".exe", ".bat", "" };
+        string extPart = "";
+        try { extPart = Path.GetExtension(cmd) ?? ""; } catch { }
+        bool hasKnownExt = string.Equals(extPart, ".exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(extPart, ".cmd", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(extPart, ".bat", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(extPart, ".com", StringComparison.OrdinalIgnoreCase);
+        string[] exts = hasKnownExt ? new string[] { "" } : new string[] { ".cmd", ".exe", ".bat", "" };
         foreach (string dir in dirs)
         {
             string cleanDir = dir.Trim().Trim('"');
-            if (string.IsNullOrEmpty(cleanDir)) continue;
+            if (string.IsNullOrEmpty(cleanDir) || cleanDir == "." || cleanDir == "./" || cleanDir == ".\\") continue;
+            try
+            {
+                if (!Path.IsPathRooted(cleanDir)) continue;
+            }
+            catch { continue; }
             foreach (string ext in exts)
             {
                 try
                 {
                     string cand = Path.Combine(cleanDir, cmd + ext);
-                    if (File.Exists(cand)) return cand;
+                    if (File.Exists(cand)) return Path.GetFullPath(cand);
                 }
                 catch { }
             }
@@ -470,16 +647,31 @@ internal static class Program
             }
             string dir = Path.GetDirectoryName(exePath);
             if (string.IsNullOrEmpty(dir)) return false;
-            string candNode = Path.Combine(dir, "node.exe");
-            string cliJs = string.Equals(fileName, "npx.cmd", StringComparison.OrdinalIgnoreCase)
-                ? Path.Combine(dir, "node_modules", "npm", "bin", "npx-cli.js")
-                : Path.Combine(dir, "node_modules", "npm", "bin", "npm-cli.js");
-            if (File.Exists(candNode) && File.Exists(cliJs))
+            string jsName = string.Equals(fileName, "npx.cmd", StringComparison.OrdinalIgnoreCase) ? "npx-cli.js" : "npm-cli.js";
+            string parentDir = Path.GetDirectoryName(dir);
+            string[][] candidates = new string[][]
             {
-                nodeExe = candNode;
-                nodeArgs = new List<string> { cliJs };
-                nodeArgs.AddRange(argsIn);
-                return true;
+                new string[] { Path.Combine(dir, "node.exe"), Path.Combine(dir, "node_modules", "npm", "bin", jsName) },
+                string.IsNullOrEmpty(parentDir) ? null : new string[]
+                {
+                    Path.Combine(parentDir, "apps", "nodejs-lts", "current", "node.exe"),
+                    Path.Combine(parentDir, "apps", "nodejs-lts", "current", "node_modules", "npm", "bin", jsName)
+                },
+                string.IsNullOrEmpty(parentDir) ? null : new string[]
+                {
+                    Path.Combine(parentDir, "apps", "nodejs", "current", "node.exe"),
+                    Path.Combine(parentDir, "apps", "nodejs", "current", "node_modules", "npm", "bin", jsName)
+                }
+            };
+            foreach (string[] pair in candidates)
+            {
+                if (pair != null && File.Exists(pair[0]) && File.Exists(pair[1]))
+                {
+                    nodeExe = pair[0];
+                    nodeArgs = new List<string> { pair[1] };
+                    nodeArgs.AddRange(argsIn);
+                    return true;
+                }
             }
         }
         catch { }
@@ -523,38 +715,10 @@ internal static class Program
         return sb.ToString();
     }
 
-    private static string QuoteBatchArg(string arg)
-    {
-        if (string.IsNullOrEmpty(arg)) return "\"\"";
-        if (arg.IndexOfAny(BatchUnsafeChars) < 0) return arg;
-        // Maintain strictly even double-quote parity so cmd.exe can never break out of quote mode on & | > < ^
-        StringBuilder sb = new StringBuilder();
-        sb.Append('"');
-        foreach (char c in arg)
-        {
-            if (c == '"') sb.Append("\"\"");
-            else if (c == '%') sb.Append("%%");
-            else sb.Append(c);
-        }
-        if (arg.EndsWith("\\", StringComparison.Ordinal))
-        {
-            sb.Append('\\');
-        }
-        sb.Append('"');
-        return sb.ToString();
-    }
-
     private static string JoinWindowsArgs(IEnumerable<string> args)
     {
         List<string> quoted = new List<string>();
         foreach (string a in args) quoted.Add(QuoteWinArg(a));
-        return string.Join(" ", quoted.ToArray());
-    }
-
-    private static string JoinBatchArgs(IEnumerable<string> args)
-    {
-        List<string> quoted = new List<string>();
-        foreach (string a in args) quoted.Add(QuoteBatchArg(a));
         return string.Join(" ", quoted.ToArray());
     }
 
@@ -568,21 +732,102 @@ internal static class Program
         return false;
     }
 
+    private static void InjectResolvedSecret(
+        string secretVal,
+        string secretArgFlag,
+        string secretEnvVar,
+        List<string> cmdArgs,
+        Dictionary<string, string> allowedEnv
+    )
+    {
+        if (string.IsNullOrEmpty(secretVal)) return;
+        if (secretArgFlag == "__PG_POSITIONAL__")
+        {
+            string cleanPgUri;
+            string pgPw;
+            SplitPostgresUriSecret(secretVal, out cleanPgUri, out pgPw);
+            if (!string.IsNullOrEmpty(cleanPgUri) && !cmdArgs.Contains(cleanPgUri))
+            {
+                cmdArgs.Add(cleanPgUri);
+            }
+            if (!string.IsNullOrEmpty(pgPw))
+            {
+                allowedEnv["PGPASSWORD"] = pgPw;
+            }
+        }
+        else if (secretArgFlag == "__POSITIONAL__")
+        {
+            if (!cmdArgs.Contains(secretVal)) cmdArgs.Add(secretVal);
+        }
+        else if (!string.IsNullOrEmpty(secretArgFlag) && !cmdArgs.Contains(secretArgFlag))
+        {
+            cmdArgs.Add(secretArgFlag);
+            cmdArgs.Add(secretVal);
+        }
+
+        if (!string.IsNullOrEmpty(secretEnvVar) && secretArgFlag != "__PG_POSITIONAL__")
+        {
+            allowedEnv[secretEnvVar] = secretVal;
+        }
+    }
+
     private static bool IsVaultPinProtected(string fullDataDir, JavaScriptSerializer ser)
     {
         string vaultPath = Path.Combine(fullDataDir, "aiconomy-vault.dpapi.json");
         if (!File.Exists(vaultPath)) return false;
-        try
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            Dictionary<string, object> vDoc = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(vaultPath, Encoding.UTF8));
-            if (vDoc != null && vDoc.ContainsKey("__vault_meta__") && vDoc["__vault_meta__"] is Dictionary<string, object>)
+            try
             {
-                Dictionary<string, object> meta = (Dictionary<string, object>)vDoc["__vault_meta__"];
-                return meta.ContainsKey("protected") && meta["protected"] is bool && (bool)meta["protected"];
+                Dictionary<string, object> vDoc = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(vaultPath, Encoding.UTF8));
+                if (vDoc == null) return true;
+                if (vDoc.ContainsKey("__vault_meta__") && vDoc["__vault_meta__"] is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> meta = (Dictionary<string, object>)vDoc["__vault_meta__"];
+                    return meta.ContainsKey("protected") && meta["protected"] is bool && (bool)meta["protected"];
+                }
+                return false;
+            }
+            catch (IOException)
+            {
+                if (attempt < 2)
+                {
+                    Thread.Sleep(20 * (attempt + 1));
+                    continue;
+                }
+                return true;
+            }
+            catch
+            {
+                // Fail closed when existing vault file cannot be parsed
+                return true;
             }
         }
-        catch { }
-        return false;
+        return true;
+    }
+
+    private static IntPtr EnsureValidStdHandle(int stdKind, bool isWrite, List<IntPtr> openedFallbacks)
+    {
+        IntPtr h = GetStdHandle(stdKind);
+        if (h != IntPtr.Zero && h != new IntPtr(-1))
+        {
+            SetHandleInformation(h, 1u, 1u);
+            return h;
+        }
+        SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES
+        {
+            nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+            lpSecurityDescriptor = IntPtr.Zero,
+            bInheritHandle = 1
+        };
+        uint access = isWrite ? 0x40000000u : 0x80000000u; // GENERIC_WRITE : GENERIC_READ
+        IntPtr nulHandle = CreateFileW("NUL", access, 3u, ref sa, 3u, 0u, IntPtr.Zero);
+        if (nulHandle != IntPtr.Zero && nulHandle != new IntPtr(-1))
+        {
+            openedFallbacks.Add(nulHandle);
+            return nulHandle;
+        }
+        return IntPtr.Zero;
     }
 
     public static int Main(string[] args)
@@ -663,6 +908,29 @@ internal static class Program
                 {
                     if (kv.Value != null) allowedEnv[kv.Key] = kv.Value.ToString();
                 }
+            }
+            bool ipcOauthMode = authSpec.ContainsKey("oauth_mode") && authSpec["oauth_mode"] is bool && (bool)authSpec["oauth_mode"];
+            if (ipcOauthMode)
+            {
+                string ipcCli = authSpec.ContainsKey("oauth_cli_bin") && authSpec["oauth_cli_bin"] != null ? authSpec["oauth_cli_bin"].ToString() : "";
+                bool ipcReq = authSpec.ContainsKey("vault_required") && authSpec["vault_required"] is bool && (bool)authSpec["vault_required"];
+                string ipcFlag = authSpec.ContainsKey("secret_arg_flag") && authSpec["secret_arg_flag"] != null ? authSpec["secret_arg_flag"].ToString() : "";
+                string ipcEnvVar = authSpec.ContainsKey("secret_env_var") && authSpec["secret_env_var"] != null ? authSpec["secret_env_var"].ToString() : vaultKey;
+                List<string> ipcTargs = new List<string>();
+                if (authSpec.ContainsKey("oauth_token_args") && authSpec["oauth_token_args"] is IEnumerable)
+                {
+                    foreach (object item in (IEnumerable)authSpec["oauth_token_args"])
+                    {
+                        if (item != null) ipcTargs.Add(item.ToString());
+                    }
+                }
+                string tok = !string.IsNullOrEmpty(ipcCli) ? ResolveCliOAuthToken(ipcCli, ipcTargs) : "";
+                if (string.IsNullOrEmpty(tok) && ipcReq)
+                {
+                    Console.Error.WriteLine("AIconomy --mcp-exec: OAuth CLI token unavailable for '" + toolName + "'.");
+                    return 3;
+                }
+                InjectResolvedSecret(tok, ipcFlag, ipcEnvVar, cmdArgs, allowedEnv);
             }
         }
         else
@@ -762,37 +1030,7 @@ internal static class Program
                 }
             }
 
-            if (!string.IsNullOrEmpty(secretVal))
-            {
-                if (secretArgFlag == "__PG_POSITIONAL__")
-                {
-                    string cleanPgUri;
-                    string pgPw;
-                    SplitPostgresUriSecret(secretVal, out cleanPgUri, out pgPw);
-                    if (!string.IsNullOrEmpty(cleanPgUri) && !cmdArgs.Contains(cleanPgUri))
-                    {
-                        cmdArgs.Add(cleanPgUri);
-                    }
-                    if (!string.IsNullOrEmpty(pgPw))
-                    {
-                        allowedEnv["PGPASSWORD"] = pgPw;
-                    }
-                }
-                else if (secretArgFlag == "__POSITIONAL__")
-                {
-                    if (!cmdArgs.Contains(secretVal)) cmdArgs.Add(secretVal);
-                }
-                else if (!string.IsNullOrEmpty(secretArgFlag) && !cmdArgs.Contains(secretArgFlag))
-                {
-                    cmdArgs.Add(secretArgFlag);
-                    cmdArgs.Add(secretVal);
-                }
-
-                if (!string.IsNullOrEmpty(secretEnvVar) && secretArgFlag != "__PG_POSITIONAL__")
-                {
-                    allowedEnv[secretEnvVar] = secretVal;
-                }
-            }
+            InjectResolvedSecret(secretVal, secretArgFlag, secretEnvVar, cmdArgs, allowedEnv);
         }
 
         if (string.IsNullOrEmpty(rawCmd))
@@ -813,10 +1051,6 @@ internal static class Program
         bool isBatch = exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
             || exePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
 
-        string fullCmdLine = isBatch
-            ? ("cmd.exe /d /s /c \"" + QuoteBatchArg(exePath) + (cmdArgs.Count > 0 ? " " + JoinBatchArgs(cmdArgs) : "") + "\"")
-            : (QuoteWinArg(exePath) + (cmdArgs.Count > 0 ? " " + JoinWindowsArgs(cmdArgs) : ""));
-
         HashSet<string> keepKeys = new HashSet<string>(allowedEnv.Keys, StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrEmpty(vaultKey)) keepKeys.Add(vaultKey);
 
@@ -826,14 +1060,35 @@ internal static class Program
             string k = de.Key != null ? de.Key.ToString() : "";
             string v = de.Value != null ? de.Value.ToString() : "";
             if (string.IsNullOrEmpty(k)) continue;
-            if (!keepKeys.Contains(k) && IsSensitiveKey(k)) continue;
+            if (string.Equals(k, "npm_config_ignore_scripts", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!keepKeys.Contains(k) && (IsSensitiveKey(k) || HijackEnvExact.Contains(k))) continue;
             childEnv[k] = v;
         }
-        if (!childEnv.ContainsKey("npm_config_ignore_scripts"))
-        {
-            childEnv["npm_config_ignore_scripts"] = "true";
-        }
+        childEnv["npm_config_ignore_scripts"] = "true";
+        childEnv["NoDefaultCurrentDirectoryInExePath"] = "1";
         foreach (KeyValuePair<string, string> kv in allowedEnv) childEnv[kv.Key] = kv.Value;
+
+        string appNameForCreate = null;
+        string fullCmdLine;
+        try
+        {
+            if (isBatch)
+            {
+                string cmdExePath;
+                fullCmdLine = PrepareBatchInvocation(exePath, cmdArgs, childEnv, out cmdExePath);
+                appNameForCreate = File.Exists(cmdExePath) ? cmdExePath : null;
+            }
+            else
+            {
+                fullCmdLine = QuoteWinArg(exePath) + (cmdArgs.Count > 0 ? " " + JoinWindowsArgs(cmdArgs) : "");
+                appNameForCreate = (Path.IsPathRooted(exePath) && File.Exists(exePath)) ? exePath : null;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("AIconomy --mcp-exec: invalid launch arguments for '" + toolName + "': " + ex.Message);
+            return 2;
+        }
 
         StringBuilder envBuilder = new StringBuilder();
         foreach (KeyValuePair<string, string> kv in childEnv)
@@ -843,12 +1098,10 @@ internal static class Program
         envBuilder.Append('\0');
         byte[] envBytes = Encoding.Unicode.GetBytes(envBuilder.ToString());
 
-        IntPtr hIn = GetStdHandle(-10);
-        IntPtr hOut = GetStdHandle(-11);
-        IntPtr hErr = GetStdHandle(-12);
-        if (hIn != IntPtr.Zero && hIn != new IntPtr(-1)) SetHandleInformation(hIn, 1, 1);
-        if (hOut != IntPtr.Zero && hOut != new IntPtr(-1)) SetHandleInformation(hOut, 1, 1);
-        if (hErr != IntPtr.Zero && hErr != new IntPtr(-1)) SetHandleInformation(hErr, 1, 1);
+        List<IntPtr> nulFallbacks = new List<IntPtr>();
+        IntPtr hIn = EnsureValidStdHandle(-10, false, nulFallbacks);
+        IntPtr hOut = EnsureValidStdHandle(-11, true, nulFallbacks);
+        IntPtr hErr = EnsureValidStdHandle(-12, true, nulFallbacks);
 
         STARTUPINFOW si = new STARTUPINFOW();
         si.cb = Marshal.SizeOf(typeof(STARTUPINFOW));
@@ -863,14 +1116,14 @@ internal static class Program
         GCHandle envHandle = GCHandle.Alloc(envBytes, GCHandleType.Pinned);
         try
         {
-            // CREATE_NO_WINDOW (0x08000000) | CREATE_UNICODE_ENVIRONMENT (0x00000400)
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_UNICODE_ENVIRONMENT (0x00000400) | CREATE_SUSPENDED (0x00000004)
             bool started = CreateProcessW(
-                null,
+                appNameForCreate,
                 mutableCmd,
                 IntPtr.Zero,
                 IntPtr.Zero,
                 true,
-                0x08000400u,
+                0x08000404u,
                 envHandle.AddrOfPinnedObject(),
                 null,
                 ref si,
@@ -886,6 +1139,7 @@ internal static class Program
             {
                 AssignProcessToJobObject(hJob, pi.hProcess);
             }
+            ResumeThread(pi.hThread);
             CloseHandle(pi.hThread);
             try
             {
@@ -902,6 +1156,10 @@ internal static class Program
         finally
         {
             envHandle.Free();
+            foreach (IntPtr nh in nulFallbacks)
+            {
+                CloseHandle(nh);
+            }
         }
     }
 }

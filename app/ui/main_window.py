@@ -38,7 +38,22 @@ from ..catalog import (
     profile_title,
 )
 from ..diagnostics import measure_tool_schema_tokens
-from ..host_apps import get_missing_host_dependencies, launch_host_app_for_tool
+from ..environment import (
+    EnvironmentSnapshot,
+    WINGET_IDS,
+    enable_unity_mcp_auto_start,
+    find_unity_hub_exe,
+    initialize_ai_client_config,
+    inspect_full_environment,
+    install_and_enable_blender_addon,
+    install_unity_mcp_server,
+    install_unity_mcp_upm_package,
+    install_uv_windows,
+    install_winget_package,
+    open_official_download,
+    required_runtimes_for_tools,
+)
+from ..host_apps import clean_desktop_launch_env, get_missing_host_dependencies, launch_host_app_for_tool
 from ..i18n import SUPPORTED_LANGUAGES, normalize_language, tr
 from ..mcp_config import (
     detect_installed_ai_clients,
@@ -48,7 +63,12 @@ from ..mcp_config import (
     sync_mcp_json_clients,
 )
 from ..oauth import supports_oauth
-from ..plugins import can_uninstall_tool_from_disk, uninstall_library_tool
+from ..plugins import (
+    can_uninstall_tool_from_disk,
+    detect_manual_tool_installed,
+    is_manual_local_tool,
+    uninstall_library_tool,
+)
 from ..processes import (
     detect_running_dcc_apps,
     enforce_tool_runtime_state,
@@ -79,8 +99,10 @@ from .dialogs import (
     BlenderSkillsDialog,
     DiagnosticsDialog,
     SettingsDialog,
+    SetupWizardDialog,
     TokenBreakdownDialog,
     ToolGearDialog,
+    TrellisInstallerDialog,
 )
 from .icons import icon_color, make_icon
 from .mixins import ProfilesMixin, TrayUpdaterMixin
@@ -92,10 +114,30 @@ from .workers import WorkerBridge, safe_emit
 class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, TrayUpdaterMixin, QMainWindow):
     """Streamlined desktop control center for MCP servers, skills, OAuth/DPAPI vault, and token budgets."""
 
-    def __init__(self, data_dir: pathlib.Path, sync_live_environment: bool = True) -> None:
+    def __init__(
+        self,
+        data_dir: pathlib.Path,
+        sync_live_environment: bool = True,
+        progress_cb: Any = None,
+        on_startup_ready: Any = None,
+    ) -> None:
         super().__init__()
         self.data_dir = data_dir
         self.sync_live_environment = sync_live_environment
+        self._startup_progress_cb = progress_cb
+        self._on_startup_ready = on_startup_ready
+        self._startup_ready_fired = False
+
+        def _report_init(pct: int, step_key: str, det_key: str = "", **fmt: Any) -> None:
+            if callable(self._startup_progress_cb):
+                eff_l = getattr(self, "lang", normalize_language(""))
+                self._startup_progress_cb(
+                    pct,
+                    tr(eff_l, step_key, **fmt),
+                    tr(eff_l, det_key, **fmt) if det_key else "",
+                )
+
+        _report_init(12, "splash_step_vault", "splash_det_vault")
         migrate_legacy_data_files(self.data_dir)
 
         self.vault = WindowsDpapiVault(self.data_dir / VAULT_FILENAME)
@@ -105,6 +147,11 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.tools: list[ToolSpec] = build_default_catalog(data_dir=self.data_dir)
         self.default_ids: set[str] = {t.id for t in self.tools}
         self.active_skills, self.meta = self.store.load_into(self.tools, vault=self.vault)
+        self.lang = normalize_language(str(self.meta.get("lang") or ""))
+        self.meta["lang"] = self.lang
+        _report_init(26, "splash_step_catalog", "splash_det_catalog", n=len(self.tools))
+
+        _report_init(38, "splash_step_clients", "splash_det_clients")
         self.installed_clients: set[str] = detect_installed_ai_clients()
 
         self.sort_key = str(self.meta.get("sort_key", "enabled"))
@@ -119,6 +166,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.tray_notified = False
         self.force_quit = False
         self._has_nvidia_gpu = False
+        self._gpu_total_mb = 0
 
         self.bridge = WorkerBridge()
         self.bridge.health_done.connect(self._on_health_results)
@@ -138,10 +186,18 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.bridge.schema_measure_done.connect(self._on_bg_schema_measure_done)
         self.bridge.auto_heal_done.connect(self._on_auto_heal_done)
         self.bridge.remote_catalog_done.connect(self._on_remote_catalog_done)
+        self.bridge.sync_configs_done.connect(self._on_sync_configs_done)
+        self.bridge.env_scan_done.connect(self._on_bg_env_scan_done)
+        self.bridge.setup_action_done.connect(self._on_bg_setup_action_done)
         self._installing_tool_ids: set[str] = set()
         self._uninstalling_tool_ids: set[str] = set()
+        self._updating_tool_ids: set[str] = set()
         self._heal_busy = False
         self._remote_catalog_busy = False
+        self._env_scan_busy = False
+        self._setup_action_busy = False
+        self._env_snapshot: EnvironmentSnapshot | None = None
+        self._pending_retry_install_tool_id: str = ""
 
         self.runtime_started = False
         self._runtime_state = "probing"  # probing | stopped | starting | running | stopping
@@ -154,6 +210,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._sync_pending_ids: set[str] = set()
         self._sync_stop_ids: set[str] = set()
         self._sync_restart_ids: set[str] = set()
+        self._sync_force_remove_keys: set[str] = set()
         self._sync_debounce = QTimer(self)
         self._sync_debounce.setSingleShot(True)
         self._sync_debounce.setInterval(400)
@@ -165,8 +222,6 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._last_warn_time: dict[str, float] = {}
         self._latest_live_map: dict[str, str] = {}
 
-        self.lang = normalize_language(str(self.meta.get("lang") or ""))
-        self.meta["lang"] = self.lang
         self.updating_busy = False
         self.checking_plugins_busy = False
         self.latest_app_check: UpdateCheckResult | None = None
@@ -178,6 +233,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.setWindowIcon(create_app_icon())
         self.resize(1280, 740)
 
+        _report_init(52, "splash_step_ui", "splash_det_ui")
         self._build_ui()
         self._build_tray()
         self._apply_theme(self.meta.get("theme", "dark"))
@@ -201,9 +257,11 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._rebuild_project_filter_combo()
         self._rebuild_profile_combo()
         self._refresh_table()
+        _report_init(68, "splash_step_plugins", "splash_det_plugins", n=len(self.tools))
         self._refresh_plugins_tab()
         self._refresh_logs_tab()
         self._update_vram_bar()
+        _report_init(82, "splash_step_probe", "splash_det_probe")
 
         app_inst = QApplication.instance()
         if app_inst is not None:
@@ -214,9 +272,10 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.tick_timer.start(1000)
 
         # Passive startup: never auto-start services on open; probe live state first
-        QTimer.singleShot(200, self._run_initial_runtime_probe)
-        QTimer.singleShot(900, lambda: self.run_plugin_update_check(manual=False))
-        QTimer.singleShot(1400, self._run_startup_app_update_check)
+        QTimer.singleShot(200, self, self._run_initial_runtime_probe)
+        QTimer.singleShot(550, self, self._run_env_readiness_scan)
+        QTimer.singleShot(900, self, lambda: self.run_plugin_update_check(manual=False))
+        QTimer.singleShot(1400, self, self._run_startup_app_update_check)
 
     @property
     def projects_map(self) -> dict[str, str]:
@@ -225,6 +284,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
     def workspace_tools(self) -> list[ToolSpec]:
         return [t for t in self.tools if getattr(t, "in_workspace", True)]
 
+    def _default_active_clients_map(self) -> dict[str, bool]:
+        """Default client map targeting detected installed AI clients (fallback to AGY if none detected)."""
+        inst = set(getattr(self, "installed_clients", set()) or set())
+        if not inst:
+            return {c: (c == "AGY") for c, _ in AI_CLIENTS}
+        return {c: (c in inst) for c, _ in AI_CLIENTS}
+
     def get_visible_client_codes(self) -> list[str]:
         all_codes = [c for c, _ in AI_CLIENTS]
         raw = self.meta.get("visible_clients")
@@ -232,7 +298,16 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             filtered = [c for c in all_codes if c in raw]
             if filtered:
                 return filtered
-        return all_codes
+        # Auto-dynamic: show installed AI editors + any editor actively toggled on a workspace tool
+        inst = set(getattr(self, "installed_clients", set()) or set())
+        used = {
+            c
+            for t in self.workspace_tools()
+            for c, on in t.clients.items()
+            if on
+        }
+        auto_vis = [c for c in all_codes if c in (inst | used)]
+        return auto_vis if auto_vis else all_codes
 
     def _tool_needs_vault_key(self, t: ToolSpec) -> bool:
         if getattr(t, "auth_mode", "key") == "oauth" and supports_oauth(t.id):
@@ -310,6 +385,12 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         top_bar.addWidget(self.btn_runtime)
 
         top_bar.addStretch()
+
+        self.btn_setup = QPushButton(tr(self.lang, "btn_setup"))
+        self.btn_setup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_setup.setToolTip(tr(self.lang, "tip_setup"))
+        self.btn_setup.clicked.connect(self.open_setup_wizard)
+        top_bar.addWidget(self.btn_setup)
 
         self.btn_diagnostics = QPushButton(tr(self.lang, "btn_diagnostics"))
         self.btn_diagnostics.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -399,6 +480,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
     def _refresh_toolbar_icons(self) -> None:
         is_light = self.meta.get("theme", "dark") == "light"
         col = icon_color(is_light, muted=False)
+        if hasattr(self, "btn_setup"):
+            self.btn_setup.setIcon(make_icon("download" if self._setup_missing_count() > 0 else "check", col, 15))
         self.btn_diagnostics.setIcon(make_icon("activity", col, 15))
         self.btn_settings.setIcon(make_icon("sliders", col, 15))
         self.btn_more.setIcon(make_icon("more", col, 15))
@@ -438,12 +521,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             icon_name = "stop"
             ic_col = "#92400e" if is_light else "#fcd34d"
         else:
+            has_enabled = any(t.enabled for t in self.workspace_tools())
             obj_name = "runtimeStartBtn"
             text = tr(self.lang, "btn_start_tools")
-            tip = tr(self.lang, "tip_start_tools")
-            enabled = True
+            tip = tr(self.lang, "tip_start_tools" if has_enabled else "tip_start_no_enabled")
+            enabled = has_enabled
             icon_name = "play"
-            ic_col = "#ffffff"
+            ic_col = "#ffffff" if has_enabled else ("#64748b" if is_light else "#94a3b8")
 
         prev_obj = self.btn_runtime.objectName()
         self.btn_runtime.setObjectName(obj_name)
@@ -574,6 +658,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._sync_pending_ids.clear()
         self._sync_stop_ids.clear()
         self._sync_restart_ids.clear()
+        self._sync_force_remove_keys.clear()
         self._runtime_epoch += 1
         self._set_runtime_ui_state("starting")
         self.set_status(tr(self.lang, "msg_tools_starting"))
@@ -652,6 +737,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._sync_pending_ids.clear()
         self._sync_stop_ids.clear()
         self._sync_restart_ids.clear()
+        self._sync_force_remove_keys.clear()
         self._runtime_epoch += 1
         self._set_runtime_ui_state("stopping")
         self.set_status(tr(self.lang, "msg_tools_stopping"))
@@ -725,6 +811,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self.logs.add("INFO", tr(self.lang, "log_src_runtime"), summary_msg)
             self._refresh_logs_tab()
             self.set_status(summary_msg)
+        if not self._startup_ready_fired:
+            self._startup_ready_fired = True
+            cb = getattr(self, "_on_startup_ready", None)
+            self._on_startup_ready = None
+            self._startup_progress_cb = None
+            if callable(cb):
+                cb()
 
     def _on_bg_schema_measure_done(self, measured: dict[str, int], _count: int) -> None:
         if not isinstance(measured, dict) or not measured:
@@ -737,6 +830,10 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
     def _show_more_menu(self) -> None:
         menu = QMenu(self)
+        act_setup = QAction(tr(self.lang, "menu_open_setup"), self)
+        act_setup.triggered.connect(self.open_setup_wizard)
+        menu.addAction(act_setup)
+
         act_scan = QAction(tr(self.lang, "menu_scan_now"), self)
         act_scan.triggered.connect(self.run_health_scan)
         menu.addAction(act_scan)
@@ -848,6 +945,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.btn_new_profile.setText(tr(self.lang, "btn_new_profile"))
         self.btn_new_profile.setToolTip(tr(self.lang, "tip_new_profile"))
         self._apply_runtime_button_visuals()
+        self._update_setup_button_label()
         self.btn_diagnostics.setText(tr(self.lang, "btn_diagnostics"))
         self.btn_settings.setText(tr(self.lang, "btn_settings"))
         self.btn_more.setToolTip(tr(self.lang, "btn_more_tip"))
@@ -881,6 +979,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._update_log_headers()
         self._update_log_selection_ui()
         self._update_panel_header_indicators()
+        self._retranslate_empty_workspace_card()
         self._update_tab_titles()
 
     def _apply_theme(self, mode: str) -> None:
@@ -899,6 +998,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         target_tools: list[ToolSpec] | None = None,
         allow_stop: bool = True,
         restart_running: bool = False,
+        force_remove_keys: set[str] | None = None,
     ) -> None:
         if not self.sync_live_environment:
             return
@@ -909,15 +1009,19 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self._sync_stop_ids.update(ids)
         if restart_running:
             self._sync_restart_ids.update(ids)
+        if force_remove_keys:
+            self._sync_force_remove_keys.update(k for k in force_remove_keys if k)
         self._sync_debounce.start()
 
     def _flush_live_sync(self) -> None:
         target_ids = set(self._sync_pending_ids)
         stop_ids = set(self._sync_stop_ids)
         restart_ids = set(self._sync_restart_ids)
+        explicit_force_keys = set(self._sync_force_remove_keys)
         self._sync_pending_ids.clear()
         self._sync_stop_ids.clear()
         self._sync_restart_ids.clear()
+        self._sync_force_remove_keys.clear()
 
         tools_snap = copy.deepcopy(self.tools)
         ws_snap = [x for x in tools_snap if getattr(x, "in_workspace", True)]
@@ -930,13 +1034,15 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
         def worker() -> None:
             measured_schemas: dict[str, int] = {}
+            started_ports: list[int] = []
+            restarted_http: list[ToolSpec] = []
             with self._sync_lock:
                 if self._runtime_epoch != epoch_snap:
                     return
                 allow_start_flag = bool(self.runtime_started and self._runtime_state == "running")
                 for t_obj in tools_snap:
                     if t_obj.id in target_ids and (getattr(t_obj, "in_workspace", True) or t_obj.id in stop_ids):
-                        enforce_tool_runtime_state(
+                        note = enforce_tool_runtime_state(
                             t_obj,
                             proj_snap,
                             allow_stop=(t_obj.id in stop_ids),
@@ -944,10 +1050,10 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                             restart_if_running=(t_obj.id in restart_ids),
                             lang=lang_snap,
                         )
-                        if t_obj.id in restart_ids and t_obj.enabled and t_obj.id in ("serena", "unity_mcp"):
-                            tok_val = measure_tool_schema_tokens(t_obj, self.vault)
-                            if isinstance(tok_val, int) and tok_val > 0:
-                                measured_schemas[schema_cache_key(t_obj)] = tok_val
+                        if note and t_obj.port and t_obj.enabled and allow_start_flag:
+                            started_ports.append(int(t_obj.port))
+                        if (note or t_obj.id in restart_ids) and t_obj.enabled and allow_start_flag and t_obj.id in ("serena", "unity_mcp"):
+                            restarted_http.append(t_obj)
                 bs_tool = next((x for x in tools_snap if x.id == "blender_skills"), None)
                 if bs_tool:
                     sync_blender_skills_on_disk(
@@ -971,7 +1077,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     x.mcp_server_key
                     for x in tools_snap
                     if x.id in stop_ids and x.mcp_server_key and not getattr(x, "in_workspace", True)
-                }
+                } | explicit_force_keys
                 sync_mcp_json_clients(
                     tools_snap,
                     self.vault,
@@ -980,6 +1086,12 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     runtime_active=allow_start_flag,
                     extra_managed_keys=removed_keys,
                 )
+                if started_ports:
+                    wait_for_started_ports(started_ports, timeout=2.5)
+                for t_http in restarted_http:
+                    tok_val = measure_tool_schema_tokens(t_http, self.vault)
+                    if isinstance(tok_val, int) and tok_val > 0:
+                        measured_schemas[schema_cache_key(t_http)] = tok_val
                 eff_lang = self.lang
                 live_map = scan_live_process_locations(lang=eff_lang)
                 out = []
@@ -1000,7 +1112,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             if measured_schemas:
                 safe_emit(self.bridge.schema_measure_done, measured_schemas, len(measured_schemas))
             if self.lang == eff_lang:
-                safe_emit(self.bridge.health_done, out, live_map, True)
+                safe_emit(self.bridge.health_done, out, live_map, True, epoch_snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1051,13 +1163,17 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._save_state()
         if self._runtime_state == "running" and not any(t.enabled for t in self.workspace_tools()):
             self._set_runtime_ui_state("stopped")
+        else:
+            self._apply_runtime_button_visuals()
+            self._rebuild_tray_menu()
         state_word = tr(self.lang, "client_on" if tool.enabled else "client_off").lower()
         self.logs.add("DBG", tool.name, tr(self.lang, "log_tool_toggled", state=state_word))
         self._set_config_status(tr(self.lang, "msg_tool_toggled", name=tool.name, state=state_word))
         self._refresh_table()
         self._refresh_logs_tab()
         self._update_vram_visibility()
-        self._sync_live_environment_async(target_tools=[tool])
+        fkeys = {tool.mcp_server_key} if (not tool.enabled and tool.mcp_server_key) else None
+        self._sync_live_environment_async(target_tools=[tool], force_remove_keys=fkeys)
 
     def _toggle_client(self, tool: ToolSpec, client_code: str, checked: bool) -> None:
         tool.clients[client_code] = checked
@@ -1067,7 +1183,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         state_word = tr(self.lang, "client_on" if checked else "client_off").lower()
         self._set_config_status(tr(self.lang, "msg_client_toggled", name=tool.name, code=client_code, state=state_word))
         self._refresh_table()
-        self._sync_live_environment_async(target_tools=[])
+        fkeys = {tool.mcp_server_key} if (not checked and tool.mcp_server_key) else None
+        self._sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
 
     def _update_bulk_client_buttons(self) -> None:
         ws_tools = self.workspace_tools()
@@ -1139,7 +1256,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._set_config_status(msg)
         self._refresh_table()
         self._refresh_logs_tab()
-        self._sync_live_environment_async(target_tools=[])
+        fkeys = {t.mcp_server_key for t in ws_tools if t.mcp_server_key and not t.clients.get(client_code, False)}
+        self._sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
 
     def _show_bulk_client_menu(self, client_code: str, btn: QPushButton, pos: Any) -> None:
         menu = QMenu(self)
@@ -1173,7 +1291,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             for o in tool.options:
                 o.enabled = def_opts.get(o.key, False)
         else:
-            tool.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+            tool.clients = self._default_active_clients_map()
             if tool.scope_selectable:
                 tool.project_scope = "GLOBAL"
             tool.auth_mode = "key"
@@ -1194,11 +1312,79 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             restart_running=(tool.id in ("serena", "unity_mcp") and tool.enabled),
         )
 
+    def open_trellis_installer(self, tool: ToolSpec) -> bool:
+        """Open the interactive TRELLIS GPU tier installer (Q4 8GB+ / Q8 12-16GB+ / F16 24GB+)."""
+        dlg = TrellisInstallerDialog(self, tool)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.result_dest_dir:
+            return False
+        tool.param_value = dlg.result_dest_dir
+        if dlg.result_version:
+            clean_v = dlg.result_version.strip().lstrip("vV")
+            if clean_v:
+                tool.version = f"v{clean_v}"
+        if dlg.result_tier == "q4" and tool.modes:
+            tool.mode_index = 0
+        elif dlg.result_tier in ("q8", "f16") and len(tool.modes) > 1:
+            tool.mode_index = 1
+        if not getattr(tool, "in_workspace", True):
+            self.add_tool_to_workspace(tool)
+        else:
+            tool.installed = True
+            tool.live_location_detail = resolve_disk_location(tool, self.projects_map, self._latest_live_map, lang=self.lang)
+            self._save_state()
+            self._refresh_table()
+            self._refresh_plugins_tab()
+        self._update_vram_visibility()
+        return True
+
     def install_and_add_tool(self, tool: ToolSpec) -> None:
         """Download & install an uninstalled library plugin onto the PC, then add it to the Tools workspace."""
         if getattr(tool, "in_workspace", True):
             return
         if getattr(tool, "installed", False):
+            self.add_tool_to_workspace(tool)
+            return
+        if tool.id == "trellis":
+            if not self.sync_live_environment or not self.isVisible():
+                self._run_library_install([tool], enable_after=False)
+                return
+            self.open_trellis_installer(tool)
+            return
+        if is_manual_local_tool(tool):
+            found, _found_path = detect_manual_tool_installed(tool, self.projects_map)
+            if found:
+                self.add_tool_to_workspace(tool)
+                return
+            if not self.sync_live_environment or not self.isVisible():
+                self._run_library_install([tool], enable_after=False)
+                return
+            title_key = "manual_unity_pipe_title"
+            body_key = "manual_unity_pipe_body"
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle(tr(self.lang, title_key))
+            box.setText(tr(self.lang, body_key))
+            btn_pick = box.addButton(tr(self.lang, "manual_btn_pick_folder"), QMessageBox.ButtonRole.AcceptRole)
+            btn_guide = box.addButton(tr(self.lang, "manual_btn_open_guide"), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(tr(self.lang, "btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_pick)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_guide:
+                open_official_download(tool.repo_url)
+                return
+            if clicked != btn_pick:
+                return
+            folder = QFileDialog.getExistingDirectory(self, tr(self.lang, "manual_pick_unity_title"), tool.param_value or "")
+            if not folder:
+                return
+            prev_val = tool.param_value
+            tool.param_value = folder
+            ok_dir, _p = detect_manual_tool_installed(tool, self.projects_map)
+            if not ok_dir:
+                tool.param_value = prev_val
+                QMessageBox.warning(self, tr(self.lang, title_key), tr(self.lang, "manual_folder_invalid_unity", path=folder))
+                return
             self.add_tool_to_workspace(tool)
             return
         self._run_library_install([tool], enable_after=False)
@@ -1207,16 +1393,25 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         """Add an installed tool to the active Tools workspace."""
         if getattr(tool, "in_workspace", True):
             return
+        was_installed = bool(getattr(tool, "installed", False))
         tool.installed = True
         tool.in_workspace = True
         tool.enabled = False
+        if self.installed_clients and (
+            not was_installed or not any(tool.clients.get(c, False) for c in self.installed_clients)
+        ):
+            tool.clients = self._default_active_clients_map()
         tool.health_state = "off"
         tool.last_ping = tr(self.lang, "st_disabled")
         tool.live_location_detail = resolve_disk_location(tool, self.projects_map, self._latest_live_map, lang=self.lang)
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
+        self._update_setup_button_label()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
         self._refresh_table()
         self._refresh_plugins_tab()
         if self._tool_needs_vault_key(tool):
@@ -1239,11 +1434,16 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         if self._runtime_state == "running" and not any(t.enabled for t in self.workspace_tools()):
             self._set_runtime_ui_state("stopped")
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
+        self._update_setup_button_label()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
         self._refresh_table()
         self._refresh_plugins_tab()
+        self._update_vram_visibility()
         msg = tr(self.lang, "msg_ws_removed", name=tool.name)
         self.logs.add("INFO", tool.name, msg)
         if was_enabled:
@@ -1281,8 +1481,27 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         if clicked == btn_uninst:
             self._run_library_uninstall(tool)
 
+    def prompt_uninstall_library_tool(self, tool: ToolSpec) -> None:
+        """Uninstall a hidden/library-installed tool directly from PC without re-adding it to Tools."""
+        if not can_uninstall_tool_from_disk(tool):
+            return
+        if not self.sync_live_environment or not self.isVisible():
+            self._run_library_uninstall(tool)
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr(self.lang, "rem_choice_title"))
+        box.setText(f"<b>{tr(self.lang, 'rem_choice_hdr', name=tool.name)}</b>")
+        box.setInformativeText(tr(self.lang, "rem_confirm_uninstall_body", name=tool.name))
+        btn_uninst = box.addButton(tr(self.lang, "rem_btn_uninstall_pc"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton(tr(self.lang, "btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+        if box.clickedButton() == btn_uninst:
+            self._run_library_uninstall(tool)
+
     def _run_library_uninstall(self, tool: ToolSpec) -> None:
-        if tool.id in self._uninstalling_tool_ids:
+        if tool.id in self._uninstalling_tool_ids or tool.id in getattr(self, "_updating_tool_ids", set()):
             return
         was_enabled = bool(tool.enabled)
         tool.enabled = False
@@ -1302,24 +1521,34 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _finalize_tool_uninstalled_state(self, tool_obj: ToolSpec) -> None:
+        tool_obj.enabled = False
+        tool_obj.in_workspace = False
+        tool_obj.installed = False
+        tool_obj.has_update = False
+        tool_obj.latest_version = ""
+        tool_obj.health_state = "off"
+        tool_obj.last_ping = tr(self.lang, "st_disabled")
+        if self._runtime_state == "running" and not any(t.enabled for t in self.workspace_tools()):
+            self._set_runtime_ui_state("stopped")
+        self._save_state()
+        self._rebuild_kind_filter_combo()
+        self._rebuild_tag_filter_combo()
+        self._rebuild_plugin_filter_combos()
+        self._update_tab_titles()
+        self._update_setup_button_label()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
+        self._refresh_table()
+        self._refresh_plugins_tab()
+        self._update_vram_visibility()
+
     def _on_lib_uninstall_done(self, tool_id: str, ok: bool, msg: str, raw_log: str) -> None:
         self._uninstalling_tool_ids.discard(tool_id)
         tool_obj = next((t for t in self.tools if t.id == tool_id), None)
         t_name = tool_obj.name if tool_obj else tool_id
         if ok and tool_obj is not None:
-            tool_obj.enabled = False
-            tool_obj.in_workspace = False
-            tool_obj.installed = False
-            tool_obj.health_state = "off"
-            tool_obj.last_ping = tr(self.lang, "st_disabled")
-            if self._runtime_state == "running" and not any(t.enabled for t in self.workspace_tools()):
-                self._set_runtime_ui_state("stopped")
-            self._save_state()
-            self._rebuild_tag_filter_combo()
-            self._rebuild_plugin_filter_combos()
-            self._update_tab_titles()
-            self._refresh_table()
-            self._refresh_plugins_tab()
+            self._finalize_tool_uninstalled_state(tool_obj)
             st_msg = tr(self.lang, "msg_tool_uninstalled", name=t_name)
             self.logs.add("INFO", t_name, st_msg, raw_log or msg)
             self.set_status(st_msg)
@@ -1328,6 +1557,19 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self.logs.add("ERR", t_name, err_msg, raw_log or msg)
             self.set_status(err_msg)
             self._refresh_plugins_tab()
+            if self.isVisible() and tool_obj is not None:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle(tr(self.lang, "rem_uninstall_fail_title"))
+                box.setText(tr(self.lang, "rem_uninstall_fail_body", name=t_name, msg=msg))
+                btn_force = box.addButton(tr(self.lang, "rem_btn_force_clean"), QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton(tr(self.lang, "btn_close"), QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() == btn_force:
+                    self._finalize_tool_uninstalled_state(tool_obj)
+                    st_msg = tr(self.lang, "msg_tool_uninstalled", name=t_name)
+                    self.logs.add("WARN", t_name, st_msg, f"Force-cleared after uninstall error: {msg}")
+                    self.set_status(st_msg)
         self._refresh_logs_tab()
 
     # --- DIALOG LAUNCHERS ---
@@ -1350,6 +1592,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     tool.health_state = "idle"
                     tool.last_ping = tr(self.lang, "st_stopped_standby")
                 self._save_state()
+                self._apply_runtime_button_visuals()
+                self._rebuild_tray_menu()
                 disk_msg = f"{len(self.active_skills)}/94"
                 self.logs.add(
                     "INFO",
@@ -1404,6 +1648,97 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     restart_running=(changed and tool.id in ("serena", "unity_mcp") and tool.enabled),
                 )
 
+    def open_setup_wizard(self) -> None:
+        dlg = SetupWizardDialog(self, initial_snapshot=self._env_snapshot)
+        dlg.exec()
+        self._run_env_readiness_scan()
+
+    def _setup_missing_count(self) -> int:
+        if self._env_snapshot is None:
+            return 0
+        ws = self.workspace_tools()
+        ws_ids = {t.id for t in ws}
+        req_rts = set(required_runtimes_for_tools(ws).keys())
+        return self._env_snapshot.missing_summary_count(ws_ids, required_runtimes=req_rts)
+
+    def _update_setup_button_label(self) -> None:
+        if not hasattr(self, "btn_setup"):
+            return
+        miss = self._setup_missing_count()
+        self.btn_setup.setText(tr(self.lang, "btn_setup_issues", n=miss) if miss > 0 else tr(self.lang, "btn_setup"))
+        self.btn_setup.setToolTip(tr(self.lang, "tip_setup"))
+        is_light = self.meta.get("theme", "dark") == "light"
+        col = "#b45309" if (miss > 0 and is_light) else ("#fcd34d" if miss > 0 else icon_color(is_light, muted=False))
+        self.btn_setup.setIcon(make_icon("download" if miss > 0 else "check", col, 15))
+
+    def _run_env_readiness_scan(self) -> None:
+        if self._env_scan_busy or not self.sync_live_environment:
+            return
+        self._env_scan_busy = True
+        proj_snap = dict(self.projects_map)
+
+        def worker() -> None:
+            try:
+                snap = inspect_full_environment(proj_snap, fetch_versions=False)
+                safe_emit(self.bridge.env_scan_done, snap)
+            except Exception:
+                self._env_scan_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_bg_env_scan_done(self, snap: EnvironmentSnapshot) -> None:
+        self._env_scan_busy = False
+        self._apply_env_snapshot(snap)
+
+    def _apply_env_snapshot(self, snap: EnvironmentSnapshot) -> None:
+        prev_clients = set(self.installed_clients)
+        self._env_snapshot = snap
+        self.installed_clients = set(snap.installed_client_codes)
+        self._update_setup_button_label()
+        if hasattr(self, "table") and self.installed_clients != prev_clients and not self.meta.get("visible_clients"):
+            self._refresh_table()
+        elif hasattr(self, "bulk_client_btns"):
+            self._update_bulk_client_buttons()
+        self._refresh_host_dep_banner()
+
+    def _run_inline_setup_action(
+        self,
+        action_id: str,
+        busy_msg: str,
+        fn: Any,
+        retry_tool_id: str = "",
+    ) -> None:
+        if self._setup_action_busy:
+            return
+        self._setup_action_busy = True
+        self._pending_retry_install_tool_id = retry_tool_id
+        self.set_status(busy_msg)
+
+        def worker() -> None:
+            try:
+                ok, msg = fn()
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            safe_emit(self.bridge.setup_action_done, action_id, ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_bg_setup_action_done(self, action_id: str, ok: bool, msg: str) -> None:
+        self._setup_action_busy = False
+        retry_tid = self._pending_retry_install_tool_id
+        self._pending_retry_install_tool_id = ""
+        self.logs.add("INFO" if ok else "WARN", tr(self.lang, "setup_log_src"), msg)
+        self.set_status(msg)
+        self._refresh_logs_tab()
+        self._run_env_readiness_scan()
+        if ok and self.sync_live_environment:
+            self._sync_live_environment_async(target_tools=list(self.workspace_tools()))
+            QTimer.singleShot(1200, self, self.run_health_scan)
+            if retry_tid:
+                retry_tool = next((t for t in self.tools if t.id == retry_tid), None)
+                if retry_tool is not None:
+                    QTimer.singleShot(400, self, lambda t=retry_tool: self._run_library_install([t], enable_after=False))
+
     def open_settings(self, initial_tab: int = 0, focus_key: str = "") -> None:
         dlg = SettingsDialog(self, initial_tab=initial_tab, focus_key=focus_key)
         dlg.exec()
@@ -1455,9 +1790,12 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self._run_silent_live_watch()
 
         if self.seconds_left % 10 == 0:
-            self._update_vram_bar()
+            ws_ids = {t.id for t in self.workspace_tools()}
+            if "trellis" in ws_ids or self._should_show_trellis_controls():
+                self._update_vram_bar()
             self._check_idle_http_autostop()
-            if self.meta.get("auto_detect_apps", True):
+            has_dcc_tools = bool(ws_ids & {"unity_mcp", "unity_pipeline", "blender_mcp", "trellis"})
+            if self.meta.get("auto_detect_apps", True) and (has_dcc_tools or self.last_detected_apps.get("trellis_server")):
                 self._check_dcc_auto_switch()
 
     def _run_silent_live_watch(self) -> None:
@@ -1470,6 +1808,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         missing_keys = self._missing_required_vault_keys()
         locked_keys = self._locked_vault_keys()
         rt_active = bool(self.runtime_started and self._runtime_state == "running")
+        epoch_snap = self._runtime_epoch
 
         def worker() -> None:
             try:
@@ -1488,8 +1827,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                         locked_vault_keys=locked_keys,
                     )
                     out.append((t.id, ok, h_state, ping_str, ms, detail, loc_detail))
-                if self.lang == eff_lang:
-                    safe_emit(self.bridge.health_done, out, live_map, True)
+                if self.lang == eff_lang and self._runtime_epoch == epoch_snap:
+                    safe_emit(self.bridge.health_done, out, live_map, True, epoch_snap)
             finally:
                 self._live_watch_busy = False
 
@@ -1509,16 +1848,35 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _should_show_trellis_controls(self) -> bool:
+        trellis_on = any(t.id == "trellis" and getattr(t, "in_workspace", True) and t.enabled for t in self.tools)
+        trellis_running = bool(self.last_detected_apps.get("trellis_server")) or ("trellis" in self._latest_live_map)
+        return bool(trellis_running or (self._has_nvidia_gpu and trellis_on))
+
+    def _has_trellis_installed_or_active(self) -> bool:
+        if self._should_show_trellis_controls():
+            return True
+        tr_tool = next((t for t in self.tools if t.id == "trellis"), None)
+        if tr_tool is None or not tr_tool.param_value:
+            return False
+        rt_dir = pathlib.Path(tr_tool.param_value) / "runtime"
+        return (rt_dir / "trellis-server.exe").is_file() or (rt_dir / "trellis-cli.exe").is_file()
+
     def _update_vram_visibility(self) -> None:
-        trellis_on = any(t.id == "trellis" and t.enabled for t in self.tools)
+        trellis_on = any(t.id == "trellis" and getattr(t, "in_workspace", True) and t.enabled for t in self.tools)
         trellis_running = bool(self.last_detected_apps.get("trellis_server")) or ("trellis" in self._latest_live_map)
         show_vram = self._has_nvidia_gpu and (trellis_on or trellis_running)
         self.vram_bar.setVisible(show_vram)
         self.btn_vram_free.setVisible(show_vram)
+        show_tray_vram = self._should_show_trellis_controls()
+        if getattr(self, "_last_tray_vram_visible", None) != show_tray_vram:
+            self._last_tray_vram_visible = show_tray_vram
+            self._rebuild_tray_menu()
 
     def _on_vram_done(self, name: str, used_mb: int, total_mb: int) -> None:
         self._vram_busy = False
         self._has_nvidia_gpu = total_mb > 0
+        self._gpu_total_mb = max(0, int(total_mb or 0))
         if total_mb > 0:
             self.vram_bar.setMaximum(total_mb)
             self.vram_bar.setValue(used_mb)
@@ -1550,11 +1908,16 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
     def _on_dcc_done(self, cur: dict[str, bool]) -> None:
         self._dcc_busy = False
-        if cur.get("unity") and not self.last_detected_apps.get("unity"):
+        ws = self.workspace_tools()
+        has_unity_ws = any(t.id in ("unity_mcp", "unity_pipeline") for t in ws)
+        unity_already_on = any(t.id in ("unity_mcp", "unity_pipeline") and t.enabled for t in ws)
+        has_blender_ws = any(t.id == "blender_mcp" for t in ws)
+        blender_already_on = any(t.id == "blender_mcp" and t.enabled for t in ws)
+        if cur.get("unity") and not self.last_detected_apps.get("unity") and has_unity_ws and not unity_already_on:
             self.set_status(
                 tr(self.lang, "msg_dcc_detected", app="Unity Editor", prof=profile_title("unity_shader", self.lang))
             )
-        elif cur.get("blender") and not self.last_detected_apps.get("blender"):
+        elif cur.get("blender") and not self.last_detected_apps.get("blender") and has_blender_ws and not blender_already_on:
             self.set_status(
                 tr(self.lang, "msg_dcc_detected", app="Blender", prof=profile_title("modeling_3d", self.lang))
             )
@@ -1576,6 +1939,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         missing_keys = self._missing_required_vault_keys()
         locked_keys = self._locked_vault_keys()
         rt_active = bool(self.runtime_started and self._runtime_state == "running")
+        epoch_snap = self._runtime_epoch
 
         def worker() -> None:
             out = []
@@ -1596,11 +1960,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     out.append((t.id, ok, h_state, ping_str, ms, detail, loc_detail))
             finally:
                 self._health_busy = False
+            if self._runtime_epoch != epoch_snap:
+                return
             if self.lang == lang_snap:
-                safe_emit(self.bridge.health_done, out, live_map, False)
+                safe_emit(self.bridge.health_done, out, live_map, False, epoch_snap)
             else:
                 self._health_pending = True
-                safe_emit(self.bridge.health_done, [], None, True)
+                safe_emit(self.bridge.health_done, [], None, True, epoch_snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1609,12 +1975,15 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         results: list[tuple[str, bool, str, str, int, str, str]],
         live_map: dict[str, str] | None = None,
         silent: bool = False,
+        epoch: int = -1,
     ) -> None:
         if getattr(self, "_shutdown_done", False) or getattr(self, "_is_closing", False) or not self.data_dir.is_dir():
             return
+        if epoch >= 0 and epoch != self._runtime_epoch:
+            return
         if getattr(self, "_health_pending", False) and not self._health_busy:
             self._health_pending = False
-            QTimer.singleShot(20, self.run_health_scan)
+            QTimer.singleShot(20, self, self.run_health_scan)
             if not results:
                 return
         if isinstance(live_map, dict):
@@ -1671,6 +2040,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 results,
                 runtime_running=bool(self.runtime_started and self._runtime_state == "running"),
                 lang=self.lang,
+                projects_map=self.projects_map,
             )
             now_h = time.monotonic()
             for plan in bg_plans:
@@ -1680,20 +2050,23 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     self._run_log_auto_heal(plan, auto_triggered=True)
 
         self._update_vram_visibility()
+        has_open_popup = QApplication.activePopupWidget() is not None
         if silent:
-            if QApplication.activePopupWidget() is None:
+            if not has_open_popup:
                 self._refresh_host_dep_banner()
                 if state_changed:
                     self._refresh_table()
             return
 
-        self._refresh_table()
-        self._refresh_host_dep_banner()
+        if not has_open_popup:
+            self._refresh_table()
+            self._refresh_host_dep_banner()
         self._refresh_logs_tab()
         self._update_vram_bar()
         self.set_status(tr(self.lang, "msg_scan_done"))
 
     def _refresh_host_dep_banner(self) -> None:
+        self._update_setup_button_label()
         if not hasattr(self, "host_dep_banner"):
             return
         while self.host_dep_btns_lay.count():
@@ -1702,13 +2075,38 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             if w is not None:
                 w.deleteLater()
 
-        if not self.runtime_started:
-            self.host_dep_banner.hide()
-            return
+        missing: list[dict[str, Any]] = []
+        snap = self._env_snapshot
+        if snap is not None:
+            if not snap.installed_client_codes:
+                missing.append(
+                    {
+                        "action": "open_setup",
+                        "host": "clients",
+                        "title": tr(self.lang, "banner_no_clients"),
+                        "detail": tr(self.lang, "setup_no_clients_warn"),
+                        "btn_label": tr(self.lang, "banner_btn_open_setup"),
+                    }
+                )
+            elif snap.unopened_client_codes:
+                unopened_names = ", ".join(c.name for c in snap.clients if c.state == "installed_unopened")
+                missing.append(
+                    {
+                        "action": "init_unopened_clients",
+                        "host": "clients",
+                        "title": tr(self.lang, "banner_unopened_clients", names=unopened_names),
+                        "detail": tr(self.lang, "setup_client_unopened_hint"),
+                        "btn_label": tr(self.lang, "banner_btn_init_clients"),
+                        "codes": sorted(snap.unopened_client_codes),
+                    }
+                )
 
-        missing = get_missing_host_dependencies(
-            self.workspace_tools(), self._latest_live_map, self.projects_map, lang=self.lang
-        )
+        if self.runtime_started:
+            missing.extend(
+                get_missing_host_dependencies(
+                    self.workspace_tools(), self._latest_live_map, self.projects_map, lang=self.lang
+                )
+            )
         if not missing:
             self.host_dep_banner.hide()
             return
@@ -1725,7 +2123,140 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.host_dep_banner.show()
 
     def _handle_launch_host_app(self, dep_info: dict[str, Any]) -> None:
+        action = str(dep_info.get("action") or "launch")
+        lang_snap = self.lang
+
+        if action == "open_setup":
+            self.open_setup_wizard()
+            return
+        if action == "pick_unity_project":
+            from PySide6.QtWidgets import QFileDialog
+            from ..host_apps import is_unity_project_dir
+            from ..mcp_config import unique_project_key
+
+            folder = QFileDialog.getExistingDirectory(self, tr(self.lang, "set_proj_pick"))
+            if not folder:
+                return
+            p_path = pathlib.Path(folder)
+            if not is_unity_project_dir(p_path):
+                self.set_status(tr(self.lang, "setup_unity_invalid_proj"))
+                return
+            key = unique_project_key(p_path, self.projects_map)
+            self.projects_map[key] = str(p_path)
+            for t in self.tools:
+                if t.id in ("unity_mcp", "unity_pipeline") and t.project_scope == str(dep_info.get("scope", "")):
+                    if t.project_scope != "GLOBAL":
+                        t.project_scope = key
+            self._save_state()
+            self._rebuild_project_filter_combo()
+            self._refresh_table()
+            self._run_env_readiness_scan()
+            self.set_status(tr(self.lang, "msg_proj_added", name=key))
+            return
+        if action == "init_unopened_clients":
+            codes = list(dep_info.get("codes") or [])
+
+            def _init_all() -> tuple[bool, str]:
+                msgs: list[str] = []
+                all_ok = True
+                for c in codes:
+                    ok_c, m_c = initialize_ai_client_config(c, lang=lang_snap)
+                    msgs.append(m_c)
+                    if not ok_c:
+                        all_ok = False
+                return all_ok, " | ".join(msgs)
+
+            self._run_inline_setup_action("init_unopened", tr(self.lang, "setup_initializing", name=", ".join(codes)), _init_all)
+            return
+        if action == "install_uv":
+            self._run_inline_setup_action(
+                "install_uv",
+                tr(self.lang, "setup_installing", name="uv / uvx"),
+                lambda: install_uv_windows(lang=lang_snap),
+            )
+            return
+        if action == "install_node":
+            self._run_inline_setup_action(
+                "install_node",
+                tr(self.lang, "setup_installing", name="Node.js"),
+                lambda: install_winget_package(WINGET_IDS["node"], "Node.js", "https://nodejs.org/en/download", lang=lang_snap),
+            )
+            return
+        if action == "install_git":
+            self._run_inline_setup_action(
+                "install_git",
+                tr(self.lang, "setup_installing", name="Git"),
+                lambda: install_winget_package(WINGET_IDS["git"], "Git", "https://git-scm.com/download/win", lang=lang_snap),
+            )
+            return
+        if action == "install_blender":
+            self._run_inline_setup_action(
+                "install_blender",
+                tr(self.lang, "setup_installing", name="Blender"),
+                lambda: install_winget_package(WINGET_IDS["blender"], "Blender", "https://www.blender.org/download/", lang=lang_snap),
+            )
+            return
+        if action == "install_blender_addon":
+            self._run_inline_setup_action(
+                "install_blender_addon",
+                tr(self.lang, "setup_installing", name="Blender MCP Addon"),
+                lambda: install_and_enable_blender_addon(lang=lang_snap),
+            )
+            return
+        if action == "install_unity":
+            self._run_inline_setup_action(
+                "install_unity",
+                tr(self.lang, "setup_installing", name="Unity Hub"),
+                lambda: install_winget_package(WINGET_IDS["unity"], "Unity Hub", "https://unity.com/download", lang=lang_snap),
+            )
+            return
+        if action == "open_unity_hub":
+            hub_exe = find_unity_hub_exe()
+            if hub_exe is not None:
+                import subprocess as _sp
+
+                _sp.Popen([str(hub_exe)], env=clean_desktop_launch_env())
+                self.set_status(tr(self.lang, "setup_hub_launched"))
+            else:
+                open_official_download("unity")
+            return
+        if action == "install_unity_server":
+            um_t = next((t for t in self.tools if t.id == "unity_mcp"), None)
+            u_port = int(dep_info.get("port") or (um_t.port if um_t and um_t.port else 8080))
+            self._run_inline_setup_action(
+                "install_unity_server",
+                tr(self.lang, "setup_installing", name="mcpforunityserver"),
+                lambda p=u_port: install_unity_mcp_server(lang=lang_snap, port=p),
+            )
+            return
+        if action == "download_renderdoc":
+            open_official_download("renderdoc")
+            return
+        if action == "install_unity_upm":
+            p_path = str(dep_info.get("project_path") or "")
+            if not p_path:
+                self.open_setup_wizard()
+                return
+            self._run_inline_setup_action(
+                "install_unity_upm",
+                tr(self.lang, "setup_installing", name="com.coplaydev.unity-mcp"),
+                lambda p=p_path: install_unity_mcp_upm_package(p, lang=lang_snap),
+            )
+            return
+        if action == "enable_unity_autostart":
+            u_port = int(dep_info.get("port") or 8080)
+            self._run_inline_setup_action(
+                "enable_unity_autostart",
+                tr(self.lang, "setup_enabling_as"),
+                lambda p=u_port: enable_unity_mcp_auto_start(port=p, lang=lang_snap),
+            )
+            return
+
         tr_tool = next((t for t in self.tools if t.id == "trellis"), None)
+        bm_tool = next((t for t in self.tools if t.id == "blender_mcp"), None)
+        um_tool = next((t for t in self.tools if t.id == "unity_mcp"), None)
+        tr_res_map = {0: 512, 1: 1024, 2: 1536}
+        tr_res = tr_res_map.get(int(tr_tool.mode_index), 1024) if tr_tool else 1024
         ok, msg = launch_host_app_for_tool(
             host_kind=str(dep_info.get("host", "")),
             projects_map=self.projects_map,
@@ -1733,6 +2264,10 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             headless=bool(dep_info.get("headless", False)),
             trellis_root=tr_tool.param_value if tr_tool else "",
             lang=self.lang,
+            blender_port=int(dep_info.get("port") or (bm_tool.port if bm_tool and bm_tool.port else 9876)),
+            unity_port=int(dep_info.get("port") or (um_tool.port if um_tool and um_tool.port else 8080)),
+            trellis_port=int(tr_tool.port or 8790) if tr_tool else 8790,
+            trellis_res=tr_res,
         )
         self.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_host"), msg)
         self.set_status(msg)
@@ -1865,11 +2400,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 return
         self.set_status(tr(self.lang, "msg_port_cleaning", port=port))
         lang_snap = self.lang
+        bm_t = next((t for t in self.tools if t.id == "blender_mcp"), None)
+        b_port_snap = int(bm_t.port or 9876) if bm_t else 9876
 
         def worker() -> None:
             ok, msg = False, ""
             try:
-                ok, msg = kill_zombie_port_process(port, lang=lang_snap)
+                ok, msg = kill_zombie_port_process(port, lang=lang_snap, blender_port=b_port_snap)
             except Exception as exc:
                 msg = tr(lang_snap, "log_port_err", port=port, err=exc)
             finally:

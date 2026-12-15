@@ -1,6 +1,7 @@
 """System tray, settings backup/restore, remote catalog refresh, and SHA-256 self-updater mixin."""
 from __future__ import annotations
 
+import copy
 import json
 import pathlib
 import threading
@@ -60,6 +61,7 @@ class TrayUpdaterMixin:
         menu.addAction(act_open)
 
         st = getattr(self, "_runtime_state", "stopped")
+        has_enabled_ws = any(t.enabled for t in self.workspace_tools())
         if st in ("probing", "starting"):
             act_rt = QAction(tr(self.lang, "btn_starting_tools"), self)
             act_rt.setEnabled(False)
@@ -71,13 +73,17 @@ class TrayUpdaterMixin:
             act_rt.triggered.connect(self.stop_all_tools)
         else:
             act_rt = QAction(tr(self.lang, "btn_start_tools"), self)
+            act_rt.setEnabled(has_enabled_ws)
             act_rt.triggered.connect(self.start_all_tools)
         menu.addAction(act_rt)
         menu.addSeparator()
 
-        prof_menu = menu.addMenu(tr(self.lang, "tray_profiles"))
+        cur_active_prof = str(self.meta.get("active_profile", "") or "")
+        prof_menu = menu.addMenu(tr(self.lang, "tray_profiles").replace("&", "&&"))
         for p_key in PROFILES:
-            act_p = QAction(profile_title(p_key, self.lang), self)
+            act_p = QAction(profile_title(p_key, self.lang).replace("&", "&&"), self)
+            act_p.setCheckable(True)
+            act_p.setChecked(cur_active_prof == f"builtin:{p_key}")
             act_p.triggered.connect(lambda _=False, k=p_key: self.apply_builtin_profile(k, ask_confirm=False))
             prof_menu.addAction(act_p)
 
@@ -85,7 +91,9 @@ class TrayUpdaterMixin:
         if presets:
             prof_menu.addSeparator()
             for p_name in sorted(presets.keys()):
-                act_c = QAction(p_name, self)
+                act_c = QAction(p_name.replace("&", "&&"), self)
+                act_c.setCheckable(True)
+                act_c.setChecked(cur_active_prof == f"custom:{p_name}")
                 act_c.triggered.connect(lambda _=False, nm=p_name: self.apply_custom_preset(nm))
                 prof_menu.addAction(act_c)
 
@@ -95,12 +103,14 @@ class TrayUpdaterMixin:
         menu.addAction(act_app_upd)
 
         act_upd_all = QAction(tr(self.lang, "tray_check_plugins"), self)
+        act_upd_all.setEnabled(bool(self.workspace_tools()))
         act_upd_all.triggered.connect(lambda: self.run_plugin_update_check(manual=True))
         menu.addAction(act_upd_all)
 
-        act_vram = QAction(tr(self.lang, "tray_free_vram"), self)
-        act_vram.triggered.connect(self._handle_free_vram)
-        menu.addAction(act_vram)
+        if hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls():
+            act_vram = QAction(tr(self.lang, "tray_free_vram"), self)
+            act_vram.triggered.connect(self._handle_free_vram)
+            menu.addAction(act_vram)
 
         menu.addSeparator()
         act_quit = QAction(tr(self.lang, "tray_quit"), self)
@@ -201,6 +211,7 @@ class TrayUpdaterMixin:
                     existing.vault_key_desc = new_t.vault_key_desc
                     existing.has_gear = new_t.has_gear
             self._save_state()
+            self._rebuild_kind_filter_combo()
             self._rebuild_tag_filter_combo()
             self._rebuild_plugin_filter_combos()
             self._update_tab_titles()
@@ -208,40 +219,75 @@ class TrayUpdaterMixin:
             self._refresh_plugins_tab()
 
     def _handle_sync_configs(self) -> None:
-        with self._sync_lock:
-            rt_active = bool(self.runtime_started and self._runtime_state == "running")
-            bs_tool = next((t for t in self.tools if t.id == "blender_skills"), None)
-            if bs_tool:
-                sync_blender_skills_on_disk(
-                    self.active_skills,
-                    bool(getattr(bs_tool, "in_workspace", True) and bs_tool.enabled),
-                    bs_tool.project_scope,
-                    self.projects_map,
-                    lang=self.lang,
-                    clients=dict(bs_tool.clients),
-                    runtime_active=rt_active,
-                )
-            cv_tool = next((t for t in self.tools if t.id == "caveman"), None)
-            if cv_tool:
-                sync_caveman_on_disk(cv_tool, lang=self.lang, runtime_active=rt_active)
-            sync_custom_skill_tools_on_disk(self.tools, lang=self.lang, runtime_active=rt_active)
-            msgs = sync_mcp_json_clients(
-                self.tools, self.vault, self.projects_map, lang=self.lang, runtime_active=rt_active
-            )
-        summary = " | ".join(msgs) if msgs else tr(self.lang, "log_no_cfg_files")
+        if getattr(self, "_sync_cfg_busy", False):
+            return
+        self._sync_cfg_busy = True
+        tools_snap = copy.deepcopy(self.tools)
+        skills_snap = set(self.active_skills)
+        proj_snap = dict(self.projects_map)
+        lang_snap = self.lang
+        rt_active = bool(self.runtime_started and self._runtime_state == "running")
+        state_file_snap = self.store.state_file
+        relevant_clients_snap = (
+            set(self.installed_clients)
+            | set(self.get_visible_client_codes())
+            | {c for t in tools_snap if getattr(t, "in_workspace", True) and t.enabled for c, on in t.clients.items() if on}
+        )
+
+        def worker() -> None:
+            summary = ""
+            paths_info = ""
+            try:
+                with self._sync_lock:
+                    bs_tool = next((t for t in tools_snap if t.id == "blender_skills"), None)
+                    if bs_tool:
+                        sync_blender_skills_on_disk(
+                            skills_snap,
+                            bool(getattr(bs_tool, "in_workspace", True) and bs_tool.enabled),
+                            bs_tool.project_scope,
+                            proj_snap,
+                            lang=lang_snap,
+                            clients=dict(bs_tool.clients),
+                            runtime_active=rt_active,
+                        )
+                    cv_tool = next((t for t in tools_snap if t.id == "caveman"), None)
+                    if cv_tool:
+                        sync_caveman_on_disk(
+                            cv_tool, lang=lang_snap, runtime_active=rt_active, projects_map=proj_snap
+                        )
+                    sync_custom_skill_tools_on_disk(
+                        tools_snap, lang=lang_snap, runtime_active=rt_active, projects_map=proj_snap
+                    )
+                    msgs = sync_mcp_json_clients(
+                        tools_snap, self.vault, proj_snap, lang=lang_snap, runtime_active=rt_active
+                    )
+                summary = " | ".join(msgs) if msgs else tr(lang_snap, "log_no_cfg_files")
+                home = pathlib.Path.home()
+                all_path_lines = [
+                    ("AGY", f"AGY: {home / '.gemini' / 'config' / 'mcp_config.json'} (+ <project>/.agents/plugins/aiconomy-scoped/mcp_config.json)"),
+                    ("CDX", f"CDX: {home / '.codex' / 'config.toml'} (+ <project>/.codex/config.toml)"),
+                    ("CLD", f"CLD: {home / '.claude.json'} (+ <project>/.mcp.json)"),
+                    ("CUR", f"CUR: {home / '.cursor' / 'mcp.json'} (+ <project>/.cursor/mcp.json)"),
+                ]
+                shown_paths = [
+                    line for code, line in all_path_lines
+                    if not relevant_clients_snap or code in relevant_clients_snap
+                ]
+                paths_info = "\n".join([summary, "", *shown_paths, f"State: {state_file_snap}"])
+            finally:
+                self._sync_cfg_busy = False
+                safe_emit(self.bridge.sync_configs_done, summary, paths_info)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sync_configs_done(self, summary: str, paths_info: str) -> None:
+        if not summary:
+            return
         self.logs.add("INFO", tr(self.lang, "log_src_cfg_sync"), summary)
         self._refresh_logs_tab()
         self._set_config_status(tr(self.lang, "msg_configs_synced", summary=summary))
-        home = pathlib.Path.home()
-        paths_info = (
-            f"{summary}\n\n"
-            f"AGY: {home / '.gemini' / 'config' / 'mcp_config.json'}\n"
-            f"CDX: {home / '.codex' / 'config.toml'}\n"
-            f"CLD: {home / '.claude.json'} (+ <project>/.mcp.json)\n"
-            f"CUR: {home / '.cursor' / 'mcp.json'} (+ <project>/.cursor/mcp.json)\n"
-            f"State: {self.store.state_file}"
-        )
-        QMessageBox.information(self, tr(self.lang, "msg_configs_synced_title"), paths_info)
+        if self.isVisible() and paths_info:
+            QMessageBox.information(self, tr(self.lang, "msg_configs_synced_title"), paths_info)
 
     def _export_settings(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -284,8 +330,12 @@ class TrayUpdaterMixin:
         ):
             raise ValueError("Invalid AIconomy settings schema (expected 'tools' or 'meta' object).")
         _atomic_write_text(self.store.state_file, txt)
+        if hasattr(self, "clear_plugin_card_cache"):
+            self.clear_plugin_card_cache()
         self.tools = build_default_catalog(data_dir=self.data_dir)
+        self.default_ids = {t.id for t in self.tools}
         self.active_skills, self.meta = self.store.load_into(self.tools, vault=self.vault)
+        self.default_ids = {t.id for t in self.tools if t.id in self.default_ids}
         if not isinstance(self.meta.get("projects"), dict):
             self.meta["projects"] = default_projects_map()
 
@@ -316,27 +366,7 @@ class TrayUpdaterMixin:
                 t.health_state = "off"
 
         if self.sync_live_environment:
-            bs_tool = next((t for t in self.tools if t.id == "blender_skills"), None)
-            if bs_tool:
-                sync_blender_skills_on_disk(
-                    self.active_skills,
-                    bool(getattr(bs_tool, "in_workspace", True) and bs_tool.enabled),
-                    bs_tool.project_scope,
-                    self.projects_map,
-                    lang=self.lang,
-                    clients=dict(bs_tool.clients),
-                    runtime_active=rt_active,
-                )
-            cv_tool = next((t for t in self.tools if t.id == "caveman"), None)
-            if cv_tool:
-                sync_caveman_on_disk(
-                    cv_tool, lang=self.lang, runtime_active=rt_active, projects_map=self.projects_map
-                )
-            sync_custom_skill_tools_on_disk(
-                self.tools, lang=self.lang, runtime_active=rt_active, projects_map=self.projects_map
-            )
-            sync_mcp_json_clients(self.tools, self.vault, self.projects_map, lang=self.lang, runtime_active=rt_active)
-            self._sync_live_environment_async(target_tools=list(self.tools))
+            self._sync_live_environment_async(target_tools=list(self.tools), restart_running=True)
 
         self._retranslate_ui()
         self._rebuild_kind_filter_combo()

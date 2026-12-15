@@ -15,7 +15,7 @@ def safe_emit(sig: Any, *args: Any) -> None:
 
 
 class WorkerBridge(QObject):
-    health_done = Signal(object, object, bool)  # (results_list, live_map_or_None, silent)
+    health_done = Signal(object, object, bool, int)  # (results_list, live_map_or_None, silent, epoch)
     repo_done = Signal(object)
     plugin_check_done = Signal(object, bool)  # (list[PluginCheckResult], manual)
     update_progress = Signal(int, int, str)
@@ -38,3 +38,6 @@ class WorkerBridge(QObject):
     schema_measure_done = Signal(object, int)  # (measured_dict, count)
     auto_heal_done = Signal(bool, str, str, str)  # (ok, tool_name, summary, raw_detail)
     remote_catalog_done = Signal(bool, bool, str)  # (ok, updated, msg)
+    sync_configs_done = Signal(str, str)  # (summary, paths_info)
+    env_scan_done = Signal(object)  # (EnvironmentSnapshot)
+    setup_action_done = Signal(str, bool, str)  # (action_id, ok, message)

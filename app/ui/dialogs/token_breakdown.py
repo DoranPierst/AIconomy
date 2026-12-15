@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...catalog import ToolSpec
+from ...catalog import ToolSpec, normalize_tool_kind
 from ...diagnostics import measure_tool_schema_tokens
 from ...i18n import tr
 from ...tokens import SAVER_NOTE_KEYS, compute_token_breakdown, fmt_tokens, schema_cache_key
@@ -140,10 +140,16 @@ class TokenBreakdownDialog(QDialog):
             locked_vault_keys=self.main_win._locked_vault_keys(),
         )
 
-        # 1. Rebuild 4 AI client cards
+        # 1. Rebuild dynamic AI client cards (only installed, visible, or actively carrying tools)
         self._clear_layout(self.clients_lay)
         muted_col = "#64748b" if is_light else "#94a3b8"
-        for cl in bd.clients:
+        vis_codes = set(self.main_win.get_visible_client_codes())
+        shown_clients = [
+            cl for cl in bd.clients if cl.is_installed or cl.code in vis_codes or cl.tool_count > 0
+        ]
+        if not shown_clients:
+            shown_clients = list(bd.clients)
+        for cl in shown_clients:
             card = QFrame()
             card.setObjectName("card")
             c_lay = QVBoxLayout(card)
@@ -246,7 +252,7 @@ class TokenBreakdownDialog(QDialog):
                 role_lbl.setStyleSheet(saver_pill_qss if share.is_token_saver else cap_pill_qss)
                 title_r.addWidget(role_lbl)
 
-                if t.id not in ("blender_skills", "caveman"):
+                if normalize_tool_kind(t.kind) not in ("skill_pack", "rule"):
                     src_lbl = QLabel(
                         tr(self.lang, "tok_badge_measured" if share.is_measured else "tok_badge_estimated")
                     )
@@ -352,6 +358,16 @@ class TokenBreakdownDialog(QDialog):
                 sav=fmt_tokens(bd.saved_tokens),
             )
         )
+        can_measure = bool(
+            not self._measuring
+            and getattr(self.main_win, "runtime_started", False)
+            and getattr(self.main_win, "_runtime_state", "") == "running"
+            and any(
+                t.enabled and (bool(t.mcp_server_key) or normalize_tool_kind(t.kind) in ("http", "stdio"))
+                for t in self.main_win.workspace_tools()
+            )
+        )
+        self.btn_measure.setEnabled(can_measure)
 
     def _toggle_tool(self, tool: ToolSpec) -> None:
         self.main_win._toggle_tool(tool, prompt_missing_key=False)
@@ -364,10 +380,13 @@ class TokenBreakdownDialog(QDialog):
     def _run_live_schema_measurement(self) -> None:
         if self._measuring or not getattr(self.main_win, "sync_live_environment", True):
             return
+        if not (getattr(self.main_win, "runtime_started", False) and getattr(self.main_win, "_runtime_state", "") == "running"):
+            self.main_win.set_status(tr(self.lang, "msg_tok_measure_none"))
+            return
         targets = [
             copy.deepcopy(t)
             for t in self.main_win.workspace_tools()
-            if t.enabled and t.id not in ("blender_skills", "caveman", "unity_pipeline", "trellis")
+            if t.enabled and (bool(t.mcp_server_key) or normalize_tool_kind(t.kind) in ("http", "stdio"))
         ]
         if not targets:
             self.main_win.set_status(tr(self.lang, "msg_tok_measure_none"))

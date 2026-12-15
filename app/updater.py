@@ -10,11 +10,12 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable
+from typing import Any, Callable
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -23,6 +24,7 @@ OFFICIAL_REPO = "AIconomy"
 DEFAULT_APP_REPO = f"https://github.com/{OFFICIAL_OWNER}/{OFFICIAL_REPO}"
 _ALLOWED_DOWNLOAD_HOSTS = (
     "github.com",
+    "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 )
@@ -76,15 +78,49 @@ def resolve_effective_app_repo(_saved_meta_repo: str = "") -> str:
     return DEFAULT_APP_REPO
 
 
-def parse_semver(ver_str: str) -> tuple[int, ...]:
-    cleaned = ver_str.strip().lstrip("vV").split("-")[0]
-    parts: list[int] = []
-    for p in cleaned.split("."):
-        digits = re.sub(r"\D", "", p)
-        parts.append(int(digits) if digits else 0)
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
+def parse_semver(ver_str: str) -> tuple[Any, ...]:
+    """Parse SemVer / PEP 440 versions into a strictly comparable tuple where pre-releases sort before final releases."""
+    raw = (ver_str or "").strip().lstrip("vV")
+    if "+" in raw:
+        raw = raw.split("+", 1)[0]
+    if not raw:
+        return (0, 0, 0, 1, ())
+
+    if "-" in raw:
+        core_str, pre_raw = raw.split("-", 1)
+    else:
+        core_str, pre_raw = raw, ""
+
+    core_parts: list[int] = []
+    inline_pre: list[str] = []
+    for seg in core_str.split("."):
+        m_seg = re.match(r"^(\d+)(.*)$", seg.strip())
+        if m_seg:
+            core_parts.append(int(m_seg.group(1)))
+            rest = m_seg.group(2).strip()
+            if rest and not pre_raw:
+                inline_pre.append(rest)
+        else:
+            digits = re.sub(r"\D", "", seg)
+            core_parts.append(int(digits) if digits else 0)
+    while len(core_parts) < 3:
+        core_parts.append(0)
+
+    if inline_pre and not pre_raw:
+        pre_raw = ".".join(inline_pre)
+
+    if not pre_raw:
+        return (*core_parts, 1, ())
+
+    pre_tokens: list[tuple[int, int, str]] = []
+    for tok in re.findall(r"\d+|[A-Za-z]+", pre_raw):
+        if tok.isdigit():
+            pre_tokens.append((0, int(tok), ""))
+        else:
+            norm_tok = tok.lower()
+            alias = {"a": "alpha", "b": "beta", "c": "rc", "pre": "rc"}.get(norm_tok, norm_tok)
+            pre_tokens.append((1, 0, alias))
+    return (*core_parts, 0, tuple(pre_tokens))
 
 
 def parse_github_owner_repo(repo_input: str, lang: str = "en") -> tuple[str, str]:
@@ -107,6 +143,25 @@ def parse_github_owner_repo(repo_input: str, lang: str = "en") -> tuple[str, str
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         return None
+
+
+class _SafeCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header on cross-host redirects and reject untrusted redirect hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed_new = urllib.parse.urlparse(newurl)
+        new_host = (parsed_new.hostname or "").lower()
+        if parsed_new.scheme.lower() != "https" or new_host not in _ALLOWED_DOWNLOAD_HOSTS:
+            raise urllib.error.URLError(f"Blocked redirect to untrusted host: {new_host or newurl}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+        if old_host != new_host:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in [hk for hk in list(hdr_dict.keys()) if hk.lower() == "authorization"]:
+                    hdr_dict.pop(k, None)
+        return new_req
 
 
 def resolve_github_latest_release_web(
@@ -211,16 +266,32 @@ def _fetch_release_exe_metadata_api(
     html_url = str(rel.get("html_url", ""))
     exe_url = ""
     exe_sha = ""
-    for asset in rel.get("assets", []):
-        name = str(asset.get("name", ""))
-        if name.lower().endswith(".exe"):
-            exe_url = str(asset.get("browser_download_url", ""))
-            exe_sha = _normalize_sha256_digest(str(asset.get("digest", "")))
-            break
+    assets = [a for a in (rel.get("assets") or []) if isinstance(a, dict)]
+    chosen_asset = next(
+        (a for a in assets if str(a.get("name", "")).strip().lower() == "aiconomy.exe"),
+        None,
+    )
+    if chosen_asset is None:
+        chosen_asset = next(
+            (
+                a
+                for a in assets
+                if str(a.get("name", "")).strip().lower().endswith(".exe")
+                and "bridge" not in str(a.get("name", "")).lower()
+            ),
+            None,
+        )
+    if chosen_asset is not None:
+        exe_url = str(chosen_asset.get("browser_download_url", ""))
+        exe_sha = _normalize_sha256_digest(str(chosen_asset.get("digest", "")))
     if not exe_sha and body:
-        m = re.search(r"\b([0-9a-fA-F]{64})\b", body)
-        if m:
-            exe_sha = m.group(1).lower()
+        m_specific = re.search(
+            r"(?im)(?:aiconomy\.exe[^\r\n0-9a-f]{0,50}([0-9a-f]{64})|\b([0-9a-f]{64})\s+\*?aiconomy\.exe\b|sha-?256[^\r\n0-9a-f]{0,30}([0-9a-f]{64}))",
+            body,
+        )
+        if m_specific:
+            matched_hex = m_specific.group(1) or m_specific.group(2) or m_specific.group(3) or ""
+            exe_sha = matched_hex.lower()
     return ver, body, html_url, exe_url, exe_sha
 
 
@@ -472,18 +543,27 @@ def perform_exe_atomic_swap(
                 "  if (-not (Get-Process -Id $ppid -ErrorAction SilentlyContinue)) { break } "
                 "  Start-Sleep -Milliseconds 500 "
                 "} "
+                "$swapped = $false; "
                 "for ($t = 0; $t -lt 20; $t++) { "
                 "  try { "
                 "    if (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE) { "
                 "      Move-Item -LiteralPath $env:AICONOMY_CUR_EXE -Destination $env:AICONOMY_OLD_EXE -Force -ErrorAction Stop "
                 "    } "
                 "    Move-Item -LiteralPath $env:AICONOMY_NEW_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction Stop; "
+                "    $swapped = $true; "
                 "    break "
-                "  } catch { Start-Sleep -Milliseconds 500 } "
+                "  } catch { "
+                "    if ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
+                "      Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
+                "    } "
+                "    Start-Sleep -Milliseconds 500 "
+                "  } "
                 "} "
-                "Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
-                "if (-not (Test-Path -LiteralPath $env:AICONOMY_NEW_EXE)) { "
+                "if ($swapped) { "
+                "  Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
                 "  Start-Process -FilePath $env:AICONOMY_CUR_EXE "
+                "} elseif ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
+                "  Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
                 "}"
             )
         subprocess.Popen(
@@ -499,6 +579,7 @@ def apply_self_update(
     github_token: str = "",
     progress_cb: Callable[[int, int], None] | None = None,
     lang: str = "en",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str, str]:
     """Download/pull update with mandatory official repo & SHA-256 verification."""
     is_tr = lang == "tr"
@@ -570,15 +651,22 @@ def apply_self_update(
 
         try:
             dl_headers = {"User-Agent": f"AIconomy/{local_ver}"}
-            if github_token:
+            req_host = (urllib.parse.urlparse(check_res.exe_download_url).hostname or "").lower()
+            if github_token and req_host in ("github.com", "api.github.com"):
                 dl_headers["Authorization"] = f"Bearer {github_token}"
             req = urllib.request.Request(check_res.exe_download_url, headers=dl_headers)
+            dl_opener = urllib.request.build_opener(_SafeCrossOriginRedirectHandler)
             hasher = hashlib.sha256()
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with dl_opener.open(req, timeout=60) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
                 downloaded = 0
                 with open(new_exe, "wb") as out_f:
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            out_f.close()
+                            new_exe.unlink(missing_ok=True)
+                            c_msg = "Güncelleme iptal edildi." if is_tr else "Update cancelled."
+                            return False, "cancelled", c_msg
                         chunk = resp.read(65536)
                         if not chunk:
                             break
@@ -587,6 +675,11 @@ def apply_self_update(
                         downloaded += len(chunk)
                         if progress_cb and total > 0:
                             progress_cb(downloaded, total)
+
+            if cancel_event is not None and cancel_event.is_set():
+                new_exe.unlink(missing_ok=True)
+                c_msg = "Güncelleme iptal edildi." if is_tr else "Update cancelled."
+                return False, "cancelled", c_msg
 
             actual_sha = hasher.hexdigest().lower()
             if actual_sha != expected_sha:
@@ -616,6 +709,11 @@ def apply_self_update(
                     )
                     return False, "none", msg
 
+            if cancel_event is not None and cancel_event.is_set():
+                new_exe.unlink(missing_ok=True)
+                c_msg = "Güncelleme iptal edildi." if is_tr else "Update cancelled."
+                return False, "cancelled", c_msg
+
             perform_exe_atomic_swap(current_exe, new_exe, spawn_relauncher=True)
             msg = (
                 f"v{check_res.remote_version} indirildi (SHA-256 doğrulandı); uygulama şimdi yeniden başlatılacak."
@@ -632,9 +730,10 @@ def apply_self_update(
     git_dir = src_root if (src_root / ".git").is_dir() else (src_root.parent if (src_root.parent / ".git").is_dir() else None)
     if git_dir is not None:
         try:
-            from .security import build_isolated_child_env
+            from .security import build_isolated_child_env, resolve_executable_no_cwd
 
-            cmd = ["git", "-C", str(git_dir), "pull", "--ff-only"]
+            git_exe = resolve_executable_no_cwd("git") or "git"
+            cmd = [git_exe, "-C", str(git_dir), "pull", "--ff-only"]
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -676,4 +775,28 @@ def apply_self_update(
 
 
 def restart_running_python_app() -> None:
-    os.execl(sys.executable, sys.executable, *sys.argv)
+    """Spawn a detached relauncher that waits for this process (and its single-instance mutex) to exit cleanly."""
+    helper = (
+        "import json, os, subprocess, sys, time\n"
+        "ppid = int(os.environ['AICONOMY_PARENT_PID'])\n"
+        "argv = json.loads(os.environ['AICONOMY_RELAUNCH_ARGV'])\n"
+        "cwd = os.environ.get('AICONOMY_RELAUNCH_CWD') or None\n"
+        "try:\n"
+        "    import psutil\n"
+        "    for _ in range(60):\n"
+        "        if not psutil.pid_exists(ppid):\n"
+        "            break\n"
+        "        time.sleep(0.2)\n"
+        "except Exception:\n"
+        "    time.sleep(1.5)\n"
+        "subprocess.Popen(argv, cwd=cwd)\n"
+    )
+    env = os.environ.copy()
+    env["AICONOMY_PARENT_PID"] = str(os.getpid())
+    env["AICONOMY_RELAUNCH_ARGV"] = json.dumps([sys.executable, *sys.argv])
+    env["AICONOMY_RELAUNCH_CWD"] = str(get_source_root())
+    subprocess.Popen(
+        [sys.executable, "-c", helper],
+        env=env,
+        creationflags=NO_WINDOW,
+    )

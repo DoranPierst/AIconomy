@@ -1,9 +1,11 @@
 """End-to-end live MCP connection diagnostics (HTTP JSON-RPC, Blender socket, stdio handshake; EN & TR)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -12,15 +14,24 @@ import time
 import tomllib
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import psutil
 
-from .catalog import ToolSpec
+from .catalog import AI_CLIENTS, ToolSpec
 from .host_apps import NO_WINDOW
-from .mcp_config import build_effective_stdio_spec, is_tool_credential_ready
+from .mcp_bridge import _prepare_windows_batch_invocation, _unwrap_node_batch
+from .mcp_config import (
+    AGY_CAVEMAN_PLUGIN_DIR,
+    AGY_SCOPED_MCP_PLUGIN_DIR,
+    CAVEMAN_RULE_BEGIN_TAG,
+    build_effective_stdio_spec,
+    is_tool_credential_ready,
+)
 from .oauth import get_oauth_spec, supports_oauth
-from .security import build_isolated_child_env
+from .processes import probe_unity_mcp_instances
+from .security import build_isolated_child_env, resolve_executable_no_cwd
 from .storage import WindowsDpapiVault
 from .tokens import estimate_tokens_from_tools_payload
 from .updater import get_current_app_version
@@ -97,17 +108,37 @@ def test_tool_connection_e2e(
     t0 = time.perf_counter()
     cfg_note = ""
     if tool.mcp_server_key:
-        agy_cfg = pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"
-        if agy_cfg.is_file():
+        eff_scope = (tool.project_scope or "GLOBAL") if getattr(tool, "scope_selectable", True) else "GLOBAL"
+        lookup_keys = [tool.mcp_server_key]
+        if tool.id == "unity_mcp":
+            for alt_k in ("unityMCP", "unity-mcp"):
+                if alt_k not in lookup_keys:
+                    lookup_keys.append(alt_k)
+        ok_clients: list[str] = []
+        miss_clients: list[str] = []
+        for c_code, _c_name in AI_CLIENTS:
+            if not tool.clients.get(c_code, False):
+                continue
             try:
-                servers = json.loads(agy_cfg.read_text(encoding="utf-8") or "{}").get("mcpServers", {})
-                in_agy = tool.mcp_server_key in servers
-                if tool.enabled and tool.clients.get("AGY") and not in_agy:
-                    cfg_note = " | AGY config eksik" if is_tr else " | Missing in AGY config"
-                elif in_agy:
-                    cfg_note = " | AGY config OK"
+                p_ok, _p_msg, active_srv, _dis_k, c_path = inspect_client_config_file(
+                    c_code, projects_map=projects_map, lang=lang, target_project_scope=eff_scope
+                )
+                if not c_path.is_file() and not active_srv:
+                    continue
+                if p_ok and any(k in active_srv for k in lookup_keys):
+                    ok_clients.append(c_code)
+                elif tool.enabled:
+                    miss_clients.append(c_code)
             except Exception:
                 pass
+        note_parts: list[str] = []
+        if ok_clients:
+            note_parts.append(f"{', '.join(ok_clients)} config OK")
+        if miss_clients:
+            miss_lbl = "config eksik" if is_tr else "config missing"
+            note_parts.append(f"{', '.join(miss_clients)} {miss_lbl}")
+        if note_parts:
+            cfg_note = " | " + " · ".join(note_parts)
 
     if not tool.enabled:
         return (
@@ -134,32 +165,65 @@ def test_tool_connection_e2e(
                 },
             }
         ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
-        )
+        import http.client
+
+        conn: http.client.HTTPConnection | None = None
         try:
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                body = resp.read(2048).decode("utf-8", errors="replace")
-                ms = max(1, int((time.perf_counter() - t0) * 1000))
-                if "result" in body or "serverInfo" in body or resp.status == 200:
-                    return True, ms, f"MCP Initialize OK ({ms}ms){cfg_note}", f"POST {url} -> HTTP {resp.status}\n{body[:400]}"
-                return False, ms, f"HTTP {resp.status}", body[:400]
-        except urllib.error.HTTPError as exc:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read(2048).decode("utf-8", errors="replace")
             ms = max(1, int((time.perf_counter() - t0) * 1000))
-            err_b = exc.read(512).decode("utf-8", errors="replace")
-            if exc.code in (400, 405, 406):
-                lbl = f"HTTP sunucu aktif ({ms}ms, HTTP {exc.code}){cfg_note}" if is_tr else f"HTTP server reachable ({ms}ms, HTTP {exc.code}){cfg_note}"
-                return True, ms, lbl, f"{url}: {err_b}"
-            return False, -1, f"HTTP {exc.code}", err_b
+            if resp.status in (400, 405, 406):
+                lbl = f"HTTP sunucu aktif ({ms}ms, HTTP {resp.status}){cfg_note}" if is_tr else f"HTTP server reachable ({ms}ms, HTTP {resp.status}){cfg_note}"
+                return True, ms, lbl, f"{url}: {body[:512]}"
+            if resp.status >= 400:
+                return False, -1, f"HTTP {resp.status}", body[:512]
+            if "result" in body or "serverInfo" in body or resp.status == 200:
+                if tool.id == "unity_mcp":
+                    inst_ok, insts, _inst_err = probe_unity_mcp_instances(port, timeout=1.5)
+                    if inst_ok:
+                        if not insts:
+                            lbl = (
+                                f"Sunucu açık ({ms}ms), Unity bağlı değil (0 oturum){cfg_note}"
+                                if is_tr
+                                else f"Server running ({ms}ms), Unity not connected (0 sessions){cfg_note}"
+                            )
+                            det = (
+                                f"GET http://127.0.0.1:{port}/api/instances -> 0 bağlı Unity oturumu.\n"
+                                "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı için Advanced -> Auto-Start on Load)."
+                                if is_tr
+                                else f"GET http://127.0.0.1:{port}/api/instances -> 0 connected Unity sessions.\n"
+                                "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
+                            )
+                            return False, ms, lbl, det
+                        projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
+                        lbl = (
+                            f"Unity MCP OK ({len(insts)} oturum: {projs}, {ms}ms){cfg_note}"
+                            if is_tr
+                            else f"Unity MCP OK ({len(insts)} session: {projs}, {ms}ms){cfg_note}"
+                        )
+                        return True, ms, lbl, f"POST {url} -> HTTP {resp.status}\ninstances={insts}"
+                return True, ms, f"MCP Initialize OK ({ms}ms){cfg_note}", f"POST {url} -> HTTP {resp.status}\n{body[:400]}"
+            return False, ms, f"HTTP {resp.status}", body[:400]
         except Exception as exc:
             lbl = f"Bağlantı yok (:{port})" if is_tr else f"No connection (:{port})"
             return False, -1, lbl, f"{url}: {exc}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     if tool.id == "blender_mcp":
         port = int(tool.port or 9876)
@@ -170,6 +234,19 @@ def test_tool_connection_e2e(
                 resp = s.recv(4096).decode("utf-8", errors="replace")
                 ms = max(1, int((time.perf_counter() - t0) * 1000))
                 if "result" in resp or "status" in resp or "name" in resp:
+                    mcp_cmd = (tool.mcp_command or "uvx").strip()
+                    if mcp_cmd and not resolve_executable_no_cwd(mcp_cmd):
+                        lbl = (
+                            f"Blender soketi OK ama '{mcp_cmd}' bulunamadı{cfg_note}"
+                            if is_tr
+                            else f"Blender socket OK, but '{mcp_cmd}' not found{cfg_note}"
+                        )
+                        det = (
+                            f"127.0.0.1:{port} yanıt verdi ancak AI istemcilerinin Blender MCP'yi başlatması için '{mcp_cmd}' PATH'te yok."
+                            if is_tr
+                            else f"127.0.0.1:{port} responded, but '{mcp_cmd}' is missing from PATH so AI clients cannot spawn Blender MCP."
+                        )
+                        return False, ms, lbl, det
                     lbl = f"Blender sahne yanıtı OK ({ms}ms){cfg_note}" if is_tr else f"Blender scene response OK ({ms}ms){cfg_note}"
                     return True, ms, lbl, resp[:400]
                 return False, ms, ("Boş soket yanıtı" if is_tr else "Empty socket response"), resp[:300]
@@ -287,6 +364,53 @@ def test_tool_connection_e2e(
     return True, 1, ("Hazır" if is_tr else "Ready"), tool.summary
 
 
+def _prune_corrupt_npx_cache_dirs(npx_roots: list[pathlib.Path] | None = None) -> int:
+    """Remove half-extracted `_npx/<hash>` directories missing `package.json` so `npx` never stalls or ENOENTs."""
+    if npx_roots is None:
+        local_app = pathlib.Path(os.environ.get("LOCALAPPDATA") or (pathlib.Path.home() / "AppData" / "Local"))
+        npx_roots = [local_app / "npm-cache" / "_npx", pathlib.Path.home() / ".npm" / "_npx"]
+    removed = 0
+    now_ts = time.time()
+    for root in npx_roots:
+        if not root.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                if (child / "package.json").is_file():
+                    continue
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    continue
+                if now_ts - mtime < 3.0:
+                    continue
+                shutil.rmtree(child, ignore_errors=True)
+                if not child.exists():
+                    removed += 1
+    return removed
+
+
+def _try_clean_corrupt_npx_cache(err_text: str) -> bool:
+    """If npm stderr reports a missing package.json inside npm-cache/_npx/<hash>, clean that broken cache dir."""
+    if not err_text or "package.json" not in err_text.lower() or "_npx" not in err_text.lower():
+        return False
+    m = re.search(r"['\"]([^'\"]*npm-cache[\\/]_npx[\\/][0-9a-fA-F]+[\\/]package\.json)['\"]", err_text)
+    if not m:
+        return False
+    pkg_json_p = pathlib.Path(m.group(1))
+    broken_dir = pkg_json_p.parent
+    npx_parent = broken_dir.parent
+    if npx_parent.name.lower() != "_npx" or not broken_dir.is_dir():
+        return False
+    try:
+        shutil.rmtree(broken_dir, ignore_errors=True)
+        return not broken_dir.exists()
+    except OSError:
+        return False
+
+
 def _run_stdio_handshake(
     cmd_bin: str,
     args: list[str],
@@ -295,8 +419,9 @@ def _run_stdio_handshake(
     cfg_note: str,
     app_ver: str = "1.0.0",
     lang: str = "en",
+    _retry_npx: bool = True,
 ) -> tuple[bool, int, str, str]:
-    """Send a JSON-RPC initialize message over stdio and read the response with timeout."""
+    """Send a JSON-RPC initialize message over stdio and read the response with non-blocking stderr drain."""
     is_tr = lang == "tr"
     init_msg = (
         json.dumps(
@@ -313,18 +438,37 @@ def _run_stdio_handshake(
         )
         + "\n"
     )
+    run_env = dict(env)
+    exe_bin, eff_args = _unwrap_node_batch(cmd_bin, list(args))
+    cmd_low = f"{cmd_bin} {exe_bin} {' '.join(eff_args[:2])}".lower()
+    is_npx_runner = "npx" in cmd_low
+    is_pkg_runner = is_npx_runner or "uvx" in cmd_low
+    if is_npx_runner and _retry_npx:
+        _prune_corrupt_npx_cache_dirs()
+    timeout_s = 30.0 if is_pkg_runner else 10.0
+    try:
+        is_batch = os.name == "nt" and exe_bin.lower().endswith((".cmd", ".bat"))
+        popen_cmd: str | list[str] = (
+            _prepare_windows_batch_invocation(exe_bin, eff_args, run_env)
+            if is_batch
+            else [exe_bin, *eff_args]
+        )
+    except ValueError as exc:
+        return False, -1, ("Geçersiz komut argümanı" if is_tr else "Invalid CLI argument"), str(exc)
+
     proc = subprocess.Popen(
-        [cmd_bin, *args],
+        popen_cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=env,
+        env=run_env,
         creationflags=NO_WINDOW,
     )
     out_lines: list[str] = []
+    err_lines: list[str] = []
 
     def _reader() -> None:
         if proc.stdout:
@@ -333,29 +477,66 @@ def _run_stdio_handshake(
                 if '"result"' in line or '"serverInfo"' in line:
                     break
 
+    def _err_reader() -> None:
+        if proc.stderr:
+            for line in proc.stderr:
+                if len(err_lines) < 30:
+                    err_lines.append(line.rstrip())
+
     rt = threading.Thread(target=_reader, daemon=True)
+    et = threading.Thread(target=_err_reader, daemon=True)
     rt.start()
+    et.start()
+    retry_after_clean = False
     try:
         if proc.stdin:
-            proc.stdin.write(init_msg)
-            proc.stdin.flush()
-        rt.join(timeout=7.5)
+            with contextlib.suppress(OSError):
+                proc.stdin.write(init_msg)
+                proc.stdin.flush()
+        rt.join(timeout=timeout_s)
         ms = max(1, int((time.perf_counter() - t0) * 1000))
         joined = "\n".join(out_lines)
         if '"result"' in joined or '"serverInfo"' in joined:
             return True, ms, f"stdio MCP Handshake OK ({ms}ms){cfg_note}", joined[:400]
         rc = proc.poll()
-        err_txt = ""
-        if proc.stderr and rc is not None:
-            err_txt = proc.stderr.read(400).strip()
-        if rc is None:
-            lbl = f"stdio süreç başladı ({ms}ms){cfg_note}" if is_tr else f"stdio process started ({ms}ms){cfg_note}"
-            det = "Süreç ayakta; ilk yanıt beklenenden uzun sürdü." if is_tr else "Process is running; initial reply timed out."
-            return True, ms, lbl, det
-        lbl = f"stdio çıkış kodu {rc}" if is_tr else f"stdio exit code {rc}"
-        return False, -1, lbl, err_txt or joined or ("Süreç erken kapandı." if is_tr else "Process exited early.")
+        et.join(timeout=0.3)
+        err_txt = "\n".join(err_lines)[:400].strip()
+        if _retry_npx and _try_clean_corrupt_npx_cache(err_txt):
+            retry_after_clean = True
+        else:
+            if rc is None:
+                lbl = (
+                    f"stdio el sıkışma zaman aşımı ({ms}ms)"
+                    if is_tr
+                    else f"stdio handshake timed out ({ms}ms)"
+                )
+                det = err_txt or (
+                    f"Süreç başladı ancak {timeout_s:.0f} sn içinde MCP JSON-RPC yanıtı vermedi."
+                    if is_tr
+                    else f"Process started but returned no MCP JSON-RPC reply within {timeout_s:.0f}s."
+                )
+                return False, -1, lbl, det
+            lbl = f"stdio çıkış kodu {rc}" if is_tr else f"stdio exit code {rc}"
+            return False, -1, lbl, err_txt or joined or ("Süreç erken kapandı." if is_tr else "Process exited early.")
     finally:
         _terminate_proc_tree(proc, wait_timeout=1.5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+
+    if retry_after_clean:
+        return _run_stdio_handshake(
+            cmd_bin,
+            args,
+            env,
+            time.perf_counter(),
+            cfg_note,
+            app_ver=app_ver,
+            lang=lang,
+            _retry_npx=False,
+        )
+    return False, -1, ("stdio hatası" if is_tr else "stdio error"), ""
 
 
 def _extract_tools_from_jsonrpc_text(raw_body: str) -> list[dict] | None:
@@ -532,41 +713,74 @@ def inspect_client_config_file(
     projects_map: dict[str, str] | None = None,
     lang: str = "en",
     target_project_scope: str | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> tuple[bool, str, dict[str, dict[str, Any]], set[str], pathlib.Path]:
     """Parse a real AI client's config file and return (parse_ok, summary_msg, active_servers, disabled_keys, path)."""
     is_tr = lang == "tr"
-    home = pathlib.Path.home()
+    home = home_dir or pathlib.Path.home()
     code = (client_code or "AGY").upper()
+    is_scoped_req = bool(
+        target_project_scope
+        and target_project_scope != "GLOBAL"
+        and projects_map
+        and target_project_scope in projects_map
+    )
 
     if code == "CDX":
-        cfg_path = home / ".codex" / "config.toml"
-        if not cfg_path.is_file():
+        if is_scoped_req and projects_map and target_project_scope:
+            cfg_path = pathlib.Path(projects_map[target_project_scope]) / ".codex" / "config.toml"
+        else:
+            cfg_path = home / ".codex" / "config.toml"
+
+        active: dict[str, dict[str, Any]] = {}
+        disabled: set[str] = set()
+        if cfg_path.is_file():
+            try:
+                raw = cfg_path.read_text(encoding="utf-8-sig")
+                data = tomllib.loads(raw) if raw.strip() else {}
+            except Exception as exc:
+                msg = (
+                    f"TOML sözdizimi hatası ({cfg_path.name}): {exc}"
+                    if is_tr
+                    else f"TOML syntax error ({cfg_path.name}): {exc}"
+                )
+                return False, msg, {}, set(), cfg_path
+            all_srv = data.get("mcp_servers") if isinstance(data.get("mcp_servers"), dict) else {}
+            for k, v in all_srv.items():
+                if not isinstance(v, dict):
+                    continue
+                if v.get("enabled") is False:
+                    disabled.add(str(k))
+                else:
+                    active[str(k)] = v
+
+        if projects_map and target_project_scope is None:
+            for proj_dir_s in projects_map.values():
+                p_cfg = pathlib.Path(proj_dir_s) / ".codex" / "config.toml"
+                if not p_cfg.is_file():
+                    continue
+                try:
+                    p_raw = p_cfg.read_text(encoding="utf-8-sig")
+                    p_data = tomllib.loads(p_raw) if p_raw.strip() else {}
+                    p_srv = p_data.get("mcp_servers") if isinstance(p_data.get("mcp_servers"), dict) else {}
+                    for k, v in p_srv.items():
+                        if isinstance(v, dict) and v.get("enabled") is not False:
+                            active[str(k)] = v
+                except Exception as exc:
+                    msg = (
+                        f"Proje TOML hatası ({p_cfg}): {exc}"
+                        if is_tr
+                        else f"Project TOML error ({p_cfg}): {exc}"
+                    )
+                    return False, msg, active, disabled, p_cfg
+
+        if not cfg_path.is_file() and not active:
             msg = (
                 f"Codex config.toml bulunamadı ({cfg_path})"
                 if is_tr
                 else f"Codex config.toml not found ({cfg_path})"
             )
-            return True, msg, {}, set(), cfg_path
-        try:
-            raw = cfg_path.read_text(encoding="utf-8-sig")
-            data = tomllib.loads(raw) if raw.strip() else {}
-        except Exception as exc:
-            msg = (
-                f"TOML sözdizimi hatası ({cfg_path.name}): {exc}"
-                if is_tr
-                else f"TOML syntax error ({cfg_path.name}): {exc}"
-            )
-            return False, msg, {}, set(), cfg_path
-        all_srv = data.get("mcp_servers") if isinstance(data.get("mcp_servers"), dict) else {}
-        active: dict[str, dict[str, Any]] = {}
-        disabled: set[str] = set()
-        for k, v in all_srv.items():
-            if not isinstance(v, dict):
-                continue
-            if v.get("enabled") is False:
-                disabled.add(str(k))
-            else:
-                active[str(k)] = v
+            return True, msg, {}, disabled, cfg_path
         msg = (
             f"TOML geçerli: {len(active)} aktif MCP ({cfg_path})"
             if is_tr
@@ -579,15 +793,13 @@ def inspect_client_config_file(
         "CLD": home / ".claude.json",
         "CUR": home / ".cursor" / "mcp.json",
     }
-    if (
-        code in ("CLD", "CUR")
-        and target_project_scope
-        and target_project_scope != "GLOBAL"
-        and projects_map
-        and target_project_scope in projects_map
-    ):
-        rel_name = ".mcp.json" if code == "CLD" else ".cursor/mcp.json"
-        cfg_path = pathlib.Path(projects_map[target_project_scope]) / rel_name
+    rel_map = {
+        "AGY": str(pathlib.Path(".agents") / "plugins" / AGY_SCOPED_MCP_PLUGIN_DIR / "mcp_config.json"),
+        "CLD": ".mcp.json",
+        "CUR": ".cursor/mcp.json",
+    }
+    if is_scoped_req and projects_map and target_project_scope and code in rel_map:
+        cfg_path = pathlib.Path(projects_map[target_project_scope]) / rel_map[code]
     else:
         cfg_path = cfg_map.get(code, cfg_map["AGY"])
 
@@ -611,8 +823,8 @@ def inspect_client_config_file(
                 active[str(k)] = v
 
     # When target_project_scope is None (banner summary or full leak sweep), merge all project configs too
-    if code in ("CLD", "CUR") and projects_map and target_project_scope is None:
-        rel_name = ".mcp.json" if code == "CLD" else ".cursor/mcp.json"
+    if code in rel_map and projects_map and target_project_scope is None:
+        rel_name = rel_map[code]
         for proj_dir_s in projects_map.values():
             p_cfg = pathlib.Path(proj_dir_s) / rel_name
             if not p_cfg.is_file():
@@ -667,6 +879,50 @@ def _run_http_mcp_init(
             },
         }
     ).encode("utf-8")
+    parsed_u = urllib.parse.urlparse(url)
+    if parsed_u.scheme == "http" and parsed_u.hostname in ("127.0.0.1", "localhost"):
+        import http.client
+
+        conn: http.client.HTTPConnection | None = None
+        try:
+            port_u = int(parsed_u.port or 80)
+            path_u = parsed_u.path or "/mcp"
+            if parsed_u.query:
+                path_u = f"{path_u}?{parsed_u.query}"
+            conn = http.client.HTTPConnection(parsed_u.hostname, port_u, timeout=3.5)
+            conn.request(
+                "POST",
+                path_u,
+                body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read(2048).decode("utf-8", errors="replace")
+            ms = max(1, int((time.perf_counter() - t0) * 1000))
+            if resp.status in (400, 405, 406):
+                lbl = (
+                    f"HTTP sunucu aktif ({ms}ms, HTTP {resp.status}){cfg_note}"
+                    if is_tr
+                    else f"HTTP server reachable ({ms}ms, HTTP {resp.status}){cfg_note}"
+                )
+                return True, ms, lbl, f"{url}: {body[:512]}"
+            if resp.status >= 400:
+                return False, -1, f"HTTP {resp.status}", body[:512]
+            if "result" in body or "serverInfo" in body or resp.status == 200:
+                return True, ms, f"MCP Initialize OK ({ms}ms){cfg_note}", f"POST {url} -> HTTP {resp.status}\n{body[:400]}"
+            return False, ms, f"HTTP {resp.status}", body[:400]
+        except Exception as exc:
+            lbl = f"Bağlantı yok ({url})" if is_tr else f"No connection ({url})"
+            return False, -1, lbl, f"{url}: {exc}"
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+
     req = urllib.request.Request(
         url,
         data=payload,
@@ -705,12 +961,43 @@ def _test_config_entry_live(
     cfg_note: str,
     app_ver: str,
     lang: str = "en",
+    tool_id: str = "",
 ) -> tuple[bool, int, str, str]:
     """Execute the exact HTTP URL or stdio command+args+env stored in a client's config file."""
     is_tr = lang == "tr"
     url = str(entry.get("url") or entry.get("serverUrl") or "").strip()
     if url:
-        return _run_http_mcp_init(url, t0, cfg_note, app_ver=app_ver, lang=lang)
+        ok_h, ms_h, msg_h, raw_h = _run_http_mcp_init(url, t0, cfg_note, app_ver=app_ver, lang=lang)
+        if ok_h and tool_id == "unity_mcp":
+            try:
+                parsed = urllib.parse.urlparse(url)
+                u_port = int(parsed.port or 8080)
+            except Exception:
+                u_port = 8080
+            inst_ok, insts, _inst_err = probe_unity_mcp_instances(u_port, timeout=1.2)
+            if inst_ok:
+                if not insts:
+                    lbl = (
+                        f"Sunucu açık ({ms_h}ms), Unity bağlı değil (0 oturum){cfg_note}"
+                        if is_tr
+                        else f"Server running ({ms_h}ms), Unity not connected (0 sessions){cfg_note}"
+                    )
+                    det = (
+                        f"GET http://127.0.0.1:{u_port}/api/instances -> 0 bağlı Unity oturumu.\n"
+                        "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı için Advanced -> Auto-Start on Load)."
+                        if is_tr
+                        else f"GET http://127.0.0.1:{u_port}/api/instances -> 0 connected Unity sessions.\n"
+                        "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
+                    )
+                    return False, ms_h, lbl, det
+                projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
+                lbl = (
+                    f"Unity MCP OK ({len(insts)} oturum: {projs}, {ms_h}ms){cfg_note}"
+                    if is_tr
+                    else f"Unity MCP OK ({len(insts)} session: {projs}, {ms_h}ms){cfg_note}"
+                )
+                return True, ms_h, lbl, f"{raw_h}\ninstances={insts}"
+        return ok_h, ms_h, msg_h, raw_h
 
     raw_cmd = str(entry.get("command") or "").strip()
     raw_args = [str(a) for a in (entry.get("args") or [])]
@@ -722,7 +1009,8 @@ def _test_config_entry_live(
             "Config girdisinde komut/URL eksik" if is_tr else "Config entry missing command/URL",
             json.dumps(entry, ensure_ascii=False),
         )
-    cmd_bin = raw_cmd if pathlib.Path(raw_cmd).is_file() else (shutil.which(f"{raw_cmd}.cmd") or shutil.which(raw_cmd))
+    resolved_bin = raw_cmd if pathlib.Path(raw_cmd).is_file() else resolve_executable_no_cwd(raw_cmd)
+    cmd_bin = resolved_bin if (resolved_bin and pathlib.Path(resolved_bin).is_file()) else ""
     if not cmd_bin:
         lbl = f"Komut bulunamadı: {raw_cmd}" if is_tr else f"Command not found: {raw_cmd}"
         return False, -1, lbl, f"command={raw_cmd!r}, args={raw_args!r}"
@@ -880,6 +1168,7 @@ def test_tool_for_client_e2e(
     active_skills_count: int = 0,
     runtime_active: bool = True,
     lang: str = "en",
+    home_dir: pathlib.Path | None = None,
 ) -> tuple[bool, int, str, str, str]:
     """Run live or dry-run diagnostics either globally ('ALL') or strictly against one client ('AGY'/'CDX'/'CLD'/'CUR').
 
@@ -899,7 +1188,7 @@ def test_tool_for_client_e2e(
 
     # Per-client verification (AGY / CDX / CLD / CUR)
     parse_ok, cfg_msg, active_servers, disabled_keys, cfg_path = inspect_client_config_file(
-        code, projects_map=projects_map, lang=lang
+        code, projects_map=projects_map, lang=lang, home_dir=home_dir
     )
     if not parse_ok:
         return False, -1, cfg_msg, f"File: {cfg_path}\n{cfg_msg}", "fail"
@@ -910,24 +1199,53 @@ def test_tool_for_client_e2e(
         if code in ("CDX", "CLD", "CUR")
         else []
     )
-    home = pathlib.Path.home()
+    home = home_dir or pathlib.Path.home()
 
     # Skill / Rule per-client checks
     if tool.id == "caveman":
         is_proj = tool.project_scope != "GLOBAL" and bool(projects_map) and tool.project_scope in projects_map
         if is_proj:
+            p_base = pathlib.Path(projects_map[tool.project_scope])
             rel_sub = (".agent", "skills") if code == "AGY" else (".agents", "skills")
-            target_md = pathlib.Path(projects_map[tool.project_scope]).joinpath(*rel_sub, "caveman", "SKILL.md")
+            target_md = p_base.joinpath(*rel_sub, "caveman", "SKILL.md")
+            if code == "AGY":
+                rule_path = p_base / ".agents" / "plugins" / AGY_CAVEMAN_PLUGIN_DIR / "rules" / "AGENTS.md"
+            elif code == "CDX":
+                rule_path = p_base / "AGENTS.md"
+            elif code == "CLD":
+                rule_path = p_base / "CLAUDE.md"
+            else:
+                rule_path = p_base / ".cursor" / "rules" / "aiconomy-caveman.mdc"
         else:
             target_md = (
                 home / ".gemini" / "config" / "skills" / "caveman" / "SKILL.md"
                 if code == "AGY"
                 else home / ".agents" / "skills" / "caveman" / "SKILL.md"
             )
-        exists_for_client = target_md.is_file()
+            if code == "AGY":
+                rule_path = home / ".gemini" / "config" / "plugins" / AGY_CAVEMAN_PLUGIN_DIR / "rules" / "AGENTS.md"
+            elif code == "CDX":
+                rule_path = home / ".codex" / "AGENTS.md"
+            elif code == "CLD":
+                rule_path = home / ".claude" / "CLAUDE.md"
+            else:
+                rule_path = home / ".cursor" / "rules" / "aiconomy-caveman.mdc"
+
+        skill_exists = target_md.is_file()
+        rule_exists = bool(
+            rule_path.is_file()
+            and CAVEMAN_RULE_BEGIN_TAG in rule_path.read_text(encoding="utf-8", errors="ignore")
+        )
         ms = max(1, int((time.perf_counter() - t0) * 1000))
         if not client_allowed:
-            if exists_for_client and shared_agent_peers and runtime_active:
+            if rule_exists:
+                lbl = (
+                    f"Sızıntı: {code} kapalı ama Caveman kuralı hâlâ aktif!"
+                    if is_tr
+                    else f"Leak: {code} disabled but Caveman rule is still active!"
+                )
+                return False, ms, lbl, str(rule_path), "fail"
+            if skill_exists and shared_agent_peers and runtime_active:
                 peers_s = "/".join(shared_agent_peers)
                 lbl = (
                     f"{code} için kapalı (ortak .agents/skills {peers_s} için aktif)"
@@ -935,7 +1253,7 @@ def test_tool_for_client_e2e(
                     else f"Disabled for {code} (shared .agents/skills active for {peers_s})"
                 )
                 return True, ms, lbl, str(target_md), "off_client"
-            if exists_for_client:
+            if skill_exists:
                 lbl = (
                     f"Sızıntı: {code} kapalı ama SKILL.md hâlâ aktif!"
                     if is_tr
@@ -945,25 +1263,25 @@ def test_tool_for_client_e2e(
             lbl = (
                 f"{code} için kapalı (doğrulandı)" if is_tr else f"Disabled for {code} (verified)"
             )
-            return True, ms, lbl, f"Verified absent: {target_md}", "off_client"
+            return True, ms, lbl, f"Verified absent: {rule_path}", "off_client"
         if not runtime_active:
-            if exists_for_client:
+            if skill_exists or rule_exists:
                 lbl = (
-                    f"Uyarı: Durduruldu ama {code} SKILL.md hâlâ aktif"
+                    f"Uyarı: Durduruldu ama {code} Caveman hâlâ aktif"
                     if is_tr
-                    else f"Warning: Stopped but {code} SKILL.md still active"
+                    else f"Warning: Stopped but {code} Caveman still active"
                 )
-                return False, ms, lbl, str(target_md), "fail"
+                return False, ms, lbl, f"{target_md} | {rule_path}", "fail"
             return _check_dry_run_readiness(tool, vault, projects_map, active_skills_count, lang=lang)
-        if exists_for_client:
+        if skill_exists and (rule_exists or (not is_proj and not rule_path.parent.is_dir() and code != "AGY")):
             lbl = (
-                f"{code} SKILL.md doğrulandı" if is_tr else f"{code} SKILL.md verified"
+                f"{code} Kural + SKILL.md doğrulandı" if is_tr else f"{code} Rule + SKILL.md verified"
             )
-            return True, ms, lbl, str(target_md), "pass"
+            return True, ms, lbl, f"{rule_path} | {target_md}", "pass"
         lbl = (
-            f"{code} skill dizininde eksik!" if is_tr else f"Missing in {code} skills directory!"
+            f"{code} kural/skill dizininde eksik!" if is_tr else f"Missing in {code} rule/skills directory!"
         )
-        return False, -1, lbl, f"Expected: {target_md}", "fail"
+        return False, -1, lbl, f"Expected: {rule_path} & {target_md}", "fail"
 
     if tool.id == "blender_skills":
         ms = max(1, int((time.perf_counter() - t0) * 1000))
@@ -1094,8 +1412,10 @@ def test_tool_for_client_e2e(
 
     # MCP tool per-client check (AGY / CDX / CLD / CUR)
     lookup_keys = [tool.mcp_server_key]
-    if tool.id == "unity_mcp" and "unityMCP" not in lookup_keys:
-        lookup_keys.append("unityMCP")
+    if tool.id == "unity_mcp":
+        for alt_k in ("unityMCP", "unity-mcp"):
+            if alt_k not in lookup_keys:
+                lookup_keys.append(alt_k)
 
     found_key = next((k for k in lookup_keys if k in active_servers), "")
     is_disabled_in_cfg = any(k in disabled_keys for k in lookup_keys)
@@ -1124,20 +1444,49 @@ def test_tool_for_client_e2e(
         note_clean = f" | {code} config temiz" if is_tr else f" | {code} config paused"
         return ok_d, ms_d, f"{msg_d}{note_clean}", f"{cfg_path}\n{raw_d}", st_d
 
-    # Running & client allowed: entry MUST exist in client's exact target config file!
-    if code in ("CLD", "CUR"):
-        eff_scope = tool.project_scope if tool.scope_selectable else "GLOBAL"
-        s_ok, s_msg, s_active, _s_dis, s_path = inspect_client_config_file(
+    # Running & client allowed: entry MUST exist in client's exact target config file (and NOT leak globally if scoped)!
+    eff_scope = (tool.project_scope or "GLOBAL") if getattr(tool, "scope_selectable", True) else "GLOBAL"
+    if eff_scope != "GLOBAL":
+        if not projects_map or eff_scope not in projects_map:
+            lbl = (
+                f"Proje kapsamı eksik: '{eff_scope}'"
+                if is_tr
+                else f"Project scope folder missing: '{eff_scope}'"
+            )
+            return False, -1, lbl, f"Scope '{eff_scope}' not found in projects_map", "fail"
+        g_ok, g_msg, g_active, _g_dis, g_path = inspect_client_config_file(
+            code,
+            projects_map=projects_map,
+            lang=lang,
+            target_project_scope="GLOBAL",
+            home_dir=home_dir,
+        )
+        if not g_ok:
+            return False, -1, g_msg, f"File: {g_path}\n{g_msg}", "fail"
+        leaked_global = next((k for k in lookup_keys if k in g_active), "")
+        if leaked_global:
+            lbl = (
+                f"Sızıntı: Proje kapsamlı araç global {g_path.name} içinde kayıtlı!"
+                if is_tr
+                else f"Leak: Project-scoped tool still registered in global {g_path.name}!"
+            )
+            return False, ms_now, lbl, f"{g_path}\nentry={g_active[leaked_global]}", "fail"
+
+    if code in ("AGY", "CDX", "CLD", "CUR"):
+        s_ok, s_msg, s_active, s_dis, s_path = inspect_client_config_file(
             code,
             projects_map=projects_map,
             lang=lang,
             target_project_scope=eff_scope,
+            home_dir=home_dir,
         )
         if not s_ok:
             return False, -1, s_msg, f"File: {s_path}\n{s_msg}", "fail"
         active_servers = s_active
+        disabled_keys = s_dis
         cfg_path = s_path
         found_key = next((k for k in lookup_keys if k in active_servers), "")
+        is_disabled_in_cfg = any(k in disabled_keys for k in lookup_keys)
 
     if not found_key:
         if is_disabled_in_cfg:
@@ -1156,5 +1505,7 @@ def test_tool_for_client_e2e(
 
     entry = active_servers[found_key]
     cfg_note = f" | {code} config OK ({found_key})"
-    ok_l, ms_l, msg_l, raw_l = _test_config_entry_live(entry, t0, cfg_note, app_ver=app_ver, lang=lang)
+    ok_l, ms_l, msg_l, raw_l = _test_config_entry_live(
+        entry, t0, cfg_note, app_ver=app_ver, lang=lang, tool_id=tool.id
+    )
     return ok_l, ms_l, msg_l, f"Config: {cfg_path} [{found_key}]\n{raw_l}", ("pass" if ok_l else "fail")

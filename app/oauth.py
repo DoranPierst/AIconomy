@@ -1,17 +1,23 @@
 """Browser OAuth 2.1 remote MCP endpoints and official CLI OAuth sign-in helpers (EN & TR)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import shutil
+import pathlib
 import subprocess
 import threading
 from dataclasses import dataclass
 
 import psutil
 
-from .security import build_isolated_child_env
+from .mcp_bridge import _prepare_windows_batch_invocation
+from .security import build_isolated_child_env, resolve_executable_no_cwd
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+MCP_REMOTE_NPX_SPEC = "mcp-remote@0.16.7"
+SNYK_NPX_SPEC = "snyk@1.1309.0"
+RAILWAY_NPX_SPEC = "@railway/cli@5.75.0"
 
 
 @dataclass(frozen=True)
@@ -96,20 +102,20 @@ OAUTH_TOOL_SPECS: dict[str, OAuthSupportSpec] = {
         kind="cli_login",
         provider_label="Google Cloud OAuth",
         cli_binary="gcloud",
-        login_args=("auth", "login"),
-        status_args=("auth", "print-access-token"),
+        login_args=("auth", "application-default", "login"),
+        status_args=("auth", "application-default", "print-access-token"),
     ),
     "snyk_mcp": OAuthSupportSpec(
         kind="cli_login",
         provider_label="Snyk Browser OAuth",
         cli_binary="npx",
-        login_args=("-y", "snyk", "auth"),
+        login_args=("-y", SNYK_NPX_SPEC, "auth"),
     ),
     "railway_mcp": OAuthSupportSpec(
         kind="cli_login",
         provider_label="Railway Browser OAuth",
         cli_binary="npx",
-        login_args=("-y", "@railway/cli", "login"),
+        login_args=("-y", RAILWAY_NPX_SPEC, "login"),
     ),
 }
 
@@ -122,13 +128,78 @@ def supports_oauth(tool_id: str) -> bool:
     return tool_id in OAUTH_TOOL_SPECS
 
 
+def get_tool_auth_mode(tool: object) -> str:
+    """Return 'oauth' when the tool explicitly uses a supported OAuth flow, else 'key'."""
+    mode = str(getattr(tool, "auth_mode", "key") or "key").strip().lower()
+    tid = str(getattr(tool, "id", "") or "").strip()
+    if mode == "oauth" and supports_oauth(tid):
+        return "oauth"
+    return "key"
+
+
 def _find_cli_bin(binary: str) -> str:
-    if os.name == "nt":
-        for ext in (".exe", ".cmd", ".bat", ""):
-            found = shutil.which(f"{binary}{ext}")
-            if found:
-                return found
-    return shutil.which(binary) or ""
+    return resolve_executable_no_cwd(binary)
+
+
+def _run_cli_oauth_cmd(exe: str, args: tuple[str, ...] | list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
+    env = build_isolated_child_env({})
+    arg_list = [str(a) for a in args]
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        cmd_str = _prepare_windows_batch_invocation(exe, arg_list, env)
+        return subprocess.run(
+            cmd_str,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            creationflags=NO_WINDOW,
+        )
+    return subprocess.run(
+        [exe, *arg_list],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        creationflags=NO_WINDOW,
+    )
+
+
+def _harden_mcp_auth_dir_acl(auth_dir: pathlib.Path) -> None:
+    """Restrict ~/.mcp-auth directory permissions to the current user + Administrators/SYSTEM on Windows."""
+    if os.name != "nt":
+        try:
+            auth_dir.chmod(0o700)
+        except OSError:
+            pass
+        return
+    icacls = resolve_executable_no_cwd("icacls")
+    username = os.environ.get("USERNAME", "").strip()
+    userdomain = os.environ.get("USERDOMAIN", "").strip()
+    principal = f"{userdomain}\\{username}" if (userdomain and username) else username
+    if not icacls or not principal:
+        return
+    try:
+        subprocess.run(
+            [
+                icacls,
+                str(auth_dir),
+                "/inheritance:r",
+                "/grant:r",
+                f"{principal}:(OI)(CI)F",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+            capture_output=True,
+            timeout=3,
+            env=build_isolated_child_env({}),
+            creationflags=NO_WINDOW,
+        )
+    except Exception:
+        pass
 
 
 def resolve_cli_oauth_token(tool_id: str) -> str:
@@ -140,16 +211,7 @@ def resolve_cli_oauth_token(tool_id: str) -> str:
     if not exe:
         return ""
     try:
-        proc = subprocess.run(
-            [exe, *spec.token_args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=4,
-            env=build_isolated_child_env({}),
-            creationflags=NO_WINDOW,
-        )
+        proc = _run_cli_oauth_cmd(exe, spec.token_args, timeout=4.0)
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip().splitlines()[0].strip()
     except Exception:
@@ -157,29 +219,80 @@ def resolve_cli_oauth_token(tool_id: str) -> str:
     return ""
 
 
-def check_cli_oauth_ready(tool_id: str) -> bool:
-    """Return True when the tool's CLI OAuth session is currently signed in."""
+def _has_snyk_oauth_session(home: pathlib.Path) -> bool:
+    candidates = [home / ".config" / "configstore" / "snyk.json"]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(pathlib.Path(appdata) / "configstore" / "snyk.json")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        candidates.append(pathlib.Path(xdg) / "configstore" / "snyk.json")
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict) and (str(data.get("api") or "").strip() or data.get("INTERNAL_OAUTH_TOKEN_STORAGE")):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _has_railway_oauth_session(home: pathlib.Path) -> bool:
+    cfg = home / ".railway" / "config.json"
+    if not cfg.is_file():
+        return False
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return False
+        user_obj = data.get("user")
+        if isinstance(user_obj, dict) and str(user_obj.get("token") or "").strip():
+            return True
+        return bool(str(data.get("token") or "").strip())
+    except Exception:
+        return False
+
+
+def _has_remote_mcp_cached_token(spec: OAuthSupportSpec, home: pathlib.Path) -> bool:
+    auth_root = home / ".mcp-auth"
+    if not auth_root.is_dir() or not spec.remote_mcp_url:
+        return False
+    url_hash = hashlib.md5(spec.remote_mcp_url.encode("utf-8")).hexdigest().lower()
+    target_name = f"{url_hash}_tokens.json"
+    try:
+        for p in auth_root.rglob("*_tokens.json"):
+            if p.name.lower() == target_name and p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict) and str(data.get("access_token") or "").strip():
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def check_cli_oauth_ready(tool_id: str, home_dir: pathlib.Path | None = None) -> bool:
+    """Return True when the tool's OAuth session actually has valid cached/CLI credentials."""
     spec = OAUTH_TOOL_SPECS.get(tool_id)
     if spec is None:
         return False
+    home = home_dir or pathlib.Path.home()
     if spec.kind == "remote_mcp":
-        return True
+        if not _find_cli_bin("npx"):
+            return False
+        return _has_remote_mcp_cached_token(spec, home)
+    if tool_id == "snyk_mcp":
+        return bool(_find_cli_bin("npx")) and _has_snyk_oauth_session(home)
+    if tool_id == "railway_mcp":
+        return bool(_find_cli_bin("npx")) and _has_railway_oauth_session(home)
     if not spec.status_args:
-        return bool(_find_cli_bin(spec.cli_binary))
+        return False
     exe = _find_cli_bin(spec.cli_binary)
     if not exe:
         return False
     try:
-        proc = subprocess.run(
-            [exe, *spec.status_args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=4,
-            env=build_isolated_child_env({}),
-            creationflags=NO_WINDOW,
-        )
+        proc = _run_cli_oauth_cmd(exe, spec.status_args, timeout=4.0)
         return proc.returncode == 0
     except Exception:
         return False
@@ -203,14 +316,30 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
                 "OAuth köprüsü için Node.js (npx) gerekli." if is_tr else "Node.js (npx) is required for mcp-remote OAuth.",
             )
         try:
-            proc = subprocess.Popen(
-                [npx_bin, "-y", "mcp-remote", spec.remote_mcp_url],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=build_isolated_child_env({}),
-                creationflags=NO_WINDOW,
-            )
+            auth_dir = pathlib.Path.home() / ".mcp-auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            _harden_mcp_auth_dir_acl(auth_dir)
+            child_env = build_isolated_child_env({})
+            mr_args = ["-y", MCP_REMOTE_NPX_SPEC, spec.remote_mcp_url]
+            if os.name == "nt" and npx_bin.lower().endswith((".cmd", ".bat")):
+                cmd_str = _prepare_windows_batch_invocation(npx_bin, mr_args, child_env)
+                proc = subprocess.Popen(
+                    cmd_str,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=child_env,
+                    creationflags=NO_WINDOW,
+                )
+            else:
+                proc = subprocess.Popen(
+                    [npx_bin, *mr_args],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=child_env,
+                    creationflags=NO_WINDOW,
+                )
 
             def _reap_oauth_helper(p: subprocess.Popen[bytes]) -> None:
                 try:
@@ -254,7 +383,12 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
 
     try:
         # Open an interactive terminal/browser login for CLI OAuth (`gh auth login --web`, `az login`, etc.)
-        subprocess.Popen([exe, *spec.login_args], env=build_isolated_child_env({}))
+        child_env = build_isolated_child_env({})
+        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+            cmd_str = _prepare_windows_batch_invocation(exe, list(spec.login_args), child_env)
+            subprocess.Popen(cmd_str, env=child_env)
+        else:
+            subprocess.Popen([exe, *spec.login_args], env=child_env)
         msg = (
             f"{spec.provider_label} giriş penceresi açıldı."
             if is_tr

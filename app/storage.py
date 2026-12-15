@@ -22,7 +22,13 @@ from .catalog import (
     default_projects_map,
     normalize_tool_kind,
 )
-from .security import auto_vault_key_for_tool, contains_embedded_secret, derive_vault_entropy, redact_secrets
+from .security import (
+    auto_vault_key_for_tool,
+    contains_embedded_secret,
+    derive_vault_entropy,
+    redact_secrets,
+    turkish_casefold,
+)
 
 STATE_FILENAME = "aiconomy-state.json"
 LOG_DB_FILENAME = "aiconomy.db"
@@ -99,6 +105,17 @@ class WindowsDpapiVault:
         self.vault_file.parent.mkdir(parents=True, exist_ok=True)
         self._entropy: bytes | None = None
         self._lock = threading.RLock()
+        self._cached_protected: bool | None = None
+        self._read_failed: bool = False
+        self._unlocked_cache_sig: tuple[int, int, bytes | None] | None = None
+        self._unlocked_cache_vals: list[str] = []
+
+    @staticmethod
+    def _free_local_blob(ptr: Any) -> None:
+        k32 = ctypes.windll.kernel32
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+        k32.LocalFree(ctypes.cast(ptr, ctypes.c_void_p))
 
     @staticmethod
     def _make_entropy_blob(entropy: bytes | None) -> tuple[Any, Any]:
@@ -130,7 +147,7 @@ class WindowsDpapiVault:
             encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
             return base64.b64encode(encrypted).decode("ascii")
         finally:
-            ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+            cls._free_local_blob(blob_out.pbData)
 
     @classmethod
     def _unprotect(cls, cipher_b64: str, entropy: bytes | None = None) -> str:
@@ -154,37 +171,71 @@ class WindowsDpapiVault:
             plain = ctypes.string_at(blob_out.pbData, blob_out.cbData)
             return plain.decode("utf-8")
         finally:
-            ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+            cls._free_local_blob(blob_out.pbData)
 
-    def _read_raw_doc(self) -> dict[str, Any]:
+    @classmethod
+    def protect_staging_value(cls, raw_text: str) -> str:
+        """Encrypt a pending secret with session DPAPI while the Master Passphrase vault is locked."""
+        if os.name == "nt":
+            return cls._protect(raw_text, entropy=None)
+        return base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+
+    @classmethod
+    def unprotect_staging_value(cls, cipher_b64: str) -> str:
+        """Decrypt a session-DPAPI staged secret for promotion into the unlocked vault."""
+        if os.name == "nt":
+            return cls._unprotect(cipher_b64, entropy=None)
+        return base64.b64decode(cipher_b64.encode("ascii")).decode("utf-8")
+
+    def _read_raw_doc(self, *, strict: bool = False) -> dict[str, Any]:
         with self._lock:
-            if not self.vault_file.is_file():
+            if not self.vault_file.exists():
+                self._read_failed = False
+                self._cached_protected = False
                 return {}
-            for attempt in range(3):
+            last_exc: Exception | None = None
+            for attempt in range(5):
                 try:
                     doc = json.loads(self.vault_file.read_text(encoding="utf-8"))
-                    return doc if isinstance(doc, dict) else {}
-                except PermissionError:
-                    if attempt < 2:
+                    if not isinstance(doc, dict):
+                        raise ValueError("Vault JSON root must be an object.")
+                    self._read_failed = False
+                    meta = doc.get(self.META_KEY)
+                    self._cached_protected = bool(isinstance(meta, dict) and meta.get("protected"))
+                    return doc
+                except OSError as exc:
+                    last_exc = exc
+                    if attempt < 4:
                         time.sleep(0.02 * (attempt + 1))
                         continue
-                    return {}
-                except Exception:
-                    return {}
+                except Exception as exc:
+                    last_exc = exc
+                    break
+            self._read_failed = True
+            if strict:
+                raise (last_exc if last_exc is not None else OSError("Unable to read encrypted vault file."))
             return {}
 
     def _write_raw_doc(self, doc: dict[str, Any]) -> None:
         with self._lock:
             _atomic_write_text(self.vault_file, json.dumps(doc, indent=2))
+            meta = doc.get(self.META_KEY)
+            self._cached_protected = bool(isinstance(meta, dict) and meta.get("protected"))
+            self._read_failed = False
+            self._unlocked_cache_sig = None
 
-    def _read_map(self) -> dict[str, str]:
+    def _read_map(self, *, strict: bool = False) -> dict[str, str]:
         with self._lock:
-            raw = self._read_raw_doc()
+            raw = self._read_raw_doc(strict=strict)
             return {k: v for k, v in raw.items() if not k.startswith("__") and isinstance(v, str)}
 
     def is_passphrase_enabled(self) -> bool:
         with self._lock:
-            meta = self._read_raw_doc().get(self.META_KEY)
+            doc = self._read_raw_doc(strict=False)
+            if self._read_failed:
+                # Fail closed on transient file locks or unreadable existing vault files
+                return self._cached_protected is not False
+            meta = doc.get(self.META_KEY)
             return bool(isinstance(meta, dict) and meta.get("protected"))
 
     def is_locked(self) -> bool:
@@ -194,23 +245,36 @@ class WindowsDpapiVault:
     def lock(self) -> None:
         with self._lock:
             self._entropy = None
+            self._unlocked_cache_sig = None
 
     def unlock(self, passphrase: str) -> bool:
         with self._lock:
-            doc = self._read_raw_doc()
+            doc = self._read_raw_doc(strict=False)
+            if self._read_failed:
+                return False
             meta = doc.get(self.META_KEY)
             if not isinstance(meta, dict) or not meta.get("protected"):
                 self._entropy = None
+                self._unlocked_cache_sig = None
                 return True
             if not passphrase:
                 return False
             try:
                 salt = base64.b64decode(str(meta["salt_b64"]).encode("ascii"))
-                cand = derive_vault_entropy(passphrase, salt)
-                plain = self._unprotect(str(meta["verifier"]), entropy=cand)
-                if plain == self.VERIFIER_PLAINTEXT:
-                    self._entropy = cand
-                    return True
+                verifier = str(meta["verifier"])
+                candidates = [passphrase]
+                stripped = passphrase.strip()
+                if stripped and stripped != passphrase:
+                    candidates.append(stripped)
+                for cand_pw in candidates:
+                    try:
+                        cand = derive_vault_entropy(cand_pw, salt)
+                        if self._unprotect(verifier, entropy=cand) == self.VERIFIER_PLAINTEXT:
+                            self._entropy = cand
+                            self._unlocked_cache_sig = None
+                            return True
+                    except Exception:
+                        continue
             except Exception:
                 return False
             return False
@@ -218,7 +282,9 @@ class WindowsDpapiVault:
     def unlock_with_entropy_hex(self, entropy_hex: str) -> bool:
         """Unlock in-memory using a hex entropy key received over the user-scoped IPC pipe."""
         with self._lock:
-            doc = self._read_raw_doc()
+            doc = self._read_raw_doc(strict=False)
+            if self._read_failed:
+                return False
             meta = doc.get(self.META_KEY)
             if not isinstance(meta, dict) or not meta.get("protected"):
                 return True
@@ -226,6 +292,7 @@ class WindowsDpapiVault:
                 cand = bytes.fromhex(entropy_hex.strip())
                 if self._unprotect(str(meta["verifier"]), entropy=cand) == self.VERIFIER_PLAINTEXT:
                     self._entropy = cand
+                    self._unlocked_cache_sig = None
                     return True
             except Exception:
                 return False
@@ -240,7 +307,10 @@ class WindowsDpapiVault:
         with self._lock:
             if self.is_locked() and not self.unlock(current_passphrase):
                 return False
-            secret_map = self._read_map()
+            try:
+                secret_map = self._read_map(strict=True)
+            except Exception:
+                return False
             decrypted: dict[str, str] = {}
             for k, enc in secret_map.items():
                 try:
@@ -248,11 +318,11 @@ class WindowsDpapiVault:
                 except Exception:
                     return False
 
-            clean_new = new_passphrase.strip()
+            has_new = bool(new_passphrase and new_passphrase.strip())
             new_doc: dict[str, Any] = {}
-            if clean_new:
+            if has_new:
                 salt = os.urandom(16)
-                new_ent = derive_vault_entropy(clean_new, salt)
+                new_ent = derive_vault_entropy(new_passphrase, salt)
                 new_doc[self.META_KEY] = {
                     "protected": True,
                     "salt_b64": base64.b64encode(salt).decode("ascii"),
@@ -280,7 +350,7 @@ class WindowsDpapiVault:
         with self._lock:
             if self.is_locked():
                 raise PermissionError("Vault is locked; unlock with Master Passphrase first.")
-            doc = self._read_raw_doc()
+            doc = self._read_raw_doc(strict=True)
             cleaned = secret_value.strip()
             if not cleaned:
                 doc.pop(key_name, None)
@@ -310,12 +380,21 @@ class WindowsDpapiVault:
         with self._lock:
             if self.is_locked():
                 return []
+            try:
+                st = self.vault_file.stat() if self.vault_file.is_file() else None
+            except OSError:
+                st = None
+            sig = (st.st_mtime_ns if st else 0, st.st_size if st else 0, self._entropy)
+            if self._unlocked_cache_sig == sig:
+                return list(self._unlocked_cache_vals)
             vals: list[str] = []
             for k in self._read_map():
                 v = self.get_secret(k)
                 if v:
                     vals.append(v)
-            return vals
+            self._unlocked_cache_sig = sig
+            self._unlocked_cache_vals = vals
+            return list(vals)
 
     def list_masked(self) -> dict[str, str]:
         with self._lock:
@@ -344,7 +423,9 @@ class LogDatabase:
         self._init_db()
 
     def _connect(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
-        return contextlib.closing(sqlite3.connect(self.db_path, timeout=10.0))
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.create_function("AIC_FOLD", 1, turkish_casefold)
+        return contextlib.closing(conn)
 
     def _prune_locked(self, conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -410,8 +491,8 @@ class LogDatabase:
             clauses.append("tool = ?")
             params.append(tool)
         if search.strip():
-            clauses.append("(LOWER(summary) LIKE ? OR LOWER(raw_detail) LIKE ? OR LOWER(tool) LIKE ?)")
-            q = f"%{search.strip().lower()}%"
+            clauses.append("(AIC_FOLD(summary) LIKE ? OR AIC_FOLD(raw_detail) LIKE ? OR AIC_FOLD(tool) LIKE ?)")
+            q = f"%{turkish_casefold(search.strip())}%"
             params.extend([q, q, q])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT id, ts, level, tool, summary, raw_detail, port FROM logs {where} ORDER BY id DESC LIMIT ?"
@@ -467,14 +548,59 @@ class StateStore:
     def __init__(self, state_file: pathlib.Path, vault: WindowsDpapiVault | None = None) -> None:
         self.state_file = state_file
         self.vault = vault
+        self._store_lock = threading.RLock()
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
     @property
     def has_saved_state(self) -> bool:
         return self.state_file.is_file()
 
-    def _migrate_tool_secret_in_ram(self, t: ToolSpec, eff_vault: WindowsDpapiVault | None) -> bool:
-        """Move any legacy URI or embedded secret out of ``t.param_value`` into DPAPI vault."""
+    @staticmethod
+    def _stage_secret_while_locked(meta: dict[str, Any], vk: str, plain_val: str) -> None:
+        pending = meta.get("_pending_vault_dpapi")
+        if not isinstance(pending, dict):
+            pending = {}
+            meta["_pending_vault_dpapi"] = pending
+        pending[vk] = WindowsDpapiVault.protect_staging_value(plain_val)
+
+    def flush_pending_vault_migrations(
+        self,
+        meta: dict[str, Any],
+        eff_vault: WindowsDpapiVault | None = None,
+    ) -> bool:
+        """Promote session-DPAPI staged secrets into the unlocked Master Passphrase vault."""
+        v = eff_vault or self.vault
+        if v is None or v.is_locked():
+            return False
+        pending = meta.get("_pending_vault_dpapi")
+        if not isinstance(pending, dict) or not pending:
+            return False
+        remaining: dict[str, str] = {}
+        changed = False
+        for vk, enc in list(pending.items()):
+            if not isinstance(vk, str) or not isinstance(enc, str) or not vk or not enc:
+                changed = True
+                continue
+            try:
+                plain = WindowsDpapiVault.unprotect_staging_value(enc)
+                if plain and (not v.has_key_entry(vk) or contains_embedded_secret(plain)):
+                    v.set_secret(vk, plain)
+                changed = True
+            except Exception:
+                remaining[vk] = enc
+        if remaining:
+            meta["_pending_vault_dpapi"] = remaining
+        else:
+            meta.pop("_pending_vault_dpapi", None)
+        return changed
+
+    def _migrate_tool_secret_in_ram(
+        self,
+        t: ToolSpec,
+        eff_vault: WindowsDpapiVault | None,
+        meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Move any legacy URI or embedded secret out of ``t.param_value`` into DPAPI vault (or safe DPAPI staging)."""
         pv = (t.param_value or "").strip()
         if not pv:
             return False
@@ -495,7 +621,8 @@ class StateStore:
                 eff_vault.set_secret(vk, pv)
             t.param_value = ""
             return True
-        if has_secret or is_db_uri_tool:
+        if meta is not None:
+            self._stage_secret_while_locked(meta, vk, pv)
             t.param_value = ""
             return True
         return False
@@ -538,6 +665,8 @@ class StateStore:
                 if eff_vault is not None and not eff_vault.is_locked():
                     if not eff_vault.has_key_entry(vk) or has_secret:
                         eff_vault.set_secret(vk, pv)
+                else:
+                    self._stage_secret_while_locked(meta, vk, pv)
                 tcfg["param_value"] = ""
                 scrubbed = True
         return scrubbed
@@ -547,237 +676,281 @@ class StateStore:
         tools: list[ToolSpec],
         vault: WindowsDpapiVault | None = None,
     ) -> tuple[set[str], dict[str, Any]]:
-        eff_vault = vault or self.vault
-        active_skills = set(DEFAULT_ACTIVE_BLENDER_SKILLS)
-        meta: dict[str, Any] = {
-            "theme": "dark",
-            "minimize_to_tray": False,
-            "auto_detect_apps": True,
-            "first_run_dismissed": False,
-            "projects": default_projects_map(),
-            "plugin_checked_ids": [],
-            "checked_blender_skills": [],
-            "sort_key": "enabled",
-            "sort_desc": True,
-            "active_profile": "",
-            "custom_presets": {},
-        }
-        if not self.state_file.is_file():
+        with self._store_lock:
+            eff_vault = vault or self.vault
+            active_skills = set(DEFAULT_ACTIVE_BLENDER_SKILLS)
+            meta: dict[str, Any] = {
+                "theme": "dark",
+                "minimize_to_tray": False,
+                "auto_detect_apps": True,
+                "first_run_dismissed": False,
+                "projects": default_projects_map(),
+                "plugin_checked_ids": [],
+                "checked_blender_skills": [],
+                "sort_key": "enabled",
+                "sort_desc": True,
+                "active_profile": "",
+                "custom_presets": {},
+            }
+            if not self.state_file.is_file():
+                return active_skills, meta
+            try:
+                raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("State root must be a JSON object")
+            except Exception:
+                with contextlib.suppress(OSError):
+                    shutil.copyfile(self.state_file, self.state_file.with_suffix(".json.corrupt.bak"))
+                return active_skills, meta
+
+            # Existing users who already had a state file shouldn't see the first-run welcome banner
+            meta["first_run_dismissed"] = True
+
+            if isinstance(raw.get("active_blender_skills"), list):
+                active_skills = set(raw["active_blender_skills"])
+            saved_meta = raw.get("meta", {})
+            saved_projs = saved_meta.get("projects", {})
+            merged_projs = default_projects_map()
+            if isinstance(saved_projs, dict):
+                for k, v in saved_projs.items():
+                    v_str = str(v).strip()
+                    if v_str:
+                        merged_projs[str(k)] = v_str
+            if isinstance(saved_meta, dict):
+                meta.update(saved_meta)
+            meta["projects"] = merged_projs
+
+            # Migrate legacy sort_key values -> "enabled"
+            if meta.get("sort_key") in ("usage", "mode"):
+                meta["sort_key"] = "enabled"
+
+            # Migrate legacy list active_profiles -> single active_profile key if empty
+            if not meta.get("active_profile") and isinstance(meta.get("active_profiles"), list):
+                ap = meta["active_profiles"]
+                if len(ap) == 1:
+                    meta["active_profile"] = f"builtin:{ap[0]}"
+
+            _legacy_prof_map = {
+                "builtin:unity_game": "builtin:unity_shader",
+                "builtin:asset_3d": "builtin:modeling_3d",
+                "builtin:web_release": "builtin:web_security",
+                "builtin:zero_token": "builtin:token_saver_only",
+            }
+            cur_ap = str(meta.get("active_profile") or "")
+            if cur_ap in _legacy_prof_map:
+                meta["active_profile"] = _legacy_prof_map[cur_ap]
+
+            scrubbed_any = self.flush_pending_vault_migrations(meta, eff_vault)
+            by_id = {t.id: t for t in tools}
+            tools_raw = raw.get("tools", {})
+            if not isinstance(tools_raw, dict):
+                tools_raw = {}
+            for tid, tdata in tools_raw.items():
+                if not isinstance(tdata, dict):
+                    continue
+                if tid in by_id:
+                    t = by_id[tid]
+                    if "in_workspace" in tdata:
+                        t.in_workspace = bool(tdata["in_workspace"])
+                    elif tdata.get("enabled"):
+                        t.in_workspace = True
+                    if "installed" in tdata:
+                        t.installed = bool(tdata["installed"])
+                    elif t.in_workspace:
+                        t.installed = True
+                    if tdata.get("auth_mode") in ("key", "oauth"):
+                        t.auth_mode = str(tdata["auth_mode"])
+                    t.enabled = bool(tdata.get("enabled", t.enabled))
+                    if not t.in_workspace:
+                        t.enabled = False
+                    if isinstance(tdata.get("clients"), dict):
+                        t.clients.update({k: bool(v) for k, v in tdata["clients"].items()})
+                    if t.scope_selectable and "project_scope" in tdata:
+                        sc = str(tdata["project_scope"])
+                        t.project_scope = sc if (sc == "GLOBAL" or sc in merged_projs) else "GLOBAL"
+                    if t.modes:
+                        t.mode_index = max(0, min(int(tdata.get("mode_index", t.mode_index)), len(t.modes) - 1))
+                    else:
+                        t.mode_index = 0
+                    if not t.vault_key_name and str(tdata.get("vault_key_name", "")).startswith("AICONOMY_PARAM_"):
+                        t.vault_key_name = str(tdata["vault_key_name"])
+                    t.param_value = str(tdata.get("param_value", t.param_value))
+                    if self._migrate_tool_secret_in_ram(t, eff_vault, meta=meta):
+                        scrubbed_any = True
+                    if t.id in ("serena", "unity_mcp", "blender_mcp") and t.param_value.isdigit():
+                        p_int = int(t.param_value)
+                        if 1 <= p_int <= 65535:
+                            t.port = p_int
+                    t.version = str(tdata.get("version", t.version))
+                    opt_map = tdata.get("options", {})
+                    if isinstance(opt_map, dict):
+                        for opt in t.options:
+                            if opt.key in opt_map:
+                                opt.enabled = bool(opt_map[opt.key])
+                elif tdata.get("_custom"):
+                    try:
+                        raw_name = str(tdata.get("name") or "").strip()
+                        if not raw_name:
+                            continue
+                        raw_modes = [str(m) for m in (tdata.get("modes") or []) if m is not None]
+                        raw_midx = int(tdata.get("mode_index", 0) or 0)
+                        safe_midx = max(0, min(raw_midx, len(raw_modes) - 1)) if raw_modes else 0
+                        scope_sel = bool(tdata.get("scope_selectable", True))
+                        raw_sc = str(tdata.get("project_scope", "GLOBAL"))
+                        safe_sc = (
+                            (raw_sc if (raw_sc == "GLOBAL" or raw_sc in merged_projs) else "GLOBAL")
+                            if scope_sel
+                            else "GLOBAL"
+                        )
+                        raw_clients = tdata.get("clients")
+                        safe_clients = (
+                            {str(k): bool(v) for k, v in raw_clients.items()}
+                            if isinstance(raw_clients, dict)
+                            else {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+                        )
+                        cust_opts: list[CheckOption] = []
+                        for o in tdata.get("custom_options") or []:
+                            if isinstance(o, dict) and o.get("key") and o.get("label"):
+                                cust_opts.append(
+                                    CheckOption(
+                                        str(o["key"]),
+                                        str(o["label"]),
+                                        bool(o.get("enabled", False)),
+                                        str(o.get("help_text", "")),
+                                    )
+                                )
+                        cust_t = ToolSpec(
+                            id=str(tid),
+                            name=raw_name,
+                            kind=normalize_tool_kind(str(tdata.get("kind", "stdio"))),
+                            version=str(tdata.get("version", "v1.0.0")),
+                            repo_url=str(tdata.get("repo_url", "")),
+                            schema_tokens=int(tdata.get("schema_tokens", 1800) or 1800),
+                            summary=str(tdata.get("summary", "")),
+                            details=str(tdata.get("details", "")),
+                            when_to_use=str(tdata.get("when_to_use", "")),
+                            enabled=bool(tdata.get("enabled", True)) and bool(tdata.get("in_workspace", True)),
+                            clients=safe_clients,
+                            scope_selectable=scope_sel,
+                            project_scope=safe_sc,
+                            fixed_location_label=str(tdata.get("fixed_location_label", "")),
+                            modes=raw_modes,
+                            mode_index=safe_midx,
+                            has_gear=bool(tdata.get("has_gear", False)),
+                            param_label=str(tdata.get("param_label", "")),
+                            param_value=str(tdata.get("param_value", "")),
+                            param_help=str(tdata.get("param_help", "")),
+                            param_arg_flag=str(tdata.get("param_arg_flag", "")),
+                            param_env_var=str(tdata.get("param_env_var", "")),
+                            vault_key_name=str(tdata.get("vault_key_name", "")),
+                            vault_key_required=bool(tdata.get("vault_key_required", False)),
+                            vault_key_desc=str(tdata.get("vault_key_desc", "")),
+                            auth_mode=str(tdata.get("auth_mode", "key")),
+                            in_workspace=bool(tdata.get("in_workspace", True)),
+                            installed=bool(tdata.get("installed", True)),
+                            category=str(tdata.get("category", "coding_dev")),
+                            install_cmd=str(tdata.get("install_cmd", "")),
+                            mcp_server_key=str(tdata.get("mcp_server_key", tid)),
+                            mcp_command=str(tdata.get("mcp_command", "")),
+                            mcp_args=[str(a) for a in (tdata.get("mcp_args") or [])],
+                            ai_question_hint=str(
+                                tdata.get(
+                                    "ai_question_hint",
+                                    "How should I optimize this tool's settings for my project?",
+                                )
+                            ),
+                            tags=[str(x) for x in (tdata.get("tags") or ["automation"]) if x],
+                            options=cust_opts,
+                        )
+                    except Exception:
+                        continue
+                    if self._migrate_tool_secret_in_ram(cust_t, eff_vault, meta=meta):
+                        scrubbed_any = True
+                    tools.append(cust_t)
+
+            by_id_all = {t.id: t for t in tools}
+            if self._scrub_custom_presets_in_meta(meta, by_id_all, eff_vault):
+                scrubbed_any = True
+
+            if scrubbed_any:
+                with contextlib.suppress(OSError):
+                    self.save(tools, active_skills, meta, set(by_id.keys()))
             return active_skills, meta
-        try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("State root must be a JSON object")
-        except Exception:
-            with contextlib.suppress(OSError):
-                shutil.copyfile(self.state_file, self.state_file.with_suffix(".json.corrupt.bak"))
-            return active_skills, meta
-
-        # Existing users who already had a state file shouldn't see the first-run welcome banner
-        meta["first_run_dismissed"] = True
-
-        if isinstance(raw.get("active_blender_skills"), list):
-            active_skills = set(raw["active_blender_skills"])
-        saved_meta = raw.get("meta", {})
-        saved_projs = saved_meta.get("projects", {})
-        merged_projs = default_projects_map()
-        if isinstance(saved_projs, dict):
-            for k, v in saved_projs.items():
-                v_str = str(v).strip()
-                if v_str:
-                    merged_projs[str(k)] = v_str
-        meta.update(saved_meta)
-        meta["projects"] = merged_projs
-
-        # Migrate legacy sort_key values -> "enabled"
-        if meta.get("sort_key") in ("usage", "mode"):
-            meta["sort_key"] = "enabled"
-
-        # Migrate legacy list active_profiles -> single active_profile key if empty
-        if not meta.get("active_profile") and isinstance(meta.get("active_profiles"), list):
-            ap = meta["active_profiles"]
-            if len(ap) == 1:
-                meta["active_profile"] = f"builtin:{ap[0]}"
-
-        _legacy_prof_map = {
-            "builtin:unity_game": "builtin:unity_shader",
-            "builtin:asset_3d": "builtin:modeling_3d",
-            "builtin:web_release": "builtin:web_security",
-            "builtin:zero_token": "builtin:token_saver_only",
-        }
-        cur_ap = str(meta.get("active_profile") or "")
-        if cur_ap in _legacy_prof_map:
-            meta["active_profile"] = _legacy_prof_map[cur_ap]
-
-        scrubbed_any = False
-        by_id = {t.id: t for t in tools}
-        for tid, tdata in raw.get("tools", {}).items():
-            if not isinstance(tdata, dict):
-                continue
-            if tid in by_id:
-                t = by_id[tid]
-                if "in_workspace" in tdata:
-                    t.in_workspace = bool(tdata["in_workspace"])
-                if "installed" in tdata:
-                    t.installed = bool(tdata["installed"])
-                elif t.in_workspace:
-                    t.installed = True
-                if tdata.get("auth_mode") in ("key", "oauth"):
-                    t.auth_mode = str(tdata["auth_mode"])
-                t.enabled = bool(tdata.get("enabled", t.enabled))
-                if not t.in_workspace:
-                    t.enabled = False
-                if isinstance(tdata.get("clients"), dict):
-                    t.clients.update({k: bool(v) for k, v in tdata["clients"].items()})
-                if t.scope_selectable and "project_scope" in tdata:
-                    sc = str(tdata["project_scope"])
-                    t.project_scope = sc if (sc == "GLOBAL" or sc in merged_projs) else "GLOBAL"
-                if t.modes:
-                    t.mode_index = max(0, min(int(tdata.get("mode_index", t.mode_index)), len(t.modes) - 1))
-                else:
-                    t.mode_index = 0
-                if not t.vault_key_name and str(tdata.get("vault_key_name", "")).startswith("AICONOMY_PARAM_"):
-                    t.vault_key_name = str(tdata["vault_key_name"])
-                t.param_value = str(tdata.get("param_value", t.param_value))
-                if self._migrate_tool_secret_in_ram(t, eff_vault):
-                    scrubbed_any = True
-                if t.id in ("serena", "unity_mcp", "blender_mcp") and t.param_value.isdigit():
-                    p_int = int(t.param_value)
-                    if 1 <= p_int <= 65535:
-                        t.port = p_int
-                t.version = str(tdata.get("version", t.version))
-                opt_map = tdata.get("options", {})
-                for opt in t.options:
-                    if opt.key in opt_map:
-                        opt.enabled = bool(opt_map[opt.key])
-            elif tdata.get("_custom"):
-                cust_t = ToolSpec(
-                    id=tid,
-                    name=tdata["name"],
-                    kind=normalize_tool_kind(tdata.get("kind", "stdio")),
-                    version=tdata.get("version", "v1.0.0"),
-                    repo_url=tdata.get("repo_url", ""),
-                    schema_tokens=int(tdata.get("schema_tokens", 1800)),
-                    summary=str(tdata.get("summary", "")),
-                    details=str(tdata.get("details", "")),
-                    when_to_use=str(tdata.get("when_to_use", "")),
-                    enabled=bool(tdata.get("enabled", True)),
-                    clients=tdata.get("clients", {"AGY": True, "CDX": True, "CLD": False, "CUR": False}),
-                    scope_selectable=bool(tdata.get("scope_selectable", True)),
-                    project_scope=str(tdata.get("project_scope", "GLOBAL")),
-                    fixed_location_label=str(tdata.get("fixed_location_label", "")),
-                    modes=tdata.get("modes", []),
-                    mode_index=int(tdata.get("mode_index", 0)),
-                    has_gear=bool(tdata.get("has_gear", False)),
-                    param_label=tdata.get("param_label", ""),
-                    param_value=tdata.get("param_value", ""),
-                    param_help=tdata.get("param_help", ""),
-                    param_arg_flag=str(tdata.get("param_arg_flag", "")),
-                    param_env_var=str(tdata.get("param_env_var", "")),
-                    vault_key_name=str(tdata.get("vault_key_name", "")),
-                    vault_key_required=bool(tdata.get("vault_key_required", False)),
-                    vault_key_desc=str(tdata.get("vault_key_desc", "")),
-                    auth_mode=str(tdata.get("auth_mode", "key")),
-                    in_workspace=bool(tdata.get("in_workspace", True)),
-                    installed=bool(tdata.get("installed", True)),
-                    category=str(tdata.get("category", "coding_dev")),
-                    install_cmd=tdata.get("install_cmd", ""),
-                    mcp_server_key=tdata.get("mcp_server_key", tid),
-                    mcp_command=tdata.get("mcp_command", ""),
-                    mcp_args=tdata.get("mcp_args", []),
-                    ai_question_hint=tdata.get(
-                        "ai_question_hint",
-                        "How should I optimize this tool's settings for my project?",
-                    ),
-                    tags=[str(x) for x in tdata.get("tags", ["automation"]) if x],
-                    options=[
-                        CheckOption(o["key"], o["label"], o["enabled"], o.get("help_text", ""))
-                        for o in tdata.get("custom_options", [])
-                    ],
-                )
-                if self._migrate_tool_secret_in_ram(cust_t, eff_vault):
-                    scrubbed_any = True
-                tools.append(cust_t)
-
-        by_id_all = {t.id: t for t in tools}
-        if self._scrub_custom_presets_in_meta(meta, by_id_all, eff_vault):
-            scrubbed_any = True
-
-        if scrubbed_any:
-            with contextlib.suppress(OSError):
-                self.save(tools, active_skills, meta, set(by_id.keys()))
-        return active_skills, meta
 
     def serialize(
         self, tools: list[ToolSpec], active_skills: set[str], meta: dict[str, Any], default_ids: set[str]
     ) -> dict[str, Any]:
-        by_id_all = {t.id: t for t in tools}
-        self._scrub_custom_presets_in_meta(meta, by_id_all, self.vault)
-        tools_dict: dict[str, Any] = {}
-        for t in tools:
-            self._migrate_tool_secret_in_ram(t, self.vault)
-            safe_pv = "" if contains_embedded_secret(t.param_value) else t.param_value
-            entry: dict[str, Any] = {
-                "name": t.name,
-                "version": t.version,
-                "in_workspace": bool(getattr(t, "in_workspace", True)),
-                "installed": bool(getattr(t, "installed", getattr(t, "in_workspace", True))),
-                "auth_mode": str(getattr(t, "auth_mode", "key")),
-                "enabled": bool(t.enabled and getattr(t, "in_workspace", True)),
-                "clients": dict(t.clients),
-                "project_scope": t.project_scope,
-                "mode_index": t.mode_index,
-                "param_value": safe_pv,
-                "options": {o.key: o.enabled for o in t.options},
+        with self._store_lock:
+            self.flush_pending_vault_migrations(meta, self.vault)
+            by_id_all = {t.id: t for t in tools}
+            self._scrub_custom_presets_in_meta(meta, by_id_all, self.vault)
+            tools_dict: dict[str, Any] = {}
+            for t in tools:
+                self._migrate_tool_secret_in_ram(t, self.vault, meta=meta)
+                safe_pv = "" if contains_embedded_secret(t.param_value) else t.param_value
+                entry: dict[str, Any] = {
+                    "name": t.name,
+                    "version": t.version,
+                    "in_workspace": bool(getattr(t, "in_workspace", True)),
+                    "installed": bool(getattr(t, "installed", getattr(t, "in_workspace", True))),
+                    "auth_mode": str(getattr(t, "auth_mode", "key")),
+                    "enabled": bool(t.enabled and getattr(t, "in_workspace", True)),
+                    "clients": dict(t.clients),
+                    "project_scope": t.project_scope,
+                    "mode_index": t.mode_index,
+                    "param_value": safe_pv,
+                    "options": {o.key: o.enabled for o in t.options},
+                }
+                if t.vault_key_name.startswith("AICONOMY_PARAM_"):
+                    entry["vault_key_name"] = t.vault_key_name
+                if t.id not in default_ids:
+                    safe_args = [a for a in t.mcp_args if not contains_embedded_secret(str(a))]
+                    entry.update(
+                        {
+                            "_custom": True,
+                            "kind": normalize_tool_kind(t.kind),
+                            "category": getattr(t, "category", "coding_dev"),
+                            "version": t.version,
+                            "repo_url": t.repo_url,
+                            "schema_tokens": t.schema_tokens,
+                            "summary": t.summary,
+                            "details": t.details,
+                            "when_to_use": t.when_to_use,
+                            "scope_selectable": t.scope_selectable,
+                            "fixed_location_label": t.fixed_location_label,
+                            "modes": t.modes,
+                            "has_gear": t.has_gear,
+                            "param_label": t.param_label,
+                            "param_value": safe_pv,
+                            "param_help": t.param_help,
+                            "param_arg_flag": getattr(t, "param_arg_flag", ""),
+                            "param_env_var": getattr(t, "param_env_var", ""),
+                            "vault_key_name": t.vault_key_name,
+                            "vault_key_required": t.vault_key_required,
+                            "vault_key_desc": getattr(t, "vault_key_desc", ""),
+                            "install_cmd": "" if contains_embedded_secret(t.install_cmd) else t.install_cmd,
+                            "mcp_server_key": t.mcp_server_key,
+                            "mcp_command": t.mcp_command,
+                            "mcp_args": safe_args,
+                            "ai_question_hint": t.ai_question_hint,
+                            "tags": list(t.tags),
+                            "custom_options": [
+                                {"key": o.key, "label": o.label, "enabled": o.enabled, "help_text": o.help_text}
+                                for o in t.options
+                            ],
+                        }
+                    )
+                tools_dict[t.id] = entry
+            return {
+                "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "active_blender_skills": sorted(active_skills),
+                "meta": meta,
+                "tools": tools_dict,
             }
-            if t.vault_key_name.startswith("AICONOMY_PARAM_"):
-                entry["vault_key_name"] = t.vault_key_name
-            if t.id not in default_ids:
-                safe_args = [a for a in t.mcp_args if not contains_embedded_secret(str(a))]
-                entry.update(
-                    {
-                        "_custom": True,
-                        "kind": normalize_tool_kind(t.kind),
-                        "category": getattr(t, "category", "coding_dev"),
-                        "version": t.version,
-                        "repo_url": t.repo_url,
-                        "schema_tokens": t.schema_tokens,
-                        "summary": t.summary,
-                        "details": t.details,
-                        "when_to_use": t.when_to_use,
-                        "scope_selectable": t.scope_selectable,
-                        "fixed_location_label": t.fixed_location_label,
-                        "modes": t.modes,
-                        "has_gear": t.has_gear,
-                        "param_label": t.param_label,
-                        "param_value": safe_pv,
-                        "param_help": t.param_help,
-                        "param_arg_flag": getattr(t, "param_arg_flag", ""),
-                        "param_env_var": getattr(t, "param_env_var", ""),
-                        "vault_key_name": t.vault_key_name,
-                        "vault_key_required": t.vault_key_required,
-                        "vault_key_desc": getattr(t, "vault_key_desc", ""),
-                        "install_cmd": "" if contains_embedded_secret(t.install_cmd) else t.install_cmd,
-                        "mcp_server_key": t.mcp_server_key,
-                        "mcp_command": t.mcp_command,
-                        "mcp_args": safe_args,
-                        "tags": list(t.tags),
-                        "custom_options": [
-                            {"key": o.key, "label": o.label, "enabled": o.enabled, "help_text": o.help_text}
-                            for o in t.options
-                        ],
-                    }
-                )
-            tools_dict[t.id] = entry
-        return {
-            "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "active_blender_skills": sorted(active_skills),
-            "meta": meta,
-            "tools": tools_dict,
-        }
 
     def save(
         self, tools: list[ToolSpec], active_skills: set[str], meta: dict[str, Any], default_ids: set[str]
     ) -> None:
-        payload = self.serialize(tools, active_skills, meta, default_ids)
-        _atomic_write_text(self.state_file, json.dumps(payload, ensure_ascii=False, indent=2))
+        with self._store_lock:
+            payload = self.serialize(tools, active_skills, meta, default_ids)
+            _atomic_write_text(self.state_file, json.dumps(payload, ensure_ascii=False, indent=2))

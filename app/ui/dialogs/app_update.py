@@ -41,6 +41,7 @@ class AppUpdateDialog(QDialog):
         self.main_win = parent
         self.lang = parent.lang
         self.last_check: UpdateCheckResult | None = initial_result
+        self._cancel_event: threading.Event | None = None
         cur_ver = get_current_app_version()
         self.setWindowTitle(tr(self.lang, "upd_title", ver=cur_ver))
         self.resize(600, 380)
@@ -119,7 +120,12 @@ class AppUpdateDialog(QDialog):
         if initial_result is not None and initial_result.ok:
             self._render_result(initial_result)
         elif cur_repo:
-            QTimer.singleShot(120, self.run_check)
+            QTimer.singleShot(120, self, self.run_check)
+
+    def _cancel_active_download(self) -> None:
+        ev = getattr(self, "_cancel_event", None)
+        if ev is not None:
+            ev.set()
 
     def _disconnect_bridge_signals(self) -> None:
         conns = getattr(self, "_bridge_conns", None)
@@ -133,10 +139,13 @@ class AppUpdateDialog(QDialog):
                 pass
 
     def done(self, result: int) -> None:
+        if result != QDialog.DialogCode.Accepted:
+            self._cancel_active_download()
         self._disconnect_bridge_signals()
         super().done(result)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._cancel_active_download()
         self._disconnect_bridge_signals()
         super().closeEvent(event)
 
@@ -241,6 +250,8 @@ class AppUpdateDialog(QDialog):
         self.dl_bar.show()
         tok = self.main_win.vault.get_secret("GITHUB_TOKEN")
         chk = self.last_check
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
 
         lang = self.lang
 
@@ -250,6 +261,7 @@ class AppUpdateDialog(QDialog):
                 tok,
                 progress_cb=lambda cur, tot: safe_emit(self.main_win.bridge.app_dl_progress, cur, tot),
                 lang=lang,
+                cancel_event=cancel_ev,
             )
             safe_emit(self.main_win.bridge.app_apply_done, ok, mode, msg)
 
@@ -266,6 +278,9 @@ class AppUpdateDialog(QDialog):
             )
 
     def _on_applied(self, ok: bool, mode: str, msg: str) -> None:
+        self._cancel_event = None
+        if mode == "cancelled":
+            return
         src_lbl = tr(self.lang, "log_src_updater")
         if not ok:
             first_line = msg.splitlines()[0] if msg else "Update error"
@@ -294,5 +309,6 @@ class AppUpdateDialog(QDialog):
             self.accept()
             self.main_win._save_state()
             restart_running_python_app()
+            self.main_win._quit_app()
             return
         QMessageBox.information(self, tr(self.lang, "upd_done_title"), msg)

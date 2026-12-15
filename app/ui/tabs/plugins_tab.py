@@ -35,8 +35,10 @@ from ...i18n import tr
 from ...oauth import supports_oauth
 from ...plugins import (
     PluginCheckResult,
+    can_uninstall_tool_from_disk,
     check_all_tools_updates_parallel,
     install_library_tool,
+    is_manual_local_tool,
     sync_pinned_version_on_tool,
     update_single_tool,
 )
@@ -205,6 +207,7 @@ class PluginsTabMixin:
                 new_tool.in_workspace = False
                 self.tools.append(new_tool)
                 self._save_state()
+                self._rebuild_kind_filter_combo()
                 self._rebuild_tag_filter_combo()
                 self._rebuild_plugin_filter_combos()
                 self._update_tab_titles()
@@ -214,9 +217,12 @@ class PluginsTabMixin:
                 return
             self.tools.append(new_tool)
             self._save_state()
+            self._rebuild_kind_filter_combo()
             self._rebuild_tag_filter_combo()
             self._rebuild_plugin_filter_combos()
             self._update_tab_titles()
+            self._apply_runtime_button_visuals()
+            self._rebuild_tray_menu()
             self._refresh_table()
             self._refresh_plugins_tab()
             self.tabs.setCurrentIndex(0)
@@ -282,7 +288,8 @@ class PluginsTabMixin:
         not_dl_badge_style: str,
     ) -> QFrame:
         in_ws = bool(getattr(t, "in_workspace", True))
-        card = QFrame()
+        parent_host = getattr(self, "plugins_host", None)
+        card = QFrame(parent_host)
         card.setObjectName("card")
         row = QHBoxLayout(card)
         row.setContentsMargins(12, 8, 12, 8)
@@ -404,29 +411,83 @@ class PluginsTabMixin:
         if not in_ws:
             is_inst = bool(getattr(t, "installed", False))
             installing_ids = getattr(self, "_installing_tool_ids", set())
+            uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
             is_busy_this = t.id in installing_ids
+            is_uninst = t.id in uninstalling_ids
             if not is_inst:
-                nd_lbl = QLabel(tr(self.lang, "plug_badge_not_dl"))
-                nd_lbl.setFixedHeight(26)
-                nd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                nd_lbl.setStyleSheet(not_dl_badge_style)
-                row.addWidget(nd_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+                if t.id == "trellis":
+                    nd_lbl = QLabel(tr(self.lang, "plug_badge_trellis_gpu"))
+                    nd_lbl.setFixedHeight(26)
+                    nd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    nd_lbl.setStyleSheet(
+                        "background-color: #fffbeb; color: #b45309; border: 1px solid #fde68a; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                        if is_light
+                        else "background-color: #291d09; color: #fbbf24; border: 1px solid #78350f; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                    )
+                    row.addWidget(nd_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-                dl_txt = tr(self.lang, "plug_btn_installing" if is_busy_this else "plug_btn_install_add")
-                dl_btn = QPushButton(dl_txt.replace("&", "&&"))
-                dl_btn.setObjectName("primaryBtn")
-                dl_btn.setEnabled(not self.updating_busy and not is_busy_this)
-                dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                dl_btn.setToolTip(tr(self.lang, "plug_btn_install_add_tip"))
-                dl_btn.clicked.connect(lambda _=False, tool_obj=t: self.install_and_add_tool(tool_obj))
-                row.addWidget(dl_btn)
+                    dl_btn = QPushButton(tr(self.lang, "plug_btn_trellis_setup").replace("&", "&&"))
+                    dl_btn.setObjectName("primaryBtn")
+                    dl_btn.setEnabled(not self.updating_busy and not is_busy_this)
+                    dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    dl_btn.setToolTip(tr(self.lang, "plug_btn_trellis_setup_tip"))
+                    dl_btn.clicked.connect(lambda _=False, tool_obj=t: self.install_and_add_tool(tool_obj))
+                    row.addWidget(dl_btn)
+                elif is_manual_local_tool(t):
+                    nd_lbl = QLabel(tr(self.lang, "plug_badge_manual_unity"))
+                    nd_lbl.setFixedHeight(26)
+                    nd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    nd_lbl.setStyleSheet(
+                        "background-color: #fffbeb; color: #b45309; border: 1px solid #fde68a; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                        if is_light
+                        else "background-color: #291d09; color: #fbbf24; border: 1px solid #78350f; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                    )
+                    row.addWidget(nd_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+                    dl_btn = QPushButton(tr(self.lang, "plug_btn_manual_setup").replace("&", "&&"))
+                    dl_btn.setEnabled(not self.updating_busy and not is_busy_this)
+                    dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    dl_btn.setToolTip(tr(self.lang, "plug_btn_manual_tip"))
+                    dl_btn.clicked.connect(lambda _=False, tool_obj=t: self.install_and_add_tool(tool_obj))
+                    row.addWidget(dl_btn)
+                else:
+                    nd_lbl = QLabel(tr(self.lang, "plug_badge_not_dl"))
+                    nd_lbl.setFixedHeight(26)
+                    nd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    nd_lbl.setStyleSheet(not_dl_badge_style)
+                    row.addWidget(nd_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+                    dl_txt = tr(self.lang, "plug_btn_installing" if is_busy_this else "plug_btn_install_add")
+                    dl_btn = QPushButton(dl_txt.replace("&", "&&"))
+                    dl_btn.setObjectName("primaryBtn")
+                    dl_btn.setEnabled(not self.updating_busy and not is_busy_this)
+                    dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    dl_btn.setToolTip(tr(self.lang, "plug_btn_install_add_tip"))
+                    dl_btn.clicked.connect(lambda _=False, tool_obj=t: self.install_and_add_tool(tool_obj))
+                    row.addWidget(dl_btn)
             else:
+                ih_lbl = QLabel(tr(self.lang, "plug_badge_installed_hidden"))
+                ih_lbl.setFixedHeight(26)
+                ih_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ih_lbl.setStyleSheet(not_dl_badge_style)
+                row.addWidget(ih_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
                 add_btn = QPushButton(tr(self.lang, "plug_btn_add_ws").replace("&", "&&"))
                 add_btn.setObjectName("primaryBtn")
+                add_btn.setEnabled(not is_uninst)
                 add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 add_btn.setToolTip(tr(self.lang, "plug_btn_add_ws_tip"))
                 add_btn.clicked.connect(lambda _=False, tool_obj=t: self.add_tool_to_workspace(tool_obj))
                 row.addWidget(add_btn)
+
+                if can_uninstall_tool_from_disk(t):
+                    un_txt = tr(self.lang, "plug_btn_uninstalling" if is_uninst else "plug_btn_uninstall_pc")
+                    un_btn = QPushButton(un_txt.replace("&", "&&"))
+                    un_btn.setEnabled(not is_uninst and not self.updating_busy)
+                    un_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    un_btn.setToolTip(tr(self.lang, "plug_btn_uninstall_pc_tip"))
+                    un_btn.clicked.connect(lambda _=False, tool_obj=t: self.prompt_uninstall_library_tool(tool_obj))
+                    row.addWidget(un_btn)
         else:
             ws_lbl = QLabel(tr(self.lang, "plug_badge_in_ws"))
             ws_lbl.setFixedHeight(26)
@@ -434,20 +495,24 @@ class PluginsTabMixin:
             ws_lbl.setStyleSheet(ws_badge_style)
             row.addWidget(ws_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+            uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
+            updating_ids = getattr(self, "_updating_tool_ids", set())
+            is_uninst = t.id in uninstalling_ids
+            is_upd = t.id in updating_ids
+
             if t.has_update:
                 upd_one = QPushButton(tr(self.lang, "plug_btn_update"))
                 upd_one.setObjectName("warnBtn")
+                upd_one.setEnabled(not is_uninst and not is_upd and not self.updating_busy)
                 upd_one.setCursor(Qt.CursorShape.PointingHandCursor)
                 upd_one.clicked.connect(
                     lambda _=False, tool_obj=t: self._run_batch_update([tool_obj], install_if_missing=True)
                 )
                 row.addWidget(upd_one)
 
-            uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
-            is_uninst = t.id in uninstalling_ids
             rem_txt = tr(self.lang, "plug_btn_uninstalling" if is_uninst else "plug_btn_remove_ws")
             rem_btn = QPushButton(rem_txt)
-            rem_btn.setEnabled(not is_uninst)
+            rem_btn.setEnabled(not is_uninst and not is_upd)
             rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rem_btn.setToolTip(tr(self.lang, "plug_btn_remove_ws_tip"))
             rem_btn.clicked.connect(lambda _=False, tool_obj=t: self.prompt_remove_or_uninstall_tool(tool_obj))
@@ -455,9 +520,36 @@ class PluginsTabMixin:
 
         return card
 
+    def clear_plugin_card_cache(self) -> None:
+        """Purge all cached plugin QFrames when self.tools is rebuilt (e.g. state import)."""
+        cache = getattr(self, "_plugin_card_cache", None)
+        if not isinstance(cache, dict):
+            return
+        if hasattr(self, "plugins_lay"):
+            while self.plugins_lay.count():
+                item = self.plugins_lay.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    w.deleteLater()
+        for _sig, old_w in list(cache.values()):
+            old_w.hide()
+            old_w.deleteLater()
+        cache.clear()
+
     def _refresh_plugins_tab(self) -> None:
         if not hasattr(self, "plugins_lay"):
             return
+        host_w = getattr(self, "plugins_host", None)
+        if host_w is not None:
+            host_w.setUpdatesEnabled(False)
+        try:
+            self._refresh_plugins_tab_inner()
+        finally:
+            if host_w is not None:
+                host_w.setUpdatesEnabled(True)
+
+    def _refresh_plugins_tab_inner(self) -> None:
 
         # Keep status combo counts fresh without re-triggering signal recursion
         ws_cnt = sum(1 for t in self.tools if getattr(t, "in_workspace", True))
@@ -484,12 +576,13 @@ class PluginsTabMixin:
             item = self.plugins_lay.takeAt(0)
             w = item.widget()
             if w is not None and w not in cached_widgets:
+                w.hide()
                 w.deleteLater()
 
         cur_lang_theme = (self.lang, is_light)
         if getattr(self, "_plugin_cache_lang_theme", None) != cur_lang_theme:
             for _sig, old_w in list(cache.values()):
-                old_w.setParent(None)
+                old_w.hide()
                 old_w.deleteLater()
             cache.clear()
             self._plugin_cache_lang_theme = cur_lang_theme
@@ -497,7 +590,7 @@ class PluginsTabMixin:
         valid_ids = {t.id for t in self.tools}
         for stale_id in [tid for tid in cache if tid not in valid_ids]:
             _sig, stale_w = cache.pop(stale_id)
-            stale_w.setParent(None)
+            stale_w.hide()
             stale_w.deleteLater()
 
         filtered_ids = {t.id for t in filtered}
@@ -544,7 +637,7 @@ class PluginsTabMixin:
         )
 
         if not filtered:
-            empty_card = QFrame()
+            empty_card = QFrame(getattr(self, "plugins_host", None))
             empty_card.setObjectName("card")
             e_lay = QVBoxLayout(empty_card)
             e_lay.setContentsMargins(16, 22, 16, 22)
@@ -558,6 +651,7 @@ class PluginsTabMixin:
 
         installing_ids = getattr(self, "_installing_tool_ids", set())
         uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
+        updating_ids = getattr(self, "_updating_tool_ids", set())
         vault_locked = self.vault.is_locked()
 
         for t in filtered:
@@ -584,13 +678,14 @@ class PluginsTabMixin:
                 bool(self.updating_busy),
                 t.id in installing_ids,
                 t.id in uninstalling_ids,
+                t.id in updating_ids,
             )
             cached = cache.get(t.id)
             if cached is not None and cached[0] == sig:
                 card = cached[1]
             else:
                 if cached is not None:
-                    cached[1].setParent(None)
+                    cached[1].hide()
                     cached[1].deleteLater()
                 card = self._build_plugin_card(
                     t,
@@ -603,8 +698,8 @@ class PluginsTabMixin:
                     not_dl_badge_style=not_dl_badge_style,
                 )
                 cache[t.id] = (sig, card)
-            card.show()
             self.plugins_lay.addWidget(card)
+            card.show()
         self.plugins_lay.addStretch()
 
     def run_plugin_update_check(self, manual: bool = False) -> None:
@@ -709,12 +804,16 @@ class PluginsTabMixin:
         self._run_batch_update(targets, install_if_missing=True)
 
     def _run_batch_update(self, target_tools: list[ToolSpec], install_if_missing: bool = False) -> None:
+        uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
+        target_tools = [t for t in target_tools if t.id not in uninstalling_ids]
         if self.updating_busy or not target_tools:
             return
         self.updating_busy = True
+        self._updating_tool_ids = {t.id for t in target_tools}
         self._updated_tool_ids: set[str] = set()
         self.btn_plugins_check.setEnabled(False)
         self.btn_plugins_update_all.setEnabled(False)
+        self._refresh_plugins_tab()
 
         total = len(target_tools)
         self.update_prog.setMaximum(total)
@@ -776,10 +875,12 @@ class PluginsTabMixin:
 
     def _on_update_all_done(self, ok_cnt: int, fail_cnt: int, _summary_text: str) -> None:
         self.updating_busy = False
+        if hasattr(self, "_updating_tool_ids"):
+            self._updating_tool_ids.clear()
         self.btn_plugins_check.setEnabled(True)
         self.update_prog.setValue(self.update_prog.maximum())
         self.update_prog.setFormat(tr(self.lang, "plug_prog_done", ok=ok_cnt, fail=fail_cnt))
-        QTimer.singleShot(3500, self.update_prog.hide)
+        QTimer.singleShot(3500, self, self.update_prog.hide)
 
         self._on_plugin_check_done(None, manual=False)
         if fail_cnt > 0:
@@ -916,6 +1017,52 @@ class PluginsTabMixin:
             )
         else:
             self.logs.add("ERR", t_name, tr(self.lang, "log_plug_inst_fail", msg=msg), raw_log)
+            if self.isVisible() and tool_obj is not None:
+                low_m = (msg or "").lower()
+                miss_rt = ""
+                if "uv " in low_m or "uvx" in low_m or "uv paket" in low_m or "uv package" in low_m:
+                    miss_rt = "uv"
+                elif "node.js" in low_m or "npm bulunamadı" in low_m or "npm not found" in low_m:
+                    miss_rt = "node"
+                elif "git bulunamadı" in low_m or "git executable not found" in low_m:
+                    miss_rt = "git"
+                if miss_rt:
+                    self._prompt_missing_runtime_for_install(miss_rt, tool_obj)
+
+    def _prompt_missing_runtime_for_install(self, rt_id: str, tool_obj: ToolSpec) -> None:
+        from PySide6.QtWidgets import QMessageBox
+        from ...environment import WINGET_IDS, install_uv_windows, install_winget_package
+
+        rt_names = {"uv": "uv / uvx", "node": "Node.js / npm", "git": "Git"}
+        rt_lbl = rt_names.get(rt_id, rt_id)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr(self.lang, "plug_missing_rt_title", rt=rt_lbl))
+        box.setText(tr(self.lang, "plug_missing_rt_body", name=tool_obj.name, rt=rt_lbl))
+        btn_go = box.addButton(tr(self.lang, "plug_missing_rt_btn_install", rt=rt_lbl), QMessageBox.ButtonRole.AcceptRole)
+        btn_wiz = box.addButton(tr(self.lang, "plug_missing_rt_btn_wizard"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(tr(self.lang, "btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_go)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_wiz:
+            self.open_setup_wizard()
+            return
+        if clicked != btn_go:
+            return
+        lang_snap = self.lang
+        if rt_id == "uv":
+            fn = lambda: install_uv_windows(lang=lang_snap)
+        elif rt_id == "node":
+            fn = lambda: install_winget_package(WINGET_IDS["node"], "Node.js", "https://nodejs.org/en/download", lang=lang_snap)
+        else:
+            fn = lambda: install_winget_package(WINGET_IDS["git"], "Git", "https://git-scm.com/download/win", lang=lang_snap)
+        self._run_inline_setup_action(
+            f"install_{rt_id}_retry",
+            tr(self.lang, "setup_installing", name=rt_lbl),
+            fn,
+            retry_tool_id=tool_obj.id,
+        )
 
     def _on_lib_install_all_done(self, ok_cnt: int, fail_cnt: int) -> None:
         self.updating_busy = False
@@ -923,7 +1070,7 @@ class PluginsTabMixin:
         self.btn_plugins_check.setEnabled(True)
         self.update_prog.setValue(self.update_prog.maximum())
         self.update_prog.setFormat(tr(self.lang, "plug_prog_dl_done", ok=ok_cnt, fail=fail_cnt))
-        QTimer.singleShot(3500, self.update_prog.hide)
+        QTimer.singleShot(3500, self, self.update_prog.hide)
 
         if fail_cnt > 0:
             self.plugins_banner_lbl.setText(tr(self.lang, "plug_banner_err", fail=fail_cnt, ok=ok_cnt))
@@ -934,10 +1081,15 @@ class PluginsTabMixin:
             self.set_status(tr(self.lang, "msg_lib_install_ok", n=ok_cnt))
 
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
         self._refresh_table()
         self._refresh_plugins_tab()
         self._refresh_logs_tab()
+        self._refresh_host_dep_banner()
+        self._update_vram_visibility()
         self.run_health_scan()

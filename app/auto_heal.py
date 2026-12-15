@@ -42,7 +42,7 @@ class HealPlan:
     is_ui_action: bool = False
 
 
-_KNOWN_PORT_TOOL_MAP: dict[int, str] = {
+_DEFAULT_PORT_TOOL_MAP: dict[int, str] = {
     9121: "serena",
     8080: "unity_mcp",
     9876: "blender_mcp",
@@ -50,10 +50,25 @@ _KNOWN_PORT_TOOL_MAP: dict[int, str] = {
 }
 
 
+def _build_port_tool_map(tools: list[ToolSpec]) -> dict[int, str]:
+    """Build dynamic port -> tool_id map preferring live configured ToolSpec ports."""
+    mapping = dict(_DEFAULT_PORT_TOOL_MAP)
+    for t in tools:
+        if t.port:
+            mapping[int(t.port)] = t.id
+    return mapping
+
+
+def _tool_port(tools: list[ToolSpec], tool_id: str, default_port: int) -> int:
+    t = next((x for x in tools if x.id == tool_id), None)
+    return int(t.port) if (t is not None and t.port) else default_port
+
+
 def _match_tool_for_log(entry: dict[str, Any], tools: list[ToolSpec]) -> ToolSpec | None:
     tool_lbl = str(entry.get("tool") or "").strip().lower()
     raw_port = entry.get("port")
     port_num = int(raw_port) if isinstance(raw_port, int) and raw_port > 0 else 0
+    port_map = _build_port_tool_map(tools)
 
     if tool_lbl:
         for t in tools:
@@ -66,31 +81,44 @@ def _match_tool_for_log(entry: dict[str, Any], tools: list[ToolSpec]) -> ToolSpe
         for t in tools:
             if t.port and int(t.port) == port_num:
                 return t
-        mapped_id = _KNOWN_PORT_TOOL_MAP.get(port_num)
+        mapped_id = port_map.get(port_num)
         if mapped_id:
             return next((t for t in tools if t.id == mapped_id), None)
 
     blob = f"{entry.get('summary', '')} {entry.get('raw_detail', '')}".lower()
     for t in tools:
-        if t.id in ("caveman", "blender_skills", "blender_mcp", "unity_mcp", "serena", "trellis"):
+        if getattr(t, "in_workspace", True) or t.id in ("caveman", "blender_skills", "blender_mcp", "unity_mcp", "serena", "trellis"):
             if t.name.lower() in blob or t.id.replace("_", " ") in blob or t.id in blob:
                 return t
     return None
 
 
-def _extract_port_from_text(entry: dict[str, Any], tool: ToolSpec | None) -> int:
+def _extract_port_from_text(
+    entry: dict[str, Any],
+    tool: ToolSpec | None,
+    tools: list[ToolSpec] | None = None,
+) -> int:
     raw_port = entry.get("port")
     if isinstance(raw_port, int) and raw_port > 0:
         return raw_port
     if tool is not None and tool.port:
         return int(tool.port)
     blob = f"{entry.get('tool', '')} {entry.get('summary', '')} {entry.get('raw_detail', '')}"
-    m = re.search(r":(8080|9121|9876|8790)\b", blob)
-    if m:
-        return int(m.group(1))
+    known_ports = set(_build_port_tool_map(tools or []).keys())
+    for m_col in re.finditer(r":(\d{4,5})\b", blob):
+        p_cand = int(m_col.group(1))
+        if p_cand in known_ports:
+            return p_cand
     m2 = re.search(r"port\s*:?\s*(\d{4,5})", blob, re.IGNORECASE)
     if m2:
-        return int(m2.group(1))
+        p_cand = int(m2.group(1))
+        if 1 <= p_cand <= 65535:
+            return p_cand
+    m3 = re.search(r"127\.0\.0\.1:(\d{4,5})\b", blob)
+    if m3:
+        p_cand = int(m3.group(1))
+        if 1 <= p_cand <= 65535:
+            return p_cand
     return 0
 
 
@@ -114,7 +142,55 @@ def classify_log_for_auto_heal(
     tool = _match_tool_for_log(entry, tools)
     t_id = tool.id if tool else ""
     t_name = tool.name if tool else (tool_col or "AIconomy")
-    port = _extract_port_from_text(entry, tool)
+    port = _extract_port_from_text(entry, tool, tools)
+    port_map = _build_port_tool_map(tools)
+    serena_port = _tool_port(tools, "serena", 9121)
+    unity_port = _tool_port(tools, "unity_mcp", 8080)
+    blender_port = _tool_port(tools, "blender_mcp", 9876)
+    trellis_port = _tool_port(tools, "trellis", 8790)
+
+    # 0. Missing uv/uvx runtime
+    if "uv bulunamadı" in blob or "uvx bulunamadı" in blob or "uvx eksik" in blob or "uv package manager not found" in blob or "'uvx' not found" in blob or "uvx missing" in blob:
+        return HealPlan(
+            action_id="install_uv",
+            tool_id=t_id,
+            tool_name=t_name,
+            label="uv / uvx Kur (1 Tık)" if is_tr else "Install uv / uvx (1-Click)",
+            detail=(
+                "Resmi uv ve uvx araçlarını indirip PATH'e ekler."
+                if is_tr
+                else "Downloads official uv and uvx binaries and adds them to PATH."
+            ),
+        )
+
+    # 0b. Unity Editor disconnected / Auto-Start disabled
+    if (t_id == "unity_mcp" or "unity" in blob) and ("0 oturum" in blob or "0 sessions" in blob or "unity bağlı değil" in blob or "unity not connected" in blob):
+        return HealPlan(
+            action_id="enable_unity_autostart",
+            tool_id="unity_mcp",
+            tool_name="Unity MCP",
+            label="Unity Auto-Start Aç" if is_tr else "Enable Unity Auto-Start",
+            detail=(
+                "Unity EditorPrefs içinde MCP for Unity 'Auto-Start on Load' ayarını otomatik açar."
+                if is_tr
+                else "Enables MCP for Unity 'Auto-Start on Load' directly in Unity EditorPrefs."
+            ),
+            port=port or unity_port,
+        )
+
+    # 0c. Blender MCP addon missing
+    if (t_id == "blender_mcp" or "blender" in blob) and ("eklentisi eksik" in blob or "eklenti eksik" in blob or "addon missing" in blob or "blender_mcp.py" in blob):
+        return HealPlan(
+            action_id="install_blender_addon",
+            tool_id="blender_mcp",
+            tool_name="Blender MCP",
+            label="Blender Eklentisini Kur" if is_tr else "Install Blender Addon",
+            detail=(
+                "Blender MCP eklentisini kurar ve Blender tercihlerinde etkinleştirir."
+                if is_tr
+                else "Installs the Blender MCP addon and enables it in Blender preferences."
+            ),
+        )
 
     # 1. Vault Master Passphrase locked
     if (
@@ -226,7 +302,7 @@ def classify_log_for_auto_heal(
                 else f"Releases stuck background process on port :{port} (protects visible editors)."
             ),
             port=port,
-            safe_auto=(port == 9876 and "zombie" in blob),
+            safe_auto=(port == blender_port and "zombie" in blob),
         )
 
     # 5. Local HTTP MCP server offline / HTTP error (Serena, Unity MCP)
@@ -241,9 +317,9 @@ def classify_log_for_auto_heal(
         or "bağlantı reddedildi" in blob
         or "sunucu yanıt" in blob
     )
-    if (t_id in ("serena", "unity_mcp") or port in (9121, 8080)) and http_err_hint:
-        target_id = t_id or _KNOWN_PORT_TOOL_MAP.get(port, "")
-        target_port = port or (9121 if target_id == "serena" else 8080)
+    if (t_id in ("serena", "unity_mcp") or port in (serena_port, unity_port)) and http_err_hint:
+        target_id = t_id or port_map.get(port, "")
+        target_port = port or (serena_port if target_id == "serena" else unity_port)
         return HealPlan(
             action_id="restart_http_server",
             tool_id=target_id,
@@ -258,38 +334,7 @@ def classify_log_for_auto_heal(
             safe_auto=True,
         )
 
-    # 6. Host app closed / Blender socket missing
-    if t_id == "blender_mcp" or ("blender" in blob and ("kapalı" in blob or "closed" in blob or "soket" in blob or "socket" in blob or "9876" in blob)):
-        return HealPlan(
-            action_id="launch_host_app",
-            tool_id="blender_mcp",
-            tool_name="Blender MCP",
-            label="Blender'ı Başlat" if is_tr else "Launch Blender",
-            detail=(
-                "Blender uygulamasını başlatır ve :9876 MCP soketini yeniden tarar."
-                if is_tr
-                else "Launches Blender and re-scans the :9876 MCP socket."
-            ),
-            port=9876,
-            host_kind="blender",
-        )
-
-    # 7. TRELLIS / GPU VRAM OOM
-    if t_id == "trellis" or port == 8790 or "cuda out of memory" in blob or ("vram" in blob and ("dolu" in blob or "oom" in blob or "error" in blob or "hata" in blob)):
-        return HealPlan(
-            action_id="free_gpu_vram",
-            tool_id="trellis",
-            tool_name="TRELLIS",
-            label="GPU VRAM Boşalt" if is_tr else "Free GPU VRAM",
-            detail=(
-                "Arka plandaki TRELLIS GPU sunucusunu durdurup VRAM belleğini boşaltır."
-                if is_tr
-                else "Stops background TRELLIS GPU server to release VRAM."
-            ),
-            port=8790,
-        )
-
-    # 8. AI client config write/read/sync error
+    # 6. AI client config write/read/sync error
     cfg_hint = (
         "mcp_config.json" in blob
         or "config.toml" in blob
@@ -316,7 +361,22 @@ def classify_log_for_auto_heal(
             safe_auto=True,
         )
 
-    # 9. Missing binary / broken npm or uv package / install failure
+    # 7. Plugin update check failure
+    if "güncelleme kontrol" in blob or "update check" in blob:
+        return HealPlan(
+            action_id="refresh_plugin_updates",
+            tool_id=t_id,
+            tool_name=t_name,
+            label="Kontrolü Tekrarla" if is_tr else "Retry Update Check",
+            detail=(
+                "Eklenti sürüm kontrolünü yeniden çalıştırır."
+                if is_tr
+                else "Retries the plugin update check."
+            ),
+            is_ui_action=True,
+        )
+
+    # 8. Missing binary / broken npm or uv package / install failure
     install_err_hint = (
         "kurulum hatası" in blob
         or "installation error" in blob
@@ -343,22 +403,60 @@ def classify_log_for_auto_heal(
             ),
         )
 
-    # 10. Plugin update check failure
-    if "güncelleme kontrol" in blob or "update check" in blob:
+    # 9. Host app closed / Blender socket missing
+    blender_sock_hint = (
+        "kapalı" in blob
+        or "closed" in blob
+        or "soket" in blob
+        or "socket" in blob
+        or str(blender_port) in blob
+        or "connection refused" in blob
+    )
+    if (t_id == "blender_mcp" or "blender" in blob) and blender_sock_hint:
+        b_port = int(tool.port or blender_port) if tool and tool.id == "blender_mcp" else blender_port
         return HealPlan(
-            action_id="refresh_plugin_updates",
-            tool_id=t_id,
-            tool_name=t_name,
-            label="Kontrolü Tekrarla" if is_tr else "Retry Update Check",
+            action_id="launch_host_app",
+            tool_id="blender_mcp",
+            tool_name="Blender MCP",
+            label="Blender'ı Başlat" if is_tr else "Launch Blender",
             detail=(
-                "Eklenti sürüm kontrolünü yeniden çalıştırır."
+                f"Blender uygulamasını başlatır ve :{b_port} MCP soketini yeniden tarar."
                 if is_tr
-                else "Retries the plugin update check."
+                else f"Launches Blender and re-scans the :{b_port} MCP socket."
             ),
-            is_ui_action=True,
+            port=b_port,
+            host_kind="blender",
+        )
+
+    # 10. TRELLIS / GPU VRAM OOM
+    vram_hint = (
+        "cuda out of memory" in blob
+        or ("vram" in blob and ("dolu" in blob or "oom" in blob or "error" in blob or "hata" in blob))
+        or ((t_id == "trellis" or port == trellis_port) and ("oom" in blob or "memory" in blob or "bellek" in blob))
+    )
+    if vram_hint:
+        return HealPlan(
+            action_id="free_gpu_vram",
+            tool_id="trellis",
+            tool_name="TRELLIS",
+            label="GPU VRAM Boşalt" if is_tr else "Free GPU VRAM",
+            detail=(
+                "Arka plandaki TRELLIS GPU sunucusunu durdurup VRAM belleğini boşaltır."
+                if is_tr
+                else "Stops background TRELLIS GPU server to release VRAM."
+            ),
+            port=trellis_port,
         )
 
     return None
+
+
+def _has_dir_skill_mirror(skills_root: pathlib.Path, tool_id: str) -> bool:
+    if not skills_root.is_dir():
+        return False
+    if (skills_root / tool_id).is_dir():
+        return True
+    return any(c.is_dir() and c.name.startswith(f"{tool_id}__") for c in skills_root.iterdir())
 
 
 def detect_background_heal_plans(
@@ -367,6 +465,8 @@ def detect_background_heal_plans(
     health_results: list[tuple[str, bool, str, str, int, str, str]],
     runtime_running: bool,
     lang: str = "en",
+    projects_map: dict[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> list[HealPlan]:
     """Identify safe issues that can be repaired automatically in the background."""
     if not runtime_running:
@@ -375,6 +475,7 @@ def detect_background_heal_plans(
     by_id = {t.id: t for t in tools}
     plans: list[HealPlan] = []
     seen_keys: set[str] = set()
+    projs = projects_map or {}
 
     def _add(p: HealPlan) -> None:
         k = f"{p.action_id}:{p.tool_id}:{p.port}"
@@ -382,15 +483,15 @@ def detect_background_heal_plans(
             seen_keys.add(k)
             plans.append(p)
 
-    home = pathlib.Path.home()
+    home = home_dir or pathlib.Path.home()
 
     for tid, ok, h_state, _ping_str, _ms, _detail, _loc in health_results:
         t = by_id.get(tid)
         if t is None or not getattr(t, "in_workspace", True) or not t.enabled:
             continue
 
-        # A. Local HTTP MCP server offline while runtime is running
-        if tid in ("serena", "unity_mcp") and t.port and not ok and runtime_running:
+        # A. Local HTTP MCP server offline while runtime is running (never restart when only waiting for Unity session)
+        if tid in ("serena", "unity_mcp") and t.port and not ok and h_state == "error" and runtime_running:
             _add(
                 HealPlan(
                     action_id="restart_http_server",
@@ -403,7 +504,7 @@ def detect_background_heal_plans(
                 )
             )
 
-        # B. Windowless zombie blender.exe holding port 9876 (never touches visible GUI Blender)
+        # B. Windowless zombie blender.exe holding port 9876 (never touches visible GUI Blender or -b batch jobs)
         if tid == "blender_mcp" and live_map.get("blender_zombie_pid") and live_map.get("blender_open") != "1":
             b_port = int(t.port or 9876)
             _add(
@@ -418,16 +519,39 @@ def detect_background_heal_plans(
                 )
             )
 
-        # C. Caveman or Antigravity skill mirror drift while enabled
+        # C. Caveman or Antigravity skill/rule mirror drift while enabled (global or project-scoped)
         if tid == "caveman":
             active_md = home / ".agents" / "skills" / "caveman" / "SKILL.md"
             disabled_md = home / ".agents" / "skills_disabled" / "caveman" / "SKILL.md"
             agy_md = home / ".gemini" / "config" / "skills" / "caveman" / "SKILL.md"
+            agy_rule = home / ".gemini" / "config" / "plugins" / "aiconomy-caveman" / "rules" / "AGENTS.md"
             has_any_copy = active_md.is_file() or disabled_md.is_file()
             want_agy = bool(t.clients.get("AGY", False))
             want_agents = bool(t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
-            agy_drift = (want_agy and not agy_md.is_file()) or (not want_agy and agy_md.is_file())
-            agents_drift = (want_agents and not active_md.is_file()) or (not want_agents and active_md.is_file())
+            is_global = t.project_scope == "GLOBAL" or not projs or t.project_scope not in projs
+            if is_global:
+                agy_ok = agy_md.is_file() and agy_rule.is_file()
+                agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
+                agents_drift = (want_agents and not active_md.is_file()) or (not want_agents and active_md.is_file())
+            else:
+                p_root = pathlib.Path(projs[t.project_scope])
+                if not p_root.is_dir():
+                    continue
+                p_agy_md = p_root / ".agent" / "skills" / "caveman" / "SKILL.md"
+                p_agy_rule = p_root / ".agents" / "plugins" / "aiconomy-caveman" / "rules" / "AGENTS.md"
+                p_ag_md = p_root / ".agents" / "skills" / "caveman" / "SKILL.md"
+                p_agy_ok = p_agy_md.is_file() and p_agy_rule.is_file()
+                agy_drift = (
+                    agy_md.is_file()
+                    or agy_rule.is_file()
+                    or (want_agy and not p_agy_ok)
+                    or (not want_agy and (p_agy_md.is_file() or p_agy_rule.is_file()))
+                )
+                agents_drift = (
+                    active_md.is_file()
+                    or (want_agents and not p_ag_md.is_file())
+                    or (not want_agents and p_ag_md.is_file())
+                )
             if has_any_copy and (agy_drift or agents_drift):
                 _add(
                     HealPlan(
@@ -435,12 +559,12 @@ def detect_background_heal_plans(
                         tool_id=t.id,
                         tool_name=t.name,
                         label="Skill Senkronla" if is_tr else "Sync Skills",
-                        detail="Reconcile Caveman skill and per-client isolation",
+                        detail="Reconcile Caveman rule/skill and per-client isolation",
                         safe_auto=True,
                     )
                 )
 
-        # D. Custom Git skill pack / rule drift while enabled
+        # D. Custom Git skill pack / rule drift while enabled (global or project-scoped)
         elif (
             tid != "blender_skills"
             and not t.mcp_server_key
@@ -449,16 +573,29 @@ def detect_background_heal_plans(
             act_dir = home / ".agents" / "skills" / t.id
             dis_dir = home / ".agents" / "skills_disabled" / t.id
             agy_root = home / ".gemini" / "config" / "skills"
-            has_agy_mirror = (agy_root / t.id).is_dir() or (
-                agy_root.is_dir() and any(c.name.startswith(f"{t.id}__") for c in agy_root.iterdir() if c.is_dir())
-            )
+            has_global_agy = _has_dir_skill_mirror(agy_root, t.id)
             has_any_copy = act_dir.is_dir() or dis_dir.is_dir()
             want_agy = bool(t.clients.get("AGY", False))
             want_agents = bool(
                 t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False)
             )
-            agy_drift = (want_agy and not has_agy_mirror) or (not want_agy and has_agy_mirror)
-            agents_drift = (want_agents and not act_dir.is_dir()) or (not want_agents and act_dir.is_dir())
+            is_global = (
+                not getattr(t, "scope_selectable", True)
+                or t.project_scope == "GLOBAL"
+                or not projs
+                or t.project_scope not in projs
+            )
+            if is_global:
+                agy_drift = (want_agy and not has_global_agy) or (not want_agy and has_global_agy)
+                agents_drift = (want_agents and not act_dir.is_dir()) or (not want_agents and act_dir.is_dir())
+            else:
+                p_root = pathlib.Path(projs[t.project_scope])
+                if not p_root.is_dir():
+                    continue
+                p_has_agy = _has_dir_skill_mirror(p_root / ".agent" / "skills", t.id)
+                p_has_agents = _has_dir_skill_mirror(p_root / ".agents" / "skills", t.id)
+                agy_drift = has_global_agy or (want_agy and not p_has_agy) or (not want_agy and p_has_agy)
+                agents_drift = act_dir.is_dir() or (want_agents and not p_has_agents) or (not want_agents and p_has_agents)
             if has_any_copy and (agy_drift or agents_drift):
                 _add(
                     HealPlan(
@@ -533,7 +670,9 @@ def execute_background_heal_plan(
         if plan.action_id == "clean_zombie_port":
             if plan.port <= 0:
                 return False, ("Geçersiz port." if is_tr else "Invalid port."), ""
-            ok, msg = kill_zombie_port_process(plan.port, lang=lang)
+            bm_t = by_id.get("blender_mcp")
+            b_port = int(bm_t.port or 9876) if bm_t else 9876
+            ok, msg = kill_zombie_port_process(plan.port, lang=lang, blender_port=b_port)
             extra = ""
             if runtime_active and ok and tool is not None and tool.enabled and tool.id in ("serena", "unity_mcp"):
                 time.sleep(0.4)
@@ -644,6 +783,10 @@ def execute_background_heal_plan(
 
         if plan.action_id == "launch_host_app":
             tr_tool = by_id.get("trellis")
+            bm_tool = by_id.get("blender_mcp")
+            um_tool = by_id.get("unity_mcp")
+            tr_res_map = {0: 512, 1: 1024, 2: 1536}
+            tr_res = tr_res_map.get(int(tr_tool.mode_index), 1024) if tr_tool else 1024
             ok_h, h_msg = launch_host_app_for_tool(
                 host_kind=plan.host_kind or "blender",
                 projects_map=projects_map,
@@ -651,8 +794,32 @@ def execute_background_heal_plan(
                 headless=False,
                 trellis_root=tr_tool.param_value if tr_tool else "",
                 lang=lang,
+                blender_port=int(bm_tool.port or 9876) if bm_tool else 9876,
+                unity_port=int(um_tool.port or 8080) if um_tool else 8080,
+                trellis_port=int(tr_tool.port or 8790) if tr_tool else 8790,
+                trellis_res=tr_res,
             )
             return ok_h, h_msg, h_msg
+
+        if plan.action_id == "install_uv":
+            from .environment import install_uv_windows
+
+            ok_u, u_msg = install_uv_windows(lang=lang)
+            return ok_u, u_msg, u_msg
+
+        if plan.action_id == "enable_unity_autostart":
+            from .environment import enable_unity_mcp_auto_start
+
+            um_tool = by_id.get("unity_mcp")
+            eff_u_port = int(plan.port or (um_tool.port if um_tool and um_tool.port else 8080))
+            ok_a, a_msg = enable_unity_mcp_auto_start(port=eff_u_port, lang=lang)
+            return ok_a, a_msg, a_msg
+
+        if plan.action_id == "install_blender_addon":
+            from .environment import install_and_enable_blender_addon
+
+            ok_b, b_msg = install_and_enable_blender_addon(lang=lang)
+            return ok_b, b_msg, b_msg
 
         if plan.action_id == "free_gpu_vram":
             ok_v, v_msg = free_trellis_vram(lang=lang)

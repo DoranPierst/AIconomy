@@ -34,17 +34,49 @@ _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
 )
 
-_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{10,})")
-_FLAG_KEY_RE = re.compile(r"(?i)(--(?:api[-_]?key|token|secret|password)(?:\s+|=))([^\s\"']+)")
+_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)(?!\*\*\*REDACTED\*\*\*)([A-Za-z0-9._~+/=-]{10,})")
+_FLAG_QUOTED_RE = re.compile(
+    r"""(?i)(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|secret|password|pat)(?:\s*=\s*|\s+)(["']))(?!\*\*\*REDACTED\*\*\*)([^"'\r\n]{4,})(\2)"""
+)
+_FLAG_KEY_RE = re.compile(
+    r"""(?i)(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|secret|password|pat)(?:\s*=\s*|\s+))(?!["'])(?!\*\*\*REDACTED\*\*\*)([^\s"']+)"""
+)
+_KV_JSON_SECRET_RE = re.compile(
+    r"""(?i)(["'](?:[A-Z0-9_]+_(?:API_?KEY|SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_?KEY|PERSONAL_ACCESS_TOKEN|PASSWORD|PASSWD|PAT|DSN)|(?!(?:MAX|MIN|INPUT|OUTPUT|TOTAL|SCHEMA|ACTIVE|SAVED|PROMPT|COMPLETION|CONTEXT)_TOKEN\b)[A-Z0-9_]+_TOKEN|(?:API_?KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_?KEY|PERSONAL_ACCESS_TOKEN|PASSWORD|PASSWD|PGPASSWORD|MYSQL_PWD))["']\s*:\s*["'])(?!\*\*\*REDACTED\*\*\*)([^"'\r\n]{4,})(["'])"""
+)
 _KV_SECRET_RE = re.compile(
-    r"""(?i)(\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PERSONAL_ACCESS_TOKEN|PASSWORD|PASSWD)\b\s*[=:]\s*["']?)([^\s"',;]{6,})"""
+    r"""(?i)(\b(?:[A-Z0-9_]+_(?:API_?KEY|SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_?KEY|PERSONAL_ACCESS_TOKEN|PASSWORD|PASSWD|PAT|DSN)|(?!(?:MAX|MIN|INPUT|OUTPUT|TOTAL|SCHEMA|ACTIVE|SAVED|PROMPT|COMPLETION|CONTEXT)_TOKEN\b)[A-Z0-9_]+_TOKEN|(?:API_?KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_?KEY|PERSONAL_ACCESS_TOKEN|PASSWORD|PASSWD|PGPASSWORD|MYSQL_PWD))\b\s*[=:]\s*["']?)(?!\*\*\*REDACTED\*\*\*)(?!\d+\b)([^\s"',;}{]{6,})"""
 )
 _URI_CRED_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)(?!\*\*\*REDACTED\*\*\*)([^@\s/\"']+)(@)"
 )
+_URI_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:password|passwd|pwd|api_key|apikey|access_token|auth_token|token|secret)=)(?!\*\*\*REDACTED\*\*\*)([^&#\s\"']+)"
+)
+_GENERIC_URI_PW_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:([^@\s/\"']+)@",
+)
 _PG_URI_SPLIT_RE = re.compile(
     r"^((?:postgres|postgresql)://)([^/\s:@\"']*)(?::([^@\s/\"']*))?(@.+)$",
     flags=re.IGNORECASE,
+)
+
+# Interpreter startup / preload hooks stripped from untrusted child processes unless explicitly allowed
+_HIJACK_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "NODE_OPTIONS",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "DOTNET_STARTUP_HOOKS",
+        "COR_ENABLE_PROFILING",
+        "CORECLR_ENABLE_PROFILING",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+    }
 )
 
 # Environment variable names/suffixes stripped from child MCP processes unless explicitly owned by that tool
@@ -115,32 +147,106 @@ def auto_vault_key_for_tool(tool_id: str) -> str:
     return f"AICONOMY_PARAM_{clean}"
 
 
+def turkish_casefold(text: str) -> str:
+    """Locale-safe casefold matching Turkish dotted/dotless I (İ/i, I/ı) and English I/i seamlessly."""
+    return (text or "").replace("İ", "i").replace("ı", "i").replace("I", "i").casefold()
+
+
+def resolve_executable_no_cwd(cmd: str, path_env: str | None = None) -> str:
+    """Resolve ``cmd`` along absolute ``PATH`` entries (never CWD); returns ``""`` when not found."""
+    raw = (cmd or "").strip()
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        return os.path.abspath(raw) if os.path.isfile(raw) else ""
+    raw_path = os.environ.get("PATH", "") if path_env is None else path_env
+    search_dirs: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        d = entry.strip().strip('"')
+        if not d or d in (".", "./", ".\\") or not os.path.isabs(d):
+            continue
+        search_dirs.append(d)
+    if path_env is None and os.name == "nt":
+        home = os.path.expanduser("~")
+        appdata = os.environ.get("APPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        extra_dirs = [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(home, ".cargo", "bin"),
+            os.path.join(prog_files, "nodejs"),
+            os.path.join(prog_files, "Git", "cmd"),
+        ]
+        if appdata:
+            extra_dirs.append(os.path.join(appdata, "npm"))
+        for extra in extra_dirs:
+            if os.path.isabs(extra) and os.path.isdir(extra) and extra not in search_dirs:
+                search_dirs.append(extra)
+    exts = (".cmd", ".exe", ".bat", "") if os.name == "nt" else ("",)
+    has_ext = os.name == "nt" and os.path.splitext(raw)[1].lower() in (".exe", ".cmd", ".bat", ".com")
+    check_exts = ("",) if has_ext else exts
+    for d in search_dirs:
+        for ext in check_exts:
+            cand = os.path.join(d, f"{raw}{ext}")
+            if os.path.isfile(cand):
+                return os.path.abspath(cand)
+    return ""
+
+
 def contains_embedded_secret(text: str) -> bool:
     """Return True if ``text`` contains an API token, Bearer secret, key=value password, or URI password."""
     s = (text or "").strip()
     if not s:
         return False
-    if _URI_CRED_RE.search(s):
+    if _URI_CRED_RE.search(s) or _URI_QUERY_SECRET_RE.search(s):
         return True
-    if _BEARER_RE.search(s) or _FLAG_KEY_RE.search(s) or _KV_SECRET_RE.search(s):
+    if (
+        _BEARER_RE.search(s)
+        or _FLAG_QUOTED_RE.search(s)
+        or _FLAG_KEY_RE.search(s)
+        or _KV_JSON_SECRET_RE.search(s)
+        or _KV_SECRET_RE.search(s)
+    ):
         return True
     return any(pat.search(s) for pat in _TOKEN_PATTERNS)
 
 
-def split_postgres_uri_secret(uri: str) -> tuple[str, str]:
-    """Strip inline password from a PostgreSQL URI so the password travels via PGPASSWORD env, never argv."""
+def _extract_uri_secret_values(uri: str) -> list[str]:
+    """Extract embedded passwords/tokens from userinfo or query parameters of any URI."""
     s = (uri or "").strip()
+    out: list[str] = []
+    m = _GENERIC_URI_PW_RE.match(s)
+    if m and m.group(1):
+        out.append(urllib.parse.unquote(m.group(1)))
+    for qm in _URI_QUERY_SECRET_RE.finditer(s):
+        if qm.group(2):
+            out.append(urllib.parse.unquote(qm.group(2)))
+    return out
+
+
+def split_postgres_uri_secret(uri: str) -> tuple[str, str]:
+    """Strip inline password (userinfo or ``?password=``) from a PostgreSQL URI so it travels via PGPASSWORD."""
+    s = (uri or "").strip()
+    pw_found = ""
     m = _PG_URI_SPLIT_RE.match(s)
-    if not m:
-        return s, ""
-    scheme, user, raw_pw, host_part = m.group(1), m.group(2), m.group(3) or "", m.group(4)
-    if not raw_pw:
-        return s, ""
-    decoded_pw = urllib.parse.unquote(raw_pw)
-    if user:
-        return f"{scheme}{user}{host_part}", decoded_pw
-    # Empty username (postgresql://:pass@host/db) -> strip '@' as well
-    return f"{scheme}{host_part.lstrip('@')}", decoded_pw
+    if m:
+        scheme, user, raw_pw, host_part = m.group(1), m.group(2), m.group(3) or "", m.group(4)
+        if raw_pw:
+            pw_found = urllib.parse.unquote(raw_pw)
+            s = f"{scheme}{user}{host_part}" if user else f"{scheme}{host_part.lstrip('@')}"
+    if s.lower().startswith(("postgres://", "postgresql://")) and "?" in s:
+        base_part, query_part = s.split("?", 1)
+        kept_pairs: list[str] = []
+        for pair in query_part.split("&"):
+            if "=" in pair:
+                qk, qv = pair.split("=", 1)
+                if qk.lower() in ("password", "passwd", "pwd") and qv:
+                    if not pw_found:
+                        pw_found = urllib.parse.unquote(qv)
+                    continue
+            if pair:
+                kept_pairs.append(pair)
+        s = f"{base_part}?{'&'.join(kept_pairs)}" if kept_pairs else base_part
+    return s, pw_found
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
@@ -153,14 +259,18 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
         if len(s) >= 6 and s in out:
             out = out.replace(s, "***REDACTED***")
         if "://" in s:
-            _clean_u, pw = split_postgres_uri_secret(s)
-            if len(pw) >= 4 and pw in out:
-                out = out.replace(pw, "***REDACTED***")
+            _clean_u, pg_pw = split_postgres_uri_secret(s)
+            for cand_pw in ([pg_pw] if pg_pw else []) + _extract_uri_secret_values(s):
+                if len(cand_pw) >= 4 and cand_pw in out:
+                    out = out.replace(cand_pw, "***REDACTED***")
     out = _URI_CRED_RE.sub(r"\1***REDACTED***\3", out)
+    out = _URI_QUERY_SECRET_RE.sub(r"\1***REDACTED***", out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub("***REDACTED***", out)
     out = _BEARER_RE.sub(r"\1***REDACTED***", out)
+    out = _FLAG_QUOTED_RE.sub(r"\1***REDACTED***\4", out)
     out = _FLAG_KEY_RE.sub(r"\1***REDACTED***", out)
+    out = _KV_JSON_SECRET_RE.sub(r"\1***REDACTED***\3", out)
     out = _KV_SECRET_RE.sub(r"\1***REDACTED***", out)
     return out
 
@@ -170,7 +280,7 @@ def build_isolated_child_env(
     allowed_secret_key: str = "",
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return a child process environment with unrelated host API keys/tokens scrubbed out."""
+    """Return a child process environment with unrelated host API keys/tokens and hijack hooks scrubbed."""
     src = dict(os.environ if base_env is None else base_env)
     keep_upper = {k.upper() for k in allowed_Tool_env}
     if allowed_secret_key:
@@ -179,11 +289,19 @@ def build_isolated_child_env(
     cleaned: dict[str, str] = {}
     for k, v in src.items():
         ku = k.upper()
+        if ku == "NPM_CONFIG_IGNORE_SCRIPTS":
+            continue
         if ku not in keep_upper:
-            if ku in _SENSITIVE_ENV_EXACT or any(ku.endswith(sfx) for sfx in _SENSITIVE_ENV_SUFFIXES):
+            if (
+                ku in _SENSITIVE_ENV_EXACT
+                or ku in _HIJACK_ENV_EXACT
+                or any(ku.endswith(sfx) for sfx in _SENSITIVE_ENV_SUFFIXES)
+            ):
                 continue
         cleaned[k] = v
 
-    cleaned.setdefault("npm_config_ignore_scripts", "true")
+    cleaned["npm_config_ignore_scripts"] = "true"
+    if os.name == "nt":
+        cleaned["NoDefaultCurrentDirectoryInExePath"] = "1"
     cleaned.update(allowed_Tool_env)
     return cleaned

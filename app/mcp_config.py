@@ -19,7 +19,11 @@ from .oauth import check_cli_oauth_ready, get_oauth_spec, resolve_cli_oauth_toke
 from .security import auto_vault_key_for_tool, contains_embedded_secret, split_postgres_uri_secret
 from .storage import WindowsDpapiVault
 
-_CONFIG_LOCK = threading.Lock()
+_CONFIG_LOCK = threading.RLock()
+
+MCP_REMOTE_NPX_SPEC = "mcp-remote@0.16.7"
+AGY_SCOPED_MCP_PLUGIN_DIR = "aiconomy-scoped"
+AGY_CAVEMAN_PLUGIN_DIR = "aiconomy-caveman"
 
 CODEX_BEGIN_TAG = "# >>> BEGIN AICONOMY >>>"
 CODEX_END_TAG = "# <<< END AICONOMY <<<"
@@ -28,6 +32,8 @@ _LEGACY_CODEX_END_TAG = "# <<< END AI-ARAC-MERKEZI <<<"
 
 CAVEMAN_BEGIN_TAG = "<!-- BEGIN AICONOMY CAVEMAN MODE -->"
 CAVEMAN_END_TAG = "<!-- END AICONOMY CAVEMAN MODE -->"
+CAVEMAN_RULE_BEGIN_TAG = "<!-- BEGIN AICONOMY CAVEMAN RULE -->"
+CAVEMAN_RULE_END_TAG = "<!-- END AICONOMY CAVEMAN RULE -->"
 
 _CAVEMAN_MODE_DIRECTIVES: dict[int, str] = {
     0: (
@@ -48,6 +54,97 @@ _CAVEMAN_MODE_DIRECTIVES: dict[int, str] = {
 }
 
 
+def _build_caveman_rule_markdown(mode_idx: int) -> str:
+    m_idx = max(0, min(int(mode_idx), 2))
+    directive = _CAVEMAN_MODE_DIRECTIVES[m_idx]
+    return (
+        "# AIconomy Caveman Response Rule\n\n"
+        "Apply this communication style automatically in every response unless the user explicitly says "
+        "`stop caveman` or `normal mode`:\n"
+        "- Answer first. Cut greetings, hedging, pleasantries, filler, and closing recaps.\n"
+        "- Keep every technical fact, command, code block, file path, flag, number, error, and negation "
+        "(`not`/`never`/`no`/`only`/`değil`/`yok`/`asla`) 100% exact and verbatim.\n"
+        "- Reply in the user's language; compress phrasing, never accuracy. Use full clear sentences for "
+        "security warnings, irreversible confirmations, persisted files/docs, and questions to the user.\n\n"
+        f"{directive}"
+    )
+
+
+def _sync_marked_markdown_block(md_path: pathlib.Path, block_body: str | None) -> None:
+    """Insert/update or cleanly remove AIconomy's marked Caveman rule block without touching user rules."""
+    pattern = re.compile(
+        rf"\n*{re.escape(CAVEMAN_RULE_BEGIN_TAG)}.*?{re.escape(CAVEMAN_RULE_END_TAG)}\s*",
+        flags=re.DOTALL,
+    )
+    if block_body is None:
+        if not md_path.is_file():
+            return
+        raw = md_path.read_text(encoding="utf-8", errors="replace")
+        if CAVEMAN_RULE_BEGIN_TAG not in raw:
+            return
+        cleaned = pattern.sub("\n", raw).strip()
+        if cleaned:
+            _atomic_write_text(md_path, cleaned + "\n")
+        else:
+            try:
+                md_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
+
+    existing = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+    base = pattern.sub("\n", existing).rstrip()
+    stamped_block = f"{CAVEMAN_RULE_BEGIN_TAG}\n{block_body.strip()}\n{CAVEMAN_RULE_END_TAG}\n"
+    new_txt = f"{base}\n\n{stamped_block}" if base else stamped_block
+    if new_txt != existing:
+        _atomic_write_text(md_path, new_txt)
+
+
+def _sync_agy_caveman_rule_bundle(plugins_root: pathlib.Path, block_body: str | None) -> None:
+    """Write or remove an isolated Antigravity plugin bundle (`rules/AGENTS.md`) for Always-On Caveman."""
+    bundle_dir = plugins_root / AGY_CAVEMAN_PLUGIN_DIR
+    marker = bundle_dir / _AGY_SKILL_MARKER
+    if block_body is None:
+        if bundle_dir.is_dir() and (marker.is_file() or bundle_dir.name == AGY_CAVEMAN_PLUGIN_DIR):
+            _force_rmtree(bundle_dir)
+        return
+    rules_dir = bundle_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    plugin_json = json.dumps(
+        {
+            "name": AGY_CAVEMAN_PLUGIN_DIR,
+            "displayName": "AIconomy Caveman Rule",
+            "description": "Always-on Caveman token-saving response rule managed by AIconomy.",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    _atomic_write_text(bundle_dir / "plugin.json", plugin_json + "\n")
+    _atomic_write_text(rules_dir / "AGENTS.md", f"{CAVEMAN_RULE_BEGIN_TAG}\n{block_body.strip()}\n{CAVEMAN_RULE_END_TAG}\n")
+    _atomic_write_text(marker, "managed-by-aiconomy:caveman\n")
+
+
+def _sync_cursor_caveman_mdc(rules_dir: pathlib.Path, block_body: str | None) -> None:
+    mdc_path = rules_dir / "aiconomy-caveman.mdc"
+    if block_body is None:
+        if mdc_path.is_file():
+            try:
+                mdc_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
+    mdc_txt = (
+        "---\n"
+        "description: AIconomy Caveman token-saving response rule\n"
+        "alwaysApply: true\n"
+        "---\n\n"
+        f"{CAVEMAN_RULE_BEGIN_TAG}\n{block_body.strip()}\n{CAVEMAN_RULE_END_TAG}\n"
+    )
+    existing = mdc_path.read_text(encoding="utf-8", errors="replace") if mdc_path.is_file() else ""
+    if mdc_txt != existing:
+        _atomic_write_text(mdc_path, mdc_txt)
+
+
 def _force_rmtree(target: pathlib.Path) -> None:
     """Remove directories containing read-only files (such as .git pack files) on Windows."""
     if not target.exists():
@@ -64,27 +161,60 @@ def _force_rmtree(target: pathlib.Path) -> None:
 
 
 def _dedupe_yaml_frontmatter_keys(md_text: str) -> str:
-    if not md_text.startswith("---"):
+    m_fm = re.match(r"\A(---\r?\n)(.*?\r?\n)(---(?:\r?\n|\Z))(.*)\Z", md_text, flags=re.DOTALL)
+    if not m_fm:
         return md_text
-    parts = md_text.split("---", 2)
-    if len(parts) < 3:
-        return md_text
-    lines = parts[1].splitlines()
+    fm_body, close_delim, rest_body = m_fm.group(2), m_fm.group(3), m_fm.group(4)
+    lines = fm_body.splitlines()
     out_lines: list[str] = []
     seen_per_indent: dict[int, set[str]] = {}
+    block_scalar_parent_indent: int | None = None
+    skip_duplicate_indent: int | None = None
+
     for line in lines:
-        m = re.match(r"^(\s*)([A-Za-z0-9_-]+)\s*:", line)
-        if m:
-            indent = len(m.group(1))
-            key = m.group(2)
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if skip_duplicate_indent is None:
+                out_lines.append(line)
+            continue
+
+        cur_indent = len(line) - len(line.lstrip(" "))
+        if block_scalar_parent_indent is not None:
+            if cur_indent > block_scalar_parent_indent:
+                out_lines.append(line)
+                continue
+            block_scalar_parent_indent = None
+
+        if skip_duplicate_indent is not None:
+            if cur_indent > skip_duplicate_indent:
+                continue
+            skip_duplicate_indent = None
+
+        m_seq = re.match(r"^(\s*)-\s+", line)
+        if m_seq:
+            seq_indent = len(m_seq.group(1))
+            for d in [k for k in seen_per_indent if k >= seq_indent]:
+                seen_per_indent.pop(d, None)
+            out_lines.append(line)
+            continue
+
+        m_key = re.match(r"^(\s*)([A-Za-z0-9_-]+)\s*:(.*)$", line)
+        if m_key:
+            indent = len(m_key.group(1))
+            key = m_key.group(2)
+            val_rest = m_key.group(3).strip()
             for deeper in [k for k in seen_per_indent if k > indent]:
                 seen_per_indent.pop(deeper, None)
             bucket = seen_per_indent.setdefault(indent, set())
             if key in bucket:
+                skip_duplicate_indent = indent
                 continue
             bucket.add(key)
+            if re.match(r"^[|>][+-]?\d*(?:\s+#.*)?$", val_rest):
+                block_scalar_parent_indent = indent
         out_lines.append(line)
-    return "---" + "\n".join(out_lines) + "\n---" + parts[2]
+
+    return "---\n" + "\n".join(out_lines) + "\n" + close_delim + rest_body
 
 
 def _atomic_write_text(path: pathlib.Path, text: str) -> None:
@@ -190,6 +320,71 @@ def _mirror_skill_dir_to_agy(
     return copied
 
 
+def _sync_caveman_always_on_rules(
+    *,
+    home: pathlib.Path,
+    agy_plugins_root: pathlib.Path,
+    installed_clients: set[str],
+    want_agy: bool,
+    want_cdx: bool,
+    want_cld: bool,
+    want_cur: bool,
+    is_global_scope: bool,
+    proj_scope: str,
+    projects_map: dict[str, str] | None,
+    rule_body: str | None,
+) -> None:
+    """Write or cleanly remove Always-On Caveman rules across AGY, CDX, CLD, and CUR (global or project-scoped)."""
+    # 1. Global rules
+    if want_agy and is_global_scope and ("AGY" in installed_clients or agy_plugins_root.parent.is_dir()):
+        _sync_agy_caveman_rule_bundle(agy_plugins_root, rule_body)
+    else:
+        _sync_agy_caveman_rule_bundle(agy_plugins_root, None)
+
+    cdx_global_md = home / ".codex" / "AGENTS.md"
+    if want_cdx and is_global_scope and ("CDX" in installed_clients or cdx_global_md.parent.is_dir()):
+        _sync_marked_markdown_block(cdx_global_md, rule_body)
+    else:
+        _sync_marked_markdown_block(cdx_global_md, None)
+
+    cld_global_md = home / ".claude" / "CLAUDE.md"
+    if want_cld and is_global_scope and ("CLD" in installed_clients or cld_global_md.parent.is_dir()):
+        _sync_marked_markdown_block(cld_global_md, rule_body)
+    else:
+        _sync_marked_markdown_block(cld_global_md, None)
+
+    cur_global_rules = home / ".cursor" / "rules"
+    if want_cur and is_global_scope and ("CUR" in installed_clients or (home / ".cursor").is_dir()):
+        _sync_cursor_caveman_mdc(cur_global_rules, rule_body)
+    else:
+        _sync_cursor_caveman_mdc(cur_global_rules, None)
+
+    # 2. Project-scoped rules
+    if not projects_map:
+        return
+    for p_key, p_str in projects_map.items():
+        p_root = pathlib.Path(p_str)
+        if not p_root.is_dir():
+            continue
+        is_target_proj = (not is_global_scope) and (p_key == proj_scope)
+        _sync_agy_caveman_rule_bundle(
+            p_root / ".agents" / "plugins",
+            rule_body if (is_target_proj and want_agy) else None,
+        )
+        _sync_marked_markdown_block(
+            p_root / "AGENTS.md",
+            rule_body if (is_target_proj and want_cdx) else None,
+        )
+        _sync_marked_markdown_block(
+            p_root / "CLAUDE.md",
+            rule_body if (is_target_proj and want_cld) else None,
+        )
+        _sync_cursor_caveman_mdc(
+            p_root / ".cursor" / "rules",
+            rule_body if (is_target_proj and want_cur) else None,
+        )
+
+
 def sync_caveman_on_disk(
     caveman_tool: ToolSpec,
     agents_root: pathlib.Path | None = None,
@@ -197,170 +392,67 @@ def sync_caveman_on_disk(
     lang: str = "en",
     runtime_active: bool = True,
     projects_map: dict[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
-    """Enable/disable Caveman on disk (global or project-scoped), stamp Lite/Full/Ultra directive, and isolate per client."""
-    is_tr = lang == "tr"
-    root = agents_root or (pathlib.Path.home() / ".agents")
-    if agy_skills_root is not None:
-        agy_root = agy_skills_root
-    elif agents_root is not None:
-        agy_root = agents_root / "_agy_skills"
-    else:
-        agy_root = pathlib.Path.home() / ".gemini" / "config" / "skills"
+    """Enable/disable Caveman on disk (Always-On rule + SKILL.md, global or project-scoped, isolated per client)."""
+    with _CONFIG_LOCK:
+        is_tr = lang == "tr"
+        if home_dir is not None:
+            home = home_dir
+        elif agents_root is not None:
+            home = agents_root.parent
+        else:
+            home = pathlib.Path.home()
 
-    active_dir = root / "skills" / "caveman"
-    disabled_dir = root / "skills_disabled" / "caveman"
+        root = agents_root or (home / ".agents")
+        if agy_skills_root is not None:
+            agy_root = agy_skills_root
+            agy_plugins_root = agy_skills_root.parent / "plugins"
+        elif agents_root is not None and home_dir is None:
+            agy_root = agents_root / "_agy_skills"
+            agy_plugins_root = agents_root / "_agy_plugins"
+        else:
+            agy_root = home / ".gemini" / "config" / "skills"
+            agy_plugins_root = home / ".gemini" / "config" / "plugins"
 
-    if not active_dir.is_dir() and not disabled_dir.is_dir():
-        _remove_agy_skill_mirrors(agy_root, "caveman")
-        if projects_map:
-            for p_str in projects_map.values():
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="caveman")
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="caveman")
-        msg = (
-            "Caveman kuralı diske kurulu değil."
-            if is_tr
-            else "Caveman rule is not installed on disk."
-        )
-        return False, msg
+        installed_clients = detect_installed_ai_clients(home)
+        active_dir = root / "skills" / "caveman"
+        disabled_dir = root / "skills_disabled" / "caveman"
 
-    want_base = bool(runtime_active and getattr(caveman_tool, "in_workspace", True) and caveman_tool.enabled)
-    want_agy = bool(want_base and caveman_tool.clients.get("AGY", False))
-    want_agents = bool(
-        want_base
-        and (
-            caveman_tool.clients.get("CDX", False)
-            or caveman_tool.clients.get("CLD", False)
-            or caveman_tool.clients.get("CUR", False)
-        )
-    )
-    proj_scope = str(getattr(caveman_tool, "project_scope", "GLOBAL") or "GLOBAL")
-    is_global_scope = proj_scope == "GLOBAL" or not projects_map or proj_scope not in projects_map
-
-    if not want_agy and not want_agents:
-        if active_dir.is_dir():
-            disabled_dir.parent.mkdir(parents=True, exist_ok=True)
-            if disabled_dir.exists():
-                _force_rmtree(disabled_dir)
-            shutil.move(str(active_dir), str(disabled_dir))
-        _remove_agy_skill_mirrors(agy_root, "caveman")
-        if projects_map:
-            for p_str in projects_map.values():
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="caveman")
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="caveman")
-        msg = (
-            "Caveman disk üzerinde devre dışı bırakıldı."
-            if is_tr
-            else "Caveman disabled on disk."
-        )
-        return True, msg
-
-    # Position master copy according to whether global Codex/Claude/Cursor (~/.agents/skills) is enabled
-    if want_agents and is_global_scope:
-        if not active_dir.is_dir() and disabled_dir.is_dir():
-            active_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(disabled_dir), str(active_dir))
-        master_dir = active_dir
-    else:
-        if active_dir.is_dir():
-            disabled_dir.parent.mkdir(parents=True, exist_ok=True)
-            if disabled_dir.exists():
-                _force_rmtree(disabled_dir)
-            shutil.move(str(active_dir), str(disabled_dir))
-        master_dir = disabled_dir
-
-    m_idx = max(0, min(int(caveman_tool.mode_index), 2))
-    skill_md = master_dir / "SKILL.md"
-    if skill_md.is_file():
-        orig_txt = skill_md.read_text(encoding="utf-8", errors="replace")
-        cleaned = re.sub(
-            rf"\n*{re.escape(CAVEMAN_BEGIN_TAG)}.*?{re.escape(CAVEMAN_END_TAG)}\s*",
-            "",
-            orig_txt,
-            flags=re.DOTALL,
-        ).rstrip()
-        directive = _CAVEMAN_MODE_DIRECTIVES[m_idx]
-        new_txt = f"{cleaned}\n\n{CAVEMAN_BEGIN_TAG}\n{directive}\n{CAVEMAN_END_TAG}\n"
-        if new_txt != orig_txt:
-            _atomic_write_text(skill_md, new_txt)
-
-    if want_agy and is_global_scope:
-        _mirror_skill_dir_to_agy(master_dir, agy_root, "caveman")
-    else:
-        _remove_agy_skill_mirrors(agy_root, "caveman")
-
-    if projects_map:
-        for p_key, p_str in projects_map.items():
-            p_root = pathlib.Path(p_str)
-            if is_global_scope or p_key != proj_scope or not want_agy:
-                _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id="caveman")
-            if is_global_scope or p_key != proj_scope or not want_agents:
-                _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id="caveman")
-        if not is_global_scope:
-            p_target = pathlib.Path(projects_map[proj_scope])
-            if p_target.is_dir():
-                if want_agy:
-                    _mirror_skill_dir_to_agy(master_dir, p_target / ".agent" / "skills", "caveman", owner_id="caveman")
-                if want_agents:
-                    _mirror_skill_dir_to_agy(master_dir, p_target / ".agents" / "skills", "caveman", owner_id="caveman")
-
-    modes = localized_tool_modes(caveman_tool, lang)
-    mode_lbl = modes[m_idx] if m_idx < len(modes) else "Full (-65%)"
-    msg = (
-        f"Caveman aktif ({mode_lbl})."
-        if is_tr
-        else f"Caveman enabled ({mode_lbl})."
-    )
-    return True, msg
-
-
-def sync_custom_skill_tools_on_disk(
-    tools: list[ToolSpec],
-    agents_root: pathlib.Path | None = None,
-    agy_skills_root: pathlib.Path | None = None,
-    lang: str = "en",
-    runtime_active: bool = True,
-    projects_map: dict[str, str] | None = None,
-) -> list[str]:
-    """Sync Git-cloned custom skill packs / rules across global or project-scoped AGY and Agents directories."""
-    is_tr = lang == "tr"
-    root = agents_root or (pathlib.Path.home() / ".agents")
-    if agy_skills_root is not None:
-        agy_root = agy_skills_root
-    elif agents_root is not None:
-        agy_root = agents_root / "_agy_skills"
-    else:
-        agy_root = pathlib.Path.home() / ".gemini" / "config" / "skills"
-
-    messages: list[str] = []
-    for t in tools:
-        if t.id in ("blender_skills", "caveman"):
-            continue
-        is_skill_tool = (
-            t.kind in ("skill_pack", "rule")
-            or (t.install_cmd or "").strip().startswith("git clone ")
-        )
-        if not is_skill_tool or t.mcp_server_key:
-            continue
-
-        active_dir = root / "skills" / t.id
-        disabled_dir = root / "skills_disabled" / t.id
         if not active_dir.is_dir() and not disabled_dir.is_dir():
-            _remove_agy_skill_mirrors(agy_root, t.id)
+            _remove_agy_skill_mirrors(agy_root, "caveman")
+            _sync_caveman_always_on_rules(
+                home=home,
+                agy_plugins_root=agy_plugins_root,
+                installed_clients=installed_clients,
+                want_agy=False,
+                want_cdx=False,
+                want_cld=False,
+                want_cur=False,
+                is_global_scope=True,
+                proj_scope="GLOBAL",
+                projects_map=projects_map,
+                rule_body=None,
+            )
             if projects_map:
                 for p_str in projects_map.values():
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=t.id)
-            continue
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="caveman")
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="caveman")
+            msg = (
+                "Caveman kuralı diske kurulu değil."
+                if is_tr
+                else "Caveman rule is not installed on disk."
+            )
+            return False, msg
 
-        want_on = bool(runtime_active and getattr(t, "in_workspace", True) and t.enabled)
-        want_agy = bool(want_on and t.clients.get("AGY", False))
-        want_agents = bool(
-            want_on
-            and (t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
-        )
-        proj_scope = str(getattr(t, "project_scope", "GLOBAL") or "GLOBAL")
-        is_global_scope = not getattr(t, "scope_selectable", True) or proj_scope == "GLOBAL" or not projects_map or proj_scope not in projects_map
+        want_base = bool(runtime_active and getattr(caveman_tool, "in_workspace", True) and caveman_tool.enabled)
+        want_agy = bool(want_base and caveman_tool.clients.get("AGY", False))
+        want_cdx = bool(want_base and caveman_tool.clients.get("CDX", False))
+        want_cld = bool(want_base and caveman_tool.clients.get("CLD", False))
+        want_cur = bool(want_base and caveman_tool.clients.get("CUR", False))
+        want_agents = bool(want_cdx or want_cld or want_cur)
+        proj_scope = str(getattr(caveman_tool, "project_scope", "GLOBAL") or "GLOBAL")
+        is_global_scope = proj_scope == "GLOBAL" or not projects_map or proj_scope not in projects_map
 
         if not want_agy and not want_agents:
             if active_dir.is_dir():
@@ -368,14 +460,32 @@ def sync_custom_skill_tools_on_disk(
                 if disabled_dir.exists():
                     _force_rmtree(disabled_dir)
                 shutil.move(str(active_dir), str(disabled_dir))
-            _remove_agy_skill_mirrors(agy_root, t.id)
+            _remove_agy_skill_mirrors(agy_root, "caveman")
+            _sync_caveman_always_on_rules(
+                home=home,
+                agy_plugins_root=agy_plugins_root,
+                installed_clients=installed_clients,
+                want_agy=False,
+                want_cdx=False,
+                want_cld=False,
+                want_cur=False,
+                is_global_scope=True,
+                proj_scope=proj_scope,
+                projects_map=projects_map,
+                rule_body=None,
+            )
             if projects_map:
                 for p_str in projects_map.values():
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=t.id)
-            messages.append(f"{t.name}: {'devre dışı' if is_tr else 'disabled'}")
-            continue
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="caveman")
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="caveman")
+            msg = (
+                "Caveman disk üzerinde devre dışı bırakıldı."
+                if is_tr
+                else "Caveman disabled on disk."
+            )
+            return True, msg
 
+        # Position master copy according to whether global Codex/Claude/Cursor (~/.agents/skills) is enabled
         if want_agents and is_global_scope:
             if not active_dir.is_dir() and disabled_dir.is_dir():
                 active_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -389,71 +499,203 @@ def sync_custom_skill_tools_on_disk(
                 shutil.move(str(active_dir), str(disabled_dir))
             master_dir = disabled_dir
 
+        m_idx = max(0, min(int(caveman_tool.mode_index), 2))
+        skill_md = master_dir / "SKILL.md"
+        if skill_md.is_file():
+            orig_txt = skill_md.read_text(encoding="utf-8", errors="replace")
+            cleaned = re.sub(
+                rf"\n*{re.escape(CAVEMAN_BEGIN_TAG)}.*?{re.escape(CAVEMAN_END_TAG)}\s*",
+                "",
+                orig_txt,
+                flags=re.DOTALL,
+            ).rstrip()
+            directive = _CAVEMAN_MODE_DIRECTIVES[m_idx]
+            new_txt = f"{cleaned}\n\n{CAVEMAN_BEGIN_TAG}\n{directive}\n{CAVEMAN_END_TAG}\n"
+            if new_txt != orig_txt:
+                _atomic_write_text(skill_md, new_txt)
+
         if want_agy and is_global_scope:
-            mirrored = _mirror_skill_dir_to_agy(master_dir, agy_root, t.id)
-            messages.append(
-                f"{t.name}: AGY ({mirrored} skill)" if is_tr else f"{t.name}: AGY ({mirrored} skill(s))"
-            )
+            _mirror_skill_dir_to_agy(master_dir, agy_root, "caveman")
         else:
-            _remove_agy_skill_mirrors(agy_root, t.id)
+            _remove_agy_skill_mirrors(agy_root, "caveman")
 
         if projects_map:
             for p_key, p_str in projects_map.items():
                 p_root = pathlib.Path(p_str)
                 if is_global_scope or p_key != proj_scope or not want_agy:
-                    _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id=t.id)
+                    _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id="caveman")
                 if is_global_scope or p_key != proj_scope or not want_agents:
-                    _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id=t.id)
+                    _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id="caveman")
             if not is_global_scope:
                 p_target = pathlib.Path(projects_map[proj_scope])
                 if p_target.is_dir():
-                    mirrored_proj = 0
                     if want_agy:
-                        mirrored_proj = _mirror_skill_dir_to_agy(
-                            master_dir, p_target / ".agent" / "skills", t.id, owner_id=t.id
+                        _mirror_skill_dir_to_agy(
+                            master_dir, p_target / ".agent" / "skills", "caveman", owner_id="caveman"
                         )
                     if want_agents:
-                        mirrored_proj = max(
-                            mirrored_proj,
-                            _mirror_skill_dir_to_agy(
-                                master_dir, p_target / ".agents" / "skills", t.id, owner_id=t.id
-                            ),
+                        _mirror_skill_dir_to_agy(
+                            master_dir, p_target / ".agents" / "skills", "caveman", owner_id="caveman"
                         )
-                    messages.append(
-                        f"{t.name}: {proj_scope} ({mirrored_proj} skill)"
-                        if is_tr
-                        else f"{t.name}: {proj_scope} ({mirrored_proj} skill(s))"
-                    )
-    return messages
+
+        rule_body = _build_caveman_rule_markdown(m_idx)
+        _sync_caveman_always_on_rules(
+            home=home,
+            agy_plugins_root=agy_plugins_root,
+            installed_clients=installed_clients,
+            want_agy=want_agy,
+            want_cdx=want_cdx,
+            want_cld=want_cld,
+            want_cur=want_cur,
+            is_global_scope=is_global_scope,
+            proj_scope=proj_scope,
+            projects_map=projects_map,
+            rule_body=rule_body,
+        )
+
+        modes = localized_tool_modes(caveman_tool, lang)
+        mode_lbl = modes[m_idx] if m_idx < len(modes) else "Full (-65%)"
+        msg = (
+            f"Caveman aktif ({mode_lbl})."
+            if is_tr
+            else f"Caveman enabled ({mode_lbl})."
+        )
+        return True, msg
 
 
-def detect_installed_ai_clients(home_dir: pathlib.Path | None = None) -> set[str]:
-    """Detect which AI coding clients (AGY, CDX, CLD, CUR) appear installed on this machine."""
-    home = home_dir or pathlib.Path.home()
-    local_app = pathlib.Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
-    detected: set[str] = set()
-    if (
-        (home / ".gemini").is_dir()
-        or (local_app / "Programs" / "Antigravity").is_dir()
-        or shutil.which("antigravity")
-    ):
-        detected.add("AGY")
-    if (
-        (home / ".codex").is_dir()
-        or shutil.which("codex")
-        or (home_dir is None and (local_app / "Microsoft" / "WindowsApps" / "ChatGPT.exe").exists())
-    ):
-        detected.add("CDX")
-    if (home / ".claude.json").is_file() or (home / ".claude").is_dir() or shutil.which("claude"):
-        detected.add("CLD")
-    if (
-        (home / ".cursor").is_dir()
-        or (local_app / "Programs" / "cursor").is_dir()
-        or (local_app / "cursor").is_dir()
-        or shutil.which("cursor")
-    ):
-        detected.add("CUR")
-    if not detected:
+def sync_custom_skill_tools_on_disk(
+    tools: list[ToolSpec],
+    agents_root: pathlib.Path | None = None,
+    agy_skills_root: pathlib.Path | None = None,
+    lang: str = "en",
+    runtime_active: bool = True,
+    projects_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Sync Git-cloned custom skill packs / rules across global or project-scoped AGY and Agents directories."""
+    with _CONFIG_LOCK:
+        is_tr = lang == "tr"
+        root = agents_root or (pathlib.Path.home() / ".agents")
+        if agy_skills_root is not None:
+            agy_root = agy_skills_root
+        elif agents_root is not None:
+            agy_root = agents_root / "_agy_skills"
+        else:
+            agy_root = pathlib.Path.home() / ".gemini" / "config" / "skills"
+
+        messages: list[str] = []
+        for t in tools:
+            if t.id in ("blender_skills", "caveman"):
+                continue
+            is_skill_tool = (
+                t.kind in ("skill_pack", "rule")
+                or (t.install_cmd or "").strip().startswith("git clone ")
+            )
+            if not is_skill_tool or t.mcp_server_key:
+                continue
+
+            active_dir = root / "skills" / t.id
+            disabled_dir = root / "skills_disabled" / t.id
+            if not active_dir.is_dir() and not disabled_dir.is_dir():
+                _remove_agy_skill_mirrors(agy_root, t.id)
+                if projects_map:
+                    for p_str in projects_map.values():
+                        _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
+                        _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=t.id)
+                continue
+
+            want_on = bool(runtime_active and getattr(t, "in_workspace", True) and t.enabled)
+            want_agy = bool(want_on and t.clients.get("AGY", False))
+            want_agents = bool(
+                want_on
+                and (t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
+            )
+            proj_scope = str(getattr(t, "project_scope", "GLOBAL") or "GLOBAL")
+            is_global_scope = (
+                not getattr(t, "scope_selectable", True)
+                or proj_scope == "GLOBAL"
+                or not projects_map
+                or proj_scope not in projects_map
+            )
+
+            if not want_agy and not want_agents:
+                if active_dir.is_dir():
+                    disabled_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if disabled_dir.exists():
+                        _force_rmtree(disabled_dir)
+                    shutil.move(str(active_dir), str(disabled_dir))
+                _remove_agy_skill_mirrors(agy_root, t.id)
+                if projects_map:
+                    for p_str in projects_map.values():
+                        _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
+                        _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=t.id)
+                messages.append(f"{t.name}: {'devre dışı' if is_tr else 'disabled'}")
+                continue
+
+            if want_agents and is_global_scope:
+                if not active_dir.is_dir() and disabled_dir.is_dir():
+                    active_dir.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(disabled_dir), str(active_dir))
+                master_dir = active_dir
+            else:
+                if active_dir.is_dir():
+                    disabled_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if disabled_dir.exists():
+                        _force_rmtree(disabled_dir)
+                    shutil.move(str(active_dir), str(disabled_dir))
+                master_dir = disabled_dir
+
+            if want_agy and is_global_scope:
+                mirrored = _mirror_skill_dir_to_agy(master_dir, agy_root, t.id)
+                messages.append(
+                    f"{t.name}: AGY ({mirrored} skill)" if is_tr else f"{t.name}: AGY ({mirrored} skill(s))"
+                )
+            else:
+                _remove_agy_skill_mirrors(agy_root, t.id)
+
+            if projects_map:
+                for p_key, p_str in projects_map.items():
+                    p_root = pathlib.Path(p_str)
+                    if is_global_scope or p_key != proj_scope or not want_agy:
+                        _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id=t.id)
+                    if is_global_scope or p_key != proj_scope or not want_agents:
+                        _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id=t.id)
+                if not is_global_scope:
+                    p_target = pathlib.Path(projects_map[proj_scope])
+                    if p_target.is_dir():
+                        mirrored_proj = 0
+                        if want_agy:
+                            mirrored_proj = _mirror_skill_dir_to_agy(
+                                master_dir, p_target / ".agent" / "skills", t.id, owner_id=t.id
+                            )
+                        if want_agents:
+                            mirrored_proj = max(
+                                mirrored_proj,
+                                _mirror_skill_dir_to_agy(
+                                    master_dir, p_target / ".agents" / "skills", t.id, owner_id=t.id
+                                ),
+                            )
+                        messages.append(
+                            f"{t.name}: {proj_scope} ({mirrored_proj} skill)"
+                            if is_tr
+                            else f"{t.name}: {proj_scope} ({mirrored_proj} skill(s))"
+                        )
+        return messages
+
+
+def detect_installed_ai_clients(
+    home_dir: pathlib.Path | None = None,
+    *,
+    fallback_agy: bool = False,
+) -> set[str]:
+    """Detect which AI coding clients (AGY, CDX, CLD, CUR) are actually installed on this machine."""
+    from .environment import inspect_ai_clients
+
+    detected = {
+        c.code
+        for c in inspect_ai_clients(home_dir=home_dir)
+        if c.state in ("ready", "installed_unopened")
+    }
+    if not detected and fallback_agy:
         detected.add("AGY")
     return detected
 
@@ -509,23 +751,83 @@ def unique_project_key(folder_path: pathlib.Path, projects_map: dict[str, str]) 
     return f"{cand} ({idx})"
 
 
+def _sync_agy_scoped_mcp_plugin(proj_dir: pathlib.Path, wanted_entries: dict[str, dict[str, Any]]) -> bool:
+    """Write or remove ``<proj_dir>/.agents/plugins/aiconomy-scoped/{plugin.json,mcp_config.json}`` for AGY."""
+    bundle_dir = proj_dir / ".agents" / "plugins" / AGY_SCOPED_MCP_PLUGIN_DIR
+    mcp_json_path = bundle_dir / "mcp_config.json"
+    marker = bundle_dir / _AGY_SKILL_MARKER
+    if not wanted_entries:
+        if bundle_dir.is_dir() and (marker.is_file() or bundle_dir.name == AGY_SCOPED_MCP_PLUGIN_DIR):
+            _force_rmtree(bundle_dir)
+            return True
+        return False
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    plugin_doc = {
+        "name": AGY_SCOPED_MCP_PLUGIN_DIR,
+        "displayName": f"AIconomy Scoped MCP ({proj_dir.name})",
+        "description": "Project-scoped MCP servers managed by AIconomy.",
+    }
+    mcp_doc = {"mcpServers": wanted_entries}
+    mcp_serialized = json.dumps(mcp_doc, ensure_ascii=False, indent=2) + "\n"
+    json.loads(mcp_serialized)
+
+    prev_txt = mcp_json_path.read_text(encoding="utf-8", errors="replace") if mcp_json_path.is_file() else ""
+    _atomic_write_text(bundle_dir / "plugin.json", json.dumps(plugin_doc, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(marker, "managed-by-aiconomy:scoped_mcp\n")
+    if mcp_serialized != prev_txt:
+        _atomic_write_text(mcp_json_path, mcp_serialized)
+        return True
+    return False
+
+
+def _strip_project_codex_block_if_present(codex_cfg: pathlib.Path) -> None:
+    if not codex_cfg.is_file():
+        return
+    try:
+        orig = codex_cfg.read_text(encoding="utf-8-sig")
+        if CODEX_BEGIN_TAG not in orig and _LEGACY_CODEX_BEGIN_TAG not in orig:
+            return
+        cleaned = _strip_marked_codex_blocks(orig).strip()
+        if cleaned:
+            _atomic_write_text(codex_cfg, cleaned + "\n")
+        else:
+            codex_cfg.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def cleanup_removed_project_configs(proj_dir: pathlib.Path | str, tools: list[ToolSpec], lang: str = "en") -> None:
-    """Clean AIconomy-managed MCP entries and managed skill copies from a removed project directory."""
+    """Clean AIconomy-managed MCP entries, rules, and skill copies from a removed project directory."""
     proj_dir = pathlib.Path(proj_dir)
     if not proj_dir.is_dir():
         return
     ws_tools = [t for t in tools if getattr(t, "in_workspace", True)]
     managed_keys = {t.mcp_server_key for t in ws_tools if t.mcp_server_key}
     if any(t.id == "unity_mcp" for t in ws_tools):
+        managed_keys.add("unity-mcp")
         managed_keys.add("unityMCP")
     with _CONFIG_LOCK:
         for rel_cfg in (".mcp.json", ".cursor/mcp.json"):
             p_cfg = proj_dir / rel_cfg
             if p_cfg.is_file():
                 try:
-                    _rewrite_mcp_json(p_cfg, managed_keys, {}, create_if_missing=False, lang=lang)
+                    _rewrite_mcp_json(
+                        p_cfg,
+                        managed_keys,
+                        {},
+                        create_if_missing=False,
+                        lang=lang,
+                        force_remove_keys=managed_keys,
+                    )
                 except Exception:
                     pass
+        _sync_agy_scoped_mcp_plugin(proj_dir, {})
+        _sync_agy_caveman_rule_bundle(proj_dir / ".agents" / "plugins", None)
+        _strip_project_codex_block_if_present(proj_dir / ".codex" / "config.toml")
+        _sync_marked_markdown_block(proj_dir / "AGENTS.md", None)
+        _sync_marked_markdown_block(proj_dir / "CLAUDE.md", None)
+        _sync_cursor_caveman_mdc(proj_dir / ".cursor" / "rules", None)
         _clean_managed_skills_in_dir(proj_dir / ".agent" / "skills")
         _clean_managed_skills_in_dir(proj_dir / ".agents" / "skills")
 
@@ -541,114 +843,121 @@ def sync_blender_skills_on_disk(
     home_dir: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
     """Sync active Blender skills per client (AGY vs CDX/CLD/CUR) or into the selected project's .agents/skills folder."""
-    is_tr = lang == "tr"
-    home = home_dir or pathlib.Path.home()
-    target_root = home / ".gemini" / "config" / "plugins" / "blender-skills"
-    skills_dir = target_root / "skills"
-    disabled_dir = target_root / "skills_disabled"
-    agents_skills_root = home / ".agents" / "skills"
+    with _CONFIG_LOCK:
+        is_tr = lang == "tr"
+        home = home_dir or pathlib.Path.home()
+        target_root = home / ".gemini" / "config" / "plugins" / "blender-skills"
+        skills_dir = target_root / "skills"
+        disabled_dir = target_root / "skills_disabled"
+        agents_skills_root = home / ".agents" / "skills"
 
-    if not skills_dir.is_dir() and not disabled_dir.is_dir():
-        _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
-        if projects_map:
-            for p_str in projects_map.values():
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="blender_skills")
-                _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="blender_skills")
-        msg = (
-            "Blender Skills henüz diske indirilmedi (Eklentiler sekmesinden kurabilirsiniz)."
-            if is_tr
-            else "Blender Skills is not installed on disk yet (install from the Plugins tab)."
-        )
-        return False, msg
-
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    disabled_dir.mkdir(parents=True, exist_ok=True)
-
-    eff_enabled = bool(plugin_enabled and runtime_active)
-    c_map = clients if clients is not None else {"AGY": True}
-    want_agy = bool(eff_enabled and c_map.get("AGY", False))
-    want_agents = bool(
-        eff_enabled and (c_map.get("CDX", False) or c_map.get("CLD", False) or c_map.get("CUR", False))
-    )
-
-    is_global_scope = project_scope == "GLOBAL" or not projects_map or project_scope not in projects_map
-    global_agy_effective = active_skills if (want_agy and is_global_scope) else set()
-
-    moved = 0
-    for folder in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()):
-        if not folder.is_dir() or folder.name == "references":
-            continue
-        should_be_on = folder.name in global_agy_effective
-        desired_parent = skills_dir if should_be_on else disabled_dir
-        if folder.parent != desired_parent:
-            dest = desired_parent / folder.name
-            if dest.exists():
-                _force_rmtree(dest)
-            shutil.move(str(folder), str(dest))
-            moved += 1
-
-    # Sync global ~/.agents/skills/blender-skills__* for CDX / CLD / CUR isolation
-    _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
-    all_pool = {f.name: f for f in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()) if f.is_dir()}
-    if want_agents and is_global_scope and active_skills:
-        agents_skills_root.mkdir(parents=True, exist_ok=True)
-        for name in sorted(active_skills):
-            src_f = all_pool.get(name)
-            if src_f is not None and name != "references":
-                _copy_single_skill_to_agy(
-                    src_f,
-                    agents_skills_root / f"blender-skills__{name}",
-                    owner_id="blender_skills",
-                )
-
-    # Always clean stale AIconomy-managed Blender copies across non-target projects (never touches other skills!)
-    if projects_map:
-        for p_key, p_dir_str in projects_map.items():
-            p_root = pathlib.Path(p_dir_str)
-            if is_global_scope or p_key != project_scope or not want_agy:
-                _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id="blender_skills")
-            if is_global_scope or p_key != project_scope or not want_agents:
-                _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id="blender_skills")
-
-    if not is_global_scope and projects_map:
-        proj_dir = pathlib.Path(projects_map[project_scope])
-        if proj_dir.is_dir():
-            target_buckets: list[tuple[bool, pathlib.Path]] = [
-                (want_agy, proj_dir / ".agent" / "skills"),
-                (want_agents, proj_dir / ".agents" / "skills"),
-            ]
-            for should_write, bucket_dir in target_buckets:
-                _clean_managed_skills_in_dir(bucket_dir, owner_id="blender_skills")
-                if should_write and active_skills:
-                    bucket_dir.mkdir(parents=True, exist_ok=True)
-                    for name in sorted(active_skills):
-                        src_f = all_pool.get(name)
-                        if src_f is None or name == "references":
-                            continue
-                        dst_f = bucket_dir / name
-                        if dst_f.exists() and not (dst_f / _AGY_SKILL_MARKER).is_file():
-                            # Preserve user's own non-AIconomy skill folder if same name exists
-                            continue
-                        _copy_single_skill_to_agy(src_f, dst_f, owner_id="blender_skills")
-                    if "references" in all_pool:
-                        dst_ref = bucket_dir / "references"
-                        if not dst_ref.exists() or (dst_ref / _AGY_SKILL_MARKER).is_file():
-                            _copy_single_skill_to_agy(all_pool["references"], dst_ref, owner_id="blender_skills")
-            cnt = len(active_skills) if (want_agy or want_agents) else 0
+        if not skills_dir.is_dir() and not disabled_dir.is_dir():
+            _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
+            _clean_managed_skills_in_dir(agents_skills_root, owner_id="blender_skills")
+            if projects_map:
+                for p_str in projects_map.values():
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="blender_skills")
+                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="blender_skills")
             msg = (
-                f"'{project_scope}' projesine senkronlandı ({cnt} skill)."
+                "Blender Skills henüz diske indirilmedi (Eklentiler sekmesinden kurabilirsiniz)."
                 if is_tr
-                else f"Synced to project '{project_scope}' ({cnt} skills)."
+                else "Blender Skills is not installed on disk yet (install from the Plugins tab)."
             )
-            return True, msg
+            return False, msg
 
-    eff_cnt = len(active_skills) if (want_agy or want_agents) else 0
-    msg = (
-        f"Global senkronizasyon tamamlandı ({moved} taşındı, {eff_cnt} aktif)."
-        if is_tr
-        else f"Global sync complete ({moved} moved, {eff_cnt} active)."
-    )
-    return True, msg
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        disabled_dir.mkdir(parents=True, exist_ok=True)
+
+        eff_enabled = bool(plugin_enabled and runtime_active)
+        c_map = clients if clients is not None else {"AGY": True}
+        want_agy = bool(eff_enabled and c_map.get("AGY", False))
+        want_agents = bool(
+            eff_enabled and (c_map.get("CDX", False) or c_map.get("CLD", False) or c_map.get("CUR", False))
+        )
+
+        is_global_scope = project_scope == "GLOBAL" or not projects_map or project_scope not in projects_map
+        global_agy_effective = active_skills if (want_agy and is_global_scope) else set()
+
+        moved = 0
+        for folder in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()):
+            if not folder.is_dir() or folder.name == "references":
+                continue
+            should_be_on = folder.name in global_agy_effective
+            desired_parent = skills_dir if should_be_on else disabled_dir
+            if folder.parent != desired_parent:
+                dest = desired_parent / folder.name
+                if dest.exists():
+                    _force_rmtree(dest)
+                shutil.move(str(folder), str(dest))
+                moved += 1
+
+        # Sync global ~/.agents/skills/blender-skills__* for CDX / CLD / CUR isolation
+        _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
+        _clean_managed_skills_in_dir(agents_skills_root, owner_id="blender_skills")
+        all_pool = {f.name: f for f in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()) if f.is_dir()}
+        if want_agents and is_global_scope and active_skills:
+            agents_skills_root.mkdir(parents=True, exist_ok=True)
+            for name in sorted(active_skills):
+                src_f = all_pool.get(name)
+                if src_f is not None and name != "references":
+                    _copy_single_skill_to_agy(
+                        src_f,
+                        agents_skills_root / f"blender-skills__{name}",
+                        owner_id="blender_skills",
+                    )
+            if "references" in all_pool:
+                dst_ref_global = agents_skills_root / "references"
+                if not dst_ref_global.exists() or (dst_ref_global / _AGY_SKILL_MARKER).is_file():
+                    _copy_single_skill_to_agy(all_pool["references"], dst_ref_global, owner_id="blender_skills")
+
+        # Always clean stale AIconomy-managed Blender copies across non-target projects (never touches other skills!)
+        if projects_map:
+            for p_key, p_dir_str in projects_map.items():
+                p_root = pathlib.Path(p_dir_str)
+                if is_global_scope or p_key != project_scope or not want_agy:
+                    _clean_managed_skills_in_dir(p_root / ".agent" / "skills", owner_id="blender_skills")
+                if is_global_scope or p_key != project_scope or not want_agents:
+                    _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id="blender_skills")
+
+        if not is_global_scope and projects_map:
+            proj_dir = pathlib.Path(projects_map[project_scope])
+            if proj_dir.is_dir():
+                target_buckets: list[tuple[bool, pathlib.Path]] = [
+                    (want_agy, proj_dir / ".agent" / "skills"),
+                    (want_agents, proj_dir / ".agents" / "skills"),
+                ]
+                for should_write, bucket_dir in target_buckets:
+                    _clean_managed_skills_in_dir(bucket_dir, owner_id="blender_skills")
+                    if should_write and active_skills:
+                        bucket_dir.mkdir(parents=True, exist_ok=True)
+                        for name in sorted(active_skills):
+                            src_f = all_pool.get(name)
+                            if src_f is None or name == "references":
+                                continue
+                            dst_f = bucket_dir / name
+                            if dst_f.exists() and not (dst_f / _AGY_SKILL_MARKER).is_file():
+                                # Preserve user's own non-AIconomy skill folder if same name exists
+                                continue
+                            _copy_single_skill_to_agy(src_f, dst_f, owner_id="blender_skills")
+                        if "references" in all_pool:
+                            dst_ref = bucket_dir / "references"
+                            if not dst_ref.exists() or (dst_ref / _AGY_SKILL_MARKER).is_file():
+                                _copy_single_skill_to_agy(all_pool["references"], dst_ref, owner_id="blender_skills")
+                cnt = len(active_skills) if (want_agy or want_agents) else 0
+                msg = (
+                    f"'{project_scope}' projesine senkronlandı ({cnt} skill)."
+                    if is_tr
+                    else f"Synced to project '{project_scope}' ({cnt} skills)."
+                )
+                return True, msg
+
+        eff_cnt = len(active_skills) if (want_agy or want_agents) else 0
+        msg = (
+            f"Global senkronizasyon tamamlandı ({moved} taşındı, {eff_cnt} aktif)."
+            if is_tr
+            else f"Global sync complete ({moved} moved, {eff_cnt} active)."
+        )
+        return True, msg
 
 
 def _is_http_mcp_tool(t: ToolSpec) -> bool:
@@ -660,7 +969,9 @@ def is_tool_credential_ready(t: ToolSpec, vault: WindowsDpapiVault) -> bool:
     if getattr(t, "auth_mode", "key") == "oauth" and supports_oauth(t.id):
         ospec = get_oauth_spec(t.id)
         if ospec and ospec.kind == "remote_mcp":
-            return True
+            from .security import resolve_executable_no_cwd
+
+            return bool(resolve_executable_no_cwd("npx"))
         if ospec and ospec.kind == "cli_login":
             return check_cli_oauth_ready(t.id)
     if t.vault_key_required and t.vault_key_name:
@@ -794,6 +1105,7 @@ def build_effective_stdio_spec(
     vault: WindowsDpapiVault,
     wrap_windows_npx: bool = True,
     override_secret: str | None = None,
+    defer_cli_oauth: bool = False,
 ) -> tuple[str, list[str], dict[str, str]] | None:
     """Resolve effective in-RAM (command, args, env) for a stdio MCP tool, or None when credentials are missing."""
     is_oauth = getattr(t, "auth_mode", "key") == "oauth" and supports_oauth(t.id)
@@ -801,7 +1113,7 @@ def build_effective_stdio_spec(
 
     if ospec is not None and ospec.kind == "remote_mcp":
         cmd = "npx"
-        args = ["-y", "mcp-remote", ospec.remote_mcp_url]
+        args = ["-y", MCP_REMOTE_NPX_SPEC, ospec.remote_mcp_url]
         if wrap_windows_npx and os.name == "nt":
             cmd = "cmd"
             args = ["/c", "npx", *args]
@@ -831,7 +1143,7 @@ def build_effective_stdio_spec(
 
     env: dict[str, str] = {}
     if is_oauth and ospec is not None and ospec.kind == "cli_login":
-        if ospec.token_args and t.vault_key_name:
+        if not defer_cli_oauth and ospec.token_args and t.vault_key_name:
             cli_tok = resolve_cli_oauth_token(t.id)
             if not cli_tok and t.vault_key_required:
                 return None
@@ -881,6 +1193,12 @@ def build_effective_stdio_spec(
     if wrap_windows_npx and os.name == "nt" and cmd.lower() == "npx":
         cmd = "cmd"
         args = ["/c", "npx", *args]
+    elif os.name == "nt" and cmd.lower() == "uvx" and not shutil.which("uvx"):
+        from .security import resolve_executable_no_cwd
+
+        uvx_abs = resolve_executable_no_cwd("uvx")
+        if uvx_abs:
+            cmd = uvx_abs
 
     return cmd, args, env
 
@@ -899,8 +1217,8 @@ def _build_mcp_entry(t: ToolSpec, vault: WindowsDpapiVault) -> dict[str, Any] | 
     if is_oauth and ospec is not None:
         if ospec.kind == "remote_mcp":
             if os.name == "nt":
-                return {"command": "cmd", "args": ["/c", "npx", "-y", "mcp-remote", ospec.remote_mcp_url]}
-            return {"command": "npx", "args": ["-y", "mcp-remote", ospec.remote_mcp_url]}
+                return {"command": "cmd", "args": ["/c", "npx", "-y", MCP_REMOTE_NPX_SPEC, ospec.remote_mcp_url]}
+            return {"command": "npx", "args": ["-y", MCP_REMOTE_NPX_SPEC, ospec.remote_mcp_url]}
         if ospec.token_args:
             return build_mcp_exec_launcher_entry(t, vault)
 
@@ -924,16 +1242,100 @@ def _build_mcp_entry(t: ToolSpec, vault: WindowsDpapiVault) -> dict[str, Any] | 
     return entry
 
 
+def _ensure_immutable_orig_backup(cfg_path: pathlib.Path) -> None:
+    """Create a one-time immutable ``.aiconomy-orig.bak`` snapshot before AIconomy ever alters a user config."""
+    if not cfg_path.is_file():
+        return
+    orig_bak = cfg_path.with_name(cfg_path.name + ".aiconomy-orig.bak")
+    if not orig_bak.exists():
+        try:
+            shutil.copyfile(cfg_path, orig_bak)
+        except OSError:
+            pass
+
+
+def _load_managed_ledger(data_dir: pathlib.Path) -> dict[str, set[str]]:
+    ledger_path = data_dir / "aiconomy-managed-mcp.json"
+    if not ledger_path.is_file():
+        return {}
+    try:
+        doc = json.loads(ledger_path.read_text(encoding="utf-8"))
+        files_map = doc.get("files") if isinstance(doc, dict) else None
+        if isinstance(files_map, dict):
+            return {
+                str(k): {str(x) for x in v if x}
+                for k, v in files_map.items()
+                if isinstance(v, list)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_managed_ledger(data_dir: pathlib.Path, ledger: dict[str, set[str]]) -> None:
+    ledger_path = data_dir / "aiconomy-managed-mcp.json"
+    serial = {"version": 1, "files": {k: sorted(v) for k, v in ledger.items() if v}}
+    try:
+        _atomic_write_text(ledger_path, json.dumps(serial, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def _entry_looks_aiconomy_managed(key: str, entry: Any, tools_by_key: dict[str, ToolSpec] | None) -> bool:
+    """Return True when an existing JSON/TOML MCP entry matches AIconomy's own generated spec (safe across upgrades)."""
+    if not isinstance(entry, dict):
+        return False
+    cmd_s = str(entry.get("command") or "").lower()
+    args_list = [str(a).lower() for a in (entry.get("args") or [])] if isinstance(entry.get("args"), list) else []
+    args_joined = " ".join(args_list)
+    if "aiconomy-bridge" in cmd_s or "--mcp-exec" in args_joined:
+        return True
+    if not tools_by_key:
+        return False
+    tool = tools_by_key.get(key)
+    if tool is None:
+        return False
+    if _is_http_mcp_tool(tool) and tool.port:
+        url_s = str(entry.get("url") or "").strip().rstrip("/")
+        return url_s == f"http://127.0.0.1:{int(tool.port)}/mcp"
+    # Stdio tool: check whether command/args reference AIconomy's package token (without matching unrelated custom servers)
+    if tool.mcp_command and tool.mcp_args:
+        pkg_tokens = [
+            re.split(r"==|@(?!/)", str(a), maxsplit=1)[0].lower()
+            for a in tool.mcp_args
+            if str(a) and not str(a).startswith("-") and str(a).lower() not in ("/c", "npx", "uvx", "mcp")
+        ]
+        # Handle scoped npm packages (@scope/pkg@1.2.3 -> @scope/pkg)
+        norm_tokens: list[str] = []
+        for a in tool.mcp_args:
+            sa = str(a).strip()
+            if not sa or sa.startswith("-") or sa.lower() in ("/c", "npx", "uvx", "mcp"):
+                continue
+            if sa.startswith("@") and "/" in sa:
+                slash_i = sa.find("/")
+                at_i = sa.find("@", slash_i + 1)
+                norm_tokens.append((sa[:at_i] if at_i > 0 else sa).lower())
+            else:
+                norm_tokens.append(re.split(r"==|@", sa, maxsplit=1)[0].lower())
+        tokens = norm_tokens or pkg_tokens
+        if tokens and any(tok and tok in args_joined for tok in tokens):
+            return True
+    return False
+
+
 def _rewrite_mcp_json(
     cfg_path: pathlib.Path,
     managed_keys: set[str],
     wanted_entries: dict[str, dict[str, Any]],
     create_if_missing: bool,
     lang: str = "en",
+    ledger: dict[str, set[str]] | None = None,
+    force_remove_keys: set[str] | None = None,
+    tools_by_key: dict[str, ToolSpec] | None = None,
 ) -> tuple[bool, str]:
     """Update only AIconomy-managed keys in an mcpServers JSON file.
 
-    Returns (written, error_message). Skips writes and .bak backups when unchanged.
+    Returns (written, error_message). Preserves pre-existing custom user entries that AIconomy never wrote.
     """
     is_tr = lang == "tr"
     if not cfg_path.is_file() and not (create_if_missing and wanted_entries):
@@ -949,13 +1351,26 @@ def _rewrite_mcp_json(
             return False, ("beklenmeyen JSON biçimi" if is_tr else "unexpected JSON format")
     original = copy.deepcopy(data)
 
+    cfg_key = os.path.normcase(str(cfg_path.resolve()))
+    if ledger is not None:
+        tracked = ledger.setdefault(cfg_key, set())
+        removable = (managed_keys & tracked) | set(wanted_entries.keys()) | (force_remove_keys or set())
+    else:
+        removable = managed_keys
+
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         servers = {}
     for key in list(servers.keys()):
-        if key in managed_keys:
+        if key in removable or (
+            key in managed_keys and _entry_looks_aiconomy_managed(key, servers.get(key), tools_by_key)
+        ):
             servers.pop(key, None)
+            if ledger is not None:
+                ledger.setdefault(cfg_key, set()).add(key)
     servers.update(wanted_entries)
+    if ledger is not None and wanted_entries:
+        ledger.setdefault(cfg_key, set()).update(wanted_entries.keys())
     if servers or "mcpServers" in data:
         data["mcpServers"] = servers
 
@@ -964,6 +1379,7 @@ def _rewrite_mcp_json(
     serialized = json.dumps(data, ensure_ascii=False, indent=2)
     json.loads(serialized)  # Mandatory syntax gate before disk write
     if cfg_path.is_file():
+        _ensure_immutable_orig_backup(cfg_path)
         shutil.copyfile(cfg_path, cfg_path.with_suffix(cfg_path.suffix + ".bak"))
     _atomic_write_text(cfg_path, serialized)
     return True, ""
@@ -976,6 +1392,7 @@ def sync_mcp_json_clients(
     lang: str = "en",
     runtime_active: bool = True,
     extra_managed_keys: set[str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> list[str]:
     """Synchronize all AI client config files under a single lock to avoid concurrent writes."""
     with _CONFIG_LOCK:
@@ -986,6 +1403,7 @@ def sync_mcp_json_clients(
             lang=lang,
             runtime_active=runtime_active,
             extra_managed_keys=extra_managed_keys,
+            home_dir=home_dir,
         )
 
 
@@ -1018,6 +1436,295 @@ def _strip_marked_codex_blocks(toml_text: str) -> str:
     return cleaned.rstrip()
 
 
+def _upsert_toml_args_assignment(body_text: str, args_toml_inner: str) -> str:
+    m_args = re.search(r"^[ \t]*args[ \t]*=[ \t]*\[", body_text, flags=re.MULTILINE)
+    if not m_args:
+        trimmed = body_text.rstrip("\r\n")
+        return (trimmed + f"\nargs = [{args_toml_inner}]\n\n") if trimmed else f"args = [{args_toml_inner}]\n"
+    idx_scan = m_args.end() - 1
+    depth = 0
+    in_dq = False
+    in_sq = False
+    esc = False
+    end_idx = -1
+    while idx_scan < len(body_text):
+        ch = body_text[idx_scan]
+        if in_dq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#":
+                nl = body_text.find("\n", idx_scan)
+                if nl < 0:
+                    break
+                idx_scan = nl
+                continue
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx_scan + 1
+                    break
+        idx_scan += 1
+    if end_idx < 0:
+        return body_text
+    return body_text[: m_args.start()] + f"args = [{args_toml_inner}]" + body_text[end_idx:]
+
+
+def _remove_toml_args_assignment(body_text: str) -> str:
+    m_args = re.search(r"^[ \t]*args[ \t]*=[ \t]*\[", body_text, flags=re.MULTILINE)
+    if not m_args:
+        return body_text
+    replaced = _upsert_toml_args_assignment(body_text, "__AICONOMY_DROP__")
+    return re.sub(r"^[ \t]*args = \[__AICONOMY_DROP__\][ \t]*\r?\n?", "", replaced, count=1, flags=re.MULTILINE)
+
+
+def _strip_codex_env_subtable(sec_name: str, text_in: str, *, only_if_secret: bool = False) -> str:
+    env_pat = re.compile(
+        rf'^\[mcp_servers\.(?:"{re.escape(sec_name)}"|\'{re.escape(sec_name)}\'|{re.escape(sec_name)})\.env\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|\Z)',
+        flags=re.MULTILINE,
+    )
+    pos = 0
+    while True:
+        m_env = env_pat.search(text_in, pos)
+        if not m_env:
+            break
+        e_start = m_env.end()
+        next_s = re.search(r"^\[", text_in[e_start:], flags=re.MULTILINE)
+        e_end = e_start + next_s.start() if next_s else len(text_in)
+        env_chunk = text_in[e_start:e_end]
+        if only_if_secret and not contains_embedded_secret(env_chunk):
+            pos = e_end
+            continue
+        prefix = text_in[: m_env.start()].rstrip(" \t\r\n")
+        suffix = text_in[e_end:].lstrip("\r\n")
+        text_in = (prefix + "\n\n" + suffix) if (prefix and suffix) else (prefix + suffix)
+        pos = len(prefix)
+    return text_in
+
+
+def _sync_existing_codex_section(
+    sec_name: str,
+    should_enable: bool,
+    desired_entry: dict[str, Any] | None,
+    text_in: str,
+) -> tuple[str, bool]:
+    hdr_pat = re.compile(
+        rf'^\[mcp_servers\.(?:"{re.escape(sec_name)}"|\'{re.escape(sec_name)}\'|{re.escape(sec_name)})\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|\Z)',
+        flags=re.MULTILINE,
+    )
+    m = hdr_pat.search(text_in)
+    if not m:
+        return text_in, False
+    header_chunk = m.group(0)
+    start = m.end()
+    next_sec = re.search(r"^\[", text_in[start:], flags=re.MULTILINE)
+    end = start + next_sec.start() if next_sec else len(text_in)
+    body = text_in[start:end]
+    val_str = "true" if should_enable else "false"
+    if re.search(r"^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)", body, flags=re.MULTILINE):
+        body = re.sub(
+            r"^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)",
+            f"enabled = {val_str}",
+            body,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    else:
+        body = f"enabled = {val_str}\n" + body.lstrip("\r\n")
+
+    env_block_txt = ""
+    if should_enable and desired_entry is not None:
+        if "url" in desired_entry:
+            url_toml = json.dumps(desired_entry["url"])
+            body = re.sub(r"^[ \t]*command[ \t]*=[^\r\n]*\r?\n?", "", body, flags=re.MULTILINE)
+            body = _remove_toml_args_assignment(body)
+            if re.search(r"^[ \t]*url[ \t]*=", body, flags=re.MULTILINE):
+                body = re.sub(
+                    r"^[ \t]*url[ \t]*=[^\r\n]*",
+                    lambda _m, u=url_toml: f"url = {u}",
+                    body,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+            else:
+                body = body.rstrip("\r\n") + f"\nurl = {url_toml}\n\n"
+        elif "command" in desired_entry:
+            cmd_toml = json.dumps(desired_entry["command"])
+            args_toml = ", ".join(json.dumps(a) for a in desired_entry.get("args", []))
+            body = re.sub(r"^[ \t]*url[ \t]*=[^\r\n]*\r?\n?", "", body, flags=re.MULTILINE)
+            if re.search(r"^[ \t]*command[ \t]*=", body, flags=re.MULTILINE):
+                body = re.sub(
+                    r"^[ \t]*command[ \t]*=[^\r\n]*",
+                    lambda _m, c=cmd_toml: f"command = {c}",
+                    body,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+            else:
+                body = body.rstrip("\r\n") + f"\ncommand = {cmd_toml}\n"
+            body = _upsert_toml_args_assignment(body, args_toml)
+            env_dict = desired_entry.get("env") or {}
+            if env_dict:
+                safe_sec = _format_toml_key(sec_name)
+                env_lines = [f"[mcp_servers.{safe_sec}.env]"]
+                for ek, ev in env_dict.items():
+                    env_lines.append(f"{_format_toml_key(ek)} = {json.dumps(ev)}")
+                env_block_txt = "\n".join(env_lines) + "\n\n"
+
+    if not header_chunk.endswith("\n"):
+        header_chunk = header_chunk + "\n"
+    if env_block_txt:
+        body = body.rstrip("\r\n") + "\n\n" + env_block_txt
+    updated_txt = text_in[: m.start()] + header_chunk + body + text_in[end:]
+    if should_enable and desired_entry is not None:
+        # Remove any older duplicate .env subtable outside the freshly synced section
+        if not desired_entry.get("env"):
+            updated_txt = _strip_codex_env_subtable(sec_name, updated_txt)
+        else:
+            # Keep the first (freshly inserted) .env subtable and drop trailing duplicates
+            env_pat = re.compile(
+                rf'^\[mcp_servers\.(?:"{re.escape(sec_name)}"|\'{re.escape(sec_name)}\'|{re.escape(sec_name)})\.env\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|\Z)',
+                flags=re.MULTILINE,
+            )
+            matches = list(env_pat.finditer(updated_txt))
+            if len(matches) > 1:
+                for extra_m in reversed(matches[1:]):
+                    es = extra_m.end()
+                    ns = re.search(r"^\[", updated_txt[es:], flags=re.MULTILINE)
+                    ee = es + ns.start() if ns else len(updated_txt)
+                    updated_txt = updated_txt[: extra_m.start()].rstrip(" \t\r\n") + "\n\n" + updated_txt[ee:].lstrip("\r\n")
+    else:
+        updated_txt = _strip_codex_env_subtable(sec_name, updated_txt, only_if_secret=True)
+    return updated_txt, True
+
+
+def _sync_codex_toml_file(
+    codex_cfg: pathlib.Path,
+    wanted_tools: list[ToolSpec],
+    all_ws_tools: list[ToolSpec],
+    vault: WindowsDpapiVault,
+    *,
+    runtime_active: bool,
+    allow_create: bool,
+    ledger: dict[str, set[str]],
+    force_remove_keys: set[str] | None = None,
+    delete_if_empty_project_file: bool = False,
+) -> tuple[bool, int]:
+    """Synchronize a global or project ``config.toml`` with syntax verification and ledger protection."""
+    wanted_by_id: dict[str, dict[str, Any]] = {}
+    if runtime_active:
+        for t in wanted_tools:
+            if t.mcp_server_key and t.enabled and t.clients.get("CDX", False):
+                entry = _build_mcp_entry(t, vault)
+                if entry is not None:
+                    wanted_by_id[t.id] = entry
+
+    if not codex_cfg.is_file() and not (allow_create and wanted_by_id):
+        return False, 0
+
+    orig_toml = codex_cfg.read_text(encoding="utf-8-sig") if codex_cfg.is_file() else ""
+    cleaned = _repair_glued_toml_headers(_strip_marked_codex_blocks(orig_toml))
+    base_parsed = tomllib.loads(cleaned) if cleaned.strip() else {}
+
+    cfg_key = os.path.normcase(str(codex_cfg.resolve()))
+    tracked = ledger.setdefault(cfg_key, set())
+    force_rem = force_remove_keys or set()
+
+    alias_map: dict[str, ToolSpec] = {}
+    legacy_alias_keys: set[str] = set()
+    for t in all_ws_tools:
+        if t.mcp_server_key:
+            alias_map[t.mcp_server_key] = t
+            if t.id == "unity_mcp":
+                alias_map["unity-mcp"] = t
+                legacy_alias_keys.add("unity-mcp")
+
+    existing_codex_map = base_parsed.get("mcp_servers") or {}
+    handled_existing: set[str] = set()
+    for sec_key, t_obj in alias_map.items():
+        is_legacy_alias = sec_key in legacy_alias_keys
+        eff_entry = None if is_legacy_alias else wanted_by_id.get(t_obj.id)
+        should_enable = eff_entry is not None
+        looks_ours = _entry_looks_aiconomy_managed(sec_key, existing_codex_map.get(sec_key), alias_map)
+        # Never mutate custom pre-existing user sections until AIconomy manages them
+        if not should_enable and sec_key not in tracked and sec_key not in force_rem and not looks_ours:
+            continue
+        cleaned, found_sec = _sync_existing_codex_section(sec_key, should_enable, eff_entry, cleaned)
+        if found_sec:
+            if not is_legacy_alias:
+                handled_existing.add(t_obj.id)
+            if should_enable or looks_ours or sec_key in force_rem:
+                tracked.add(sec_key)
+
+    existing_codex_servers = set((base_parsed.get("mcp_servers") or {}).keys())
+    cdx_lines: list[str] = [CODEX_BEGIN_TAG]
+    cdx_added = 0
+    for t in wanted_tools:
+        entry = wanted_by_id.get(t.id)
+        if entry is None:
+            continue
+        tracked.add(t.mcp_server_key)
+        if t.id in handled_existing or t.mcp_server_key in existing_codex_servers:
+            cdx_added += 1
+            continue
+        safe_key = _format_toml_key(t.mcp_server_key)
+        if "url" in entry:
+            cdx_lines.append(f"[mcp_servers.{safe_key}]")
+            cdx_lines.append(f"url = {json.dumps(entry['url'])}")
+            cdx_added += 1
+        else:
+            args_toml = ", ".join(json.dumps(a) for a in entry.get("args", []))
+            cdx_lines.append(f"[mcp_servers.{safe_key}]")
+            cdx_lines.append(f"command = {json.dumps(entry['command'])}")
+            cdx_lines.append(f"args = [{args_toml}]")
+            env_dict = entry.get("env") or {}
+            if env_dict:
+                cdx_lines.append(f"[mcp_servers.{safe_key}.env]")
+                for ek, ev in env_dict.items():
+                    cdx_lines.append(f"{_format_toml_key(ek)} = {json.dumps(ev)}")
+            cdx_added += 1
+    cdx_lines.append(CODEX_END_TAG)
+
+    if cdx_added > 0:
+        prefix_clean = cleaned.rstrip()
+        new_toml = (prefix_clean + "\n\n" + "\n".join(cdx_lines) + "\n") if prefix_clean else ("\n".join(cdx_lines) + "\n")
+    else:
+        if delete_if_empty_project_file and not cleaned.strip():
+            if codex_cfg.is_file():
+                codex_cfg.unlink(missing_ok=True)
+                return True, 0
+            return False, 0
+        new_toml = (cleaned.rstrip() + "\n") if cleaned.strip() else ""
+
+    if new_toml.strip():
+        tomllib.loads(new_toml)
+
+    if new_toml != orig_toml:
+        if codex_cfg.is_file():
+            _ensure_immutable_orig_backup(codex_cfg)
+            shutil.copyfile(codex_cfg, codex_cfg.with_suffix(".toml.bak"))
+        _atomic_write_text(codex_cfg, new_toml)
+        return True, cdx_added
+    return False, cdx_added
+
+
+def _is_tool_project_scoped(t: ToolSpec) -> bool:
+    return bool(getattr(t, "scope_selectable", True) and str(getattr(t, "project_scope", "GLOBAL") or "GLOBAL") != "GLOBAL")
+
+
 def _sync_mcp_json_clients_impl(
     tools: list[ToolSpec],
     vault: WindowsDpapiVault,
@@ -1025,12 +1732,15 @@ def _sync_mcp_json_clients_impl(
     lang: str = "en",
     runtime_active: bool = True,
     extra_managed_keys: set[str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> list[str]:
-    """Write global and project-scoped MCP client configs with .bak backups."""
+    """Write global and project-scoped MCP client configs (AGY, CDX, CLD, CUR) with .orig.bak & .bak backups."""
     is_tr = lang == "tr"
     unchanged_word = "değişmedi" if is_tr else "unchanged"
     projects_map = projects_map or {}
-    home = pathlib.Path.home()
+    home = home_dir or pathlib.Path.home()
+    data_dir = vault.vault_file.resolve().parent
+    ledger = _load_managed_ledger(data_dir)
     installed_clients = detect_installed_ai_clients(home)
     client_paths = {
         "AGY": home / ".gemini" / "config" / "mcp_config.json",
@@ -1039,26 +1749,44 @@ def _sync_mcp_json_clients_impl(
     }
     messages: list[str] = []
     write_bridge_specs_manifest(tools, vault, runtime_active=runtime_active)
-    # Only touch keys of tools actually added to the user's AIconomy workspace (never wipe user's unrelated MCPs!)
+
     ws_tools = [t for t in tools if getattr(t, "in_workspace", True)]
     managed_keys = {t.mcp_server_key for t in ws_tools if t.mcp_server_key}
+    tools_by_key: dict[str, ToolSpec] = {t.mcp_server_key: t for t in ws_tools if t.mcp_server_key}
     if any(t.id == "unity_mcp" for t in ws_tools):
+        managed_keys.add("unity-mcp")
         managed_keys.add("unityMCP")
-    if extra_managed_keys:
-        managed_keys.update(k for k in extra_managed_keys if k)
+        u_spec = next((t for t in ws_tools if t.id == "unity_mcp"), None)
+        if u_spec is not None:
+            tools_by_key["unity-mcp"] = u_spec
+            tools_by_key["unityMCP"] = u_spec
+    force_keys = {k for k in (extra_managed_keys or set()) if k}
+    if force_keys:
+        managed_keys.update(force_keys)
 
+    # 1. Global JSON configs (AGY, CLD, CUR) — strictly exclude project-scoped and unchecked-client tools
     for code, cfg_path in client_paths.items():
         wanted: dict[str, dict[str, Any]] = {}
+        client_force_rem = set(force_keys)
         if runtime_active:
-            for t in tools:
-                if not t.mcp_server_key or not (getattr(t, "in_workspace", True) and t.enabled and t.clients.get(code, False)):
+            for t in ws_tools:
+                if not t.mcp_server_key:
                     continue
-                if code in ("CLD", "CUR") and t.scope_selectable and t.project_scope != "GLOBAL":
+                if t.enabled and (not t.clients.get(code, False) or _is_tool_project_scoped(t)):
+                    # Active tool explicitly routed away from this client/global scope -> enforce removal
+                    client_force_rem.add(t.mcp_server_key)
+                    if t.id == "unity_mcp":
+                        client_force_rem.add("unity-mcp")
+                        client_force_rem.add("unityMCP")
+                    continue
+                if not (t.enabled and t.clients.get(code, False)):
+                    continue
+                if _is_tool_project_scoped(t):
                     continue
                 entry = _build_mcp_entry(t, vault)
                 if entry:
                     wanted[t.mcp_server_key] = entry
-        allow_create = bool(runtime_active and wanted and (code == "AGY" or code in installed_clients))
+        allow_create = bool(runtime_active and wanted and code in installed_clients)
         try:
             written, err = _rewrite_mcp_json(
                 cfg_path,
@@ -1066,6 +1794,9 @@ def _sync_mcp_json_clients_impl(
                 wanted,
                 create_if_missing=allow_create,
                 lang=lang,
+                ledger=ledger,
+                force_remove_keys=client_force_rem,
+                tools_by_key=tools_by_key,
             )
         except Exception as exc:
             written, err = False, (f"yazma hatası ({exc})" if is_tr else f"write error ({exc})")
@@ -1074,6 +1805,7 @@ def _sync_mcp_json_clients_impl(
         elif cfg_path.is_file():
             messages.append(f"{code} Global ({len(wanted)} MCP{'' if written else f', {unchanged_word}'})")
 
+    # 2. Project-scoped configs (AGY .agents/plugins, CDX .codex/config.toml, CLD .mcp.json, CUR .cursor/mcp.json)
     for proj_name, proj_dir_str in projects_map.items():
         proj_dir = pathlib.Path(proj_dir_str)
         if not proj_dir.is_dir():
@@ -1081,16 +1813,46 @@ def _sync_mcp_json_clients_impl(
         scoped_tools = (
             [
                 t
-                for t in tools
-                if t.mcp_server_key
-                and getattr(t, "in_workspace", True)
-                and t.enabled
-                and t.scope_selectable
-                and t.project_scope == proj_name
+                for t in ws_tools
+                if t.mcp_server_key and t.enabled and _is_tool_project_scoped(t) and t.project_scope == proj_name
             ]
             if runtime_active
             else []
         )
+
+        # AGY project-scoped plugin bundle
+        p_agy_wanted: dict[str, dict[str, Any]] = {}
+        for t in scoped_tools:
+            if t.clients.get("AGY", False):
+                entry = _build_mcp_entry(t, vault)
+                if entry:
+                    p_agy_wanted[t.mcp_server_key] = entry
+        try:
+            if _sync_agy_scoped_mcp_plugin(proj_dir, p_agy_wanted):
+                messages.append(f"{proj_name}/AGY ({len(p_agy_wanted)} MCP)")
+        except Exception as exc:
+            messages.append(f"{proj_name}/AGY: {exc}")
+
+        # CDX project-scoped .codex/config.toml
+        p_codex_cfg = proj_dir / ".codex" / "config.toml"
+        try:
+            cdx_p_written, cdx_p_cnt = _sync_codex_toml_file(
+                p_codex_cfg,
+                scoped_tools,
+                ws_tools,
+                vault,
+                runtime_active=runtime_active,
+                allow_create=bool(runtime_active and ("CDX" in installed_clients or any(t.clients.get("CDX", False) for t in scoped_tools))),
+                ledger=ledger,
+                force_remove_keys=force_keys,
+                delete_if_empty_project_file=True,
+            )
+            if cdx_p_written:
+                messages.append(f"{proj_name}/.codex/config.toml ({cdx_p_cnt} MCP)")
+        except Exception as exc:
+            messages.append(f"{proj_name}/.codex/config.toml: {exc}")
+
+        # CLD & CUR project-scoped JSON configs
         for target_code, rel_cfg in [("CLD", ".mcp.json"), ("CUR", ".cursor/mcp.json")]:
             p_wanted: dict[str, dict[str, Any]] = {}
             for t in scoped_tools:
@@ -1100,7 +1862,15 @@ def _sync_mcp_json_clients_impl(
                         p_wanted[t.mcp_server_key] = entry
             p_cfg = proj_dir / rel_cfg
             try:
-                written, err = _rewrite_mcp_json(p_cfg, managed_keys, p_wanted, create_if_missing=runtime_active, lang=lang)
+                written, err = _rewrite_mcp_json(
+                    p_cfg,
+                    managed_keys,
+                    p_wanted,
+                    create_if_missing=bool(runtime_active and p_wanted),
+                    lang=lang,
+                    ledger=ledger,
+                    force_remove_keys=force_keys,
+                )
             except Exception as exc:
                 written, err = False, (f"yazma hatası ({exc})" if is_tr else f"write error ({exc})")
             if err:
@@ -1108,212 +1878,34 @@ def _sync_mcp_json_clients_impl(
             elif written:
                 messages.append(f"{proj_name}/{rel_cfg} ({len(p_wanted)} MCP)")
 
+    # 3. Global Codex config (~/.codex/config.toml) — strictly global tools only
     codex_cfg = home / ".codex" / "config.toml"
-    has_cdx_wanted = bool(
-        runtime_active
-        and any(
-            t.mcp_server_key and t.enabled and t.clients.get("CDX", False) and _build_mcp_entry(t, vault) is not None
-            for t in ws_tools
+    global_cdx_tools = [t for t in ws_tools if not _is_tool_project_scoped(t)]
+    cdx_force_rem = set(force_keys)
+    if runtime_active:
+        for t in ws_tools:
+            if t.mcp_server_key and t.enabled and (not t.clients.get("CDX", False) or _is_tool_project_scoped(t)):
+                cdx_force_rem.add(t.mcp_server_key)
+                if t.id == "unity_mcp":
+                    cdx_force_rem.add("unity-mcp")
+                    cdx_force_rem.add("unityMCP")
+    allow_global_cdx = bool(runtime_active and ("CDX" in installed_clients or codex_cfg.parent.is_dir()))
+    try:
+        cdx_written, cdx_cnt = _sync_codex_toml_file(
+            codex_cfg,
+            global_cdx_tools,
+            ws_tools,
+            vault,
+            runtime_active=runtime_active,
+            allow_create=allow_global_cdx,
+            ledger=ledger,
+            force_remove_keys=cdx_force_rem,
+            delete_if_empty_project_file=False,
         )
-    )
-    if codex_cfg.is_file() or (has_cdx_wanted and ("CDX" in installed_clients or codex_cfg.parent.is_dir())):
-        try:
-            orig_toml = codex_cfg.read_text(encoding="utf-8-sig") if codex_cfg.is_file() else ""
-            cleaned = _repair_glued_toml_headers(_strip_marked_codex_blocks(orig_toml))
-            # Verify base TOML is parseable before modifying anything (never corrupt an unreadable file)
-            base_parsed = tomllib.loads(cleaned) if cleaned.strip() else {}
+        if codex_cfg.is_file():
+            messages.append(f"CDX ({cdx_cnt} MCP{'' if cdx_written else f', {unchanged_word}'})")
+    except Exception as exc:
+        messages.append(f"CDX hatası ({exc})" if is_tr else f"CDX error ({exc})")
 
-            alias_map: dict[str, ToolSpec] = {}
-            for t in ws_tools:
-                if t.mcp_server_key:
-                    alias_map[t.mcp_server_key] = t
-                    if t.id == "unity_mcp":
-                        alias_map["unityMCP"] = t
-
-            def _replace_toml_args_assignment(body_text: str, args_toml_inner: str) -> str:
-                m_args = re.search(r"^[ \t]*args[ \t]*=[ \t]*\[", body_text, flags=re.MULTILINE)
-                if not m_args:
-                    return body_text
-                idx_scan = m_args.end() - 1  # points to '['
-                depth = 0
-                in_dq = False
-                in_sq = False
-                esc = False
-                end_idx = -1
-                while idx_scan < len(body_text):
-                    ch = body_text[idx_scan]
-                    if in_dq:
-                        if esc:
-                            esc = False
-                        elif ch == "\\":
-                            esc = True
-                        elif ch == '"':
-                            in_dq = False
-                    elif in_sq:
-                        if ch == "'":
-                            in_sq = False
-                    else:
-                        if ch == '"':
-                            in_dq = True
-                        elif ch == "'":
-                            in_sq = True
-                        elif ch == "#":
-                            nl = body_text.find("\n", idx_scan)
-                            if nl < 0:
-                                break
-                            idx_scan = nl
-                            continue
-                        elif ch == "[":
-                            depth += 1
-                        elif ch == "]":
-                            depth -= 1
-                            if depth == 0:
-                                end_idx = idx_scan + 1
-                                break
-                    idx_scan += 1
-                if end_idx < 0:
-                    return body_text
-                return body_text[: m_args.start()] + f"args = [{args_toml_inner}]" + body_text[end_idx:]
-
-            def _strip_codex_env_subtable(sec_name: str, text_in: str) -> str:
-                env_pat = re.compile(
-                    rf'^\[mcp_servers\.(?:"{re.escape(sec_name)}"|\'{re.escape(sec_name)}\'|{re.escape(sec_name)})\.env\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|\Z)',
-                    flags=re.MULTILINE,
-                )
-                while True:
-                    m_env = env_pat.search(text_in)
-                    if not m_env:
-                        break
-                    e_start = m_env.end()
-                    next_s = re.search(r"^\[", text_in[e_start:], flags=re.MULTILINE)
-                    e_end = e_start + next_s.start() if next_s else len(text_in)
-                    prefix = text_in[: m_env.start()].rstrip(" \t\r\n")
-                    suffix = text_in[e_end:].lstrip("\r\n")
-                    text_in = (prefix + "\n\n" + suffix) if (prefix and suffix) else (prefix + suffix)
-                return text_in
-
-            def _sync_existing_codex_section(
-                sec_name: str,
-                should_enable: bool,
-                desired_entry: dict[str, Any] | None,
-                text_in: str,
-            ) -> tuple[str, bool]:
-                hdr_pat = re.compile(
-                    rf'^\[mcp_servers\.(?:"{re.escape(sec_name)}"|\'{re.escape(sec_name)}\'|{re.escape(sec_name)})\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|\Z)',
-                    flags=re.MULTILINE,
-                )
-                m = hdr_pat.search(text_in)
-                if not m:
-                    return text_in, False
-                header_chunk = m.group(0)
-                start = m.end()
-                next_sec = re.search(r"^\[", text_in[start:], flags=re.MULTILINE)
-                end = start + next_sec.start() if next_sec else len(text_in)
-                body = text_in[start:end]
-                val_str = "true" if should_enable else "false"
-                if re.search(r"^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)", body, flags=re.MULTILINE):
-                    body = re.sub(
-                        r"^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)",
-                        f"enabled = {val_str}",
-                        body,
-                        count=1,
-                        flags=re.MULTILINE,
-                    )
-                else:
-                    body = f"enabled = {val_str}\n" + body.lstrip("\r\n")
-
-                if should_enable and desired_entry is not None:
-                    if "url" in desired_entry:
-                        url_toml = json.dumps(desired_entry["url"])
-                        if re.search(r"^[ \t]*url[ \t]*=", body, flags=re.MULTILINE):
-                            body = re.sub(
-                                r"^[ \t]*url[ \t]*=[^\r\n]*",
-                                lambda _m, u=url_toml: f"url = {u}",
-                                body,
-                                count=1,
-                                flags=re.MULTILINE,
-                            )
-                    elif "command" in desired_entry:
-                        cmd_toml = json.dumps(desired_entry["command"])
-                        args_toml = ", ".join(json.dumps(a) for a in desired_entry.get("args", []))
-                        if re.search(r"^[ \t]*command[ \t]*=", body, flags=re.MULTILINE):
-                            body = re.sub(
-                                r"^[ \t]*command[ \t]*=[^\r\n]*",
-                                lambda _m, c=cmd_toml: f"command = {c}",
-                                body,
-                                count=1,
-                                flags=re.MULTILINE,
-                            )
-                        body = _replace_toml_args_assignment(body, args_toml)
-
-                if not header_chunk.endswith("\n"):
-                    header_chunk = header_chunk + "\n"
-                updated_txt = text_in[: m.start()] + header_chunk + body + text_in[end:]
-                if desired_entry is None or not desired_entry.get("env"):
-                    updated_txt = _strip_codex_env_subtable(sec_name, updated_txt)
-                return updated_txt, True
-
-            handled_existing: set[str] = set()
-            for sec_key, t_obj in alias_map.items():
-                has_req_key = is_tool_credential_ready(t_obj, vault)
-                want_cdx = bool(
-                    runtime_active
-                    and getattr(t_obj, "in_workspace", True)
-                    and t_obj.enabled
-                    and t_obj.clients.get("CDX", False)
-                    and has_req_key
-                )
-                eff_entry = _build_mcp_entry(t_obj, vault) if want_cdx else None
-                cleaned, found_sec = _sync_existing_codex_section(sec_key, want_cdx, eff_entry, cleaned)
-                if found_sec:
-                    handled_existing.add(t_obj.id)
-
-            existing_codex_servers = set((base_parsed.get("mcp_servers") or {}).keys())
-            cdx_lines: list[str] = [CODEX_BEGIN_TAG]
-            cdx_added = 0
-            if runtime_active:
-                for t in ws_tools:
-                    if not t.mcp_server_key or not (t.enabled and t.clients.get("CDX", False)):
-                        continue
-                    entry = _build_mcp_entry(t, vault)
-                    if entry is None:
-                        continue
-                    if t.id in handled_existing or t.mcp_server_key in existing_codex_servers:
-                        cdx_added += 1
-                        continue
-                    safe_key = _format_toml_key(t.mcp_server_key)
-                    if "url" in entry:
-                        cdx_lines.append(f"[mcp_servers.{safe_key}]")
-                        cdx_lines.append(f"url = {json.dumps(entry['url'])}")
-                        cdx_added += 1
-                    else:
-                        args_toml = ", ".join(json.dumps(a) for a in entry.get("args", []))
-                        cdx_lines.append(f"[mcp_servers.{safe_key}]")
-                        cdx_lines.append(f"command = {json.dumps(entry['command'])}")
-                        cdx_lines.append(f"args = [{args_toml}]")
-                        env_dict = entry.get("env") or {}
-                        if env_dict:
-                            cdx_lines.append(f"[mcp_servers.{safe_key}.env]")
-                            for ek, ev in env_dict.items():
-                                cdx_lines.append(f"{_format_toml_key(ek)} = {json.dumps(ev)}")
-                        cdx_added += 1
-            cdx_lines.append(CODEX_END_TAG)
-            if cdx_added > 0:
-                new_toml = cleaned.rstrip() + "\n\n" + "\n".join(cdx_lines) + "\n"
-            else:
-                new_toml = cleaned.rstrip() + "\n"
-
-            # Mandatory TOML syntax gate: never write invalid config.toml that could break Codex/ChatGPT
-            tomllib.loads(new_toml)
-
-            if new_toml != orig_toml:
-                if codex_cfg.is_file():
-                    shutil.copyfile(codex_cfg, codex_cfg.with_suffix(".toml.bak"))
-                _atomic_write_text(codex_cfg, new_toml)
-                messages.append(f"CDX ({cdx_added} MCP)")
-            else:
-                messages.append(f"CDX ({cdx_added} MCP, {unchanged_word})")
-        except Exception as exc:
-            messages.append(f"CDX hatası ({exc})" if is_tr else f"CDX error ({exc})")
-
+    _save_managed_ledger(data_dir, ledger)
     return messages

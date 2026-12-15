@@ -106,8 +106,6 @@ def load_catalog_document(force_reload: bool = False, data_dir: pathlib.Path | N
 
     assets_dir = _bundled_assets_dir()
     bundled_doc = _read_verified_catalog(assets_dir / "catalog.json", assets_dir / "catalog.sha256")
-    if bundled_doc is None and (assets_dir / "catalog.json").is_file():
-        bundled_doc = json.loads((assets_dir / "catalog.json").read_text(encoding="utf-8"))
     if bundled_doc is None:
         bundled_doc = {"schema_version": 1, "catalog_revision": 0, "tools": [], "tr_text": {}}
 
@@ -252,7 +250,7 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
                 has_gear=bool(item.get("has_gear", bool(param_lbl or vk_name))),
                 gear_kind=str(item.get("gear_kind", "standard")),
                 port=item.get("port"),
-                health_url=str(item.get("health_url", "")),
+                health_url=str(item.get("health_url") or ""),
                 param_label=param_lbl,
                 param_value=pval,
                 param_help=str(item.get("param_help", "")),

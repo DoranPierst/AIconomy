@@ -167,6 +167,7 @@ class AddRepoDialog(QDialog):
             details=f"Added from GitHub ({info['repo_url']}).",
             when_to_use="",
             enabled=False,
+            clients=self.main_win._default_active_clients_map(),
             scope_selectable=True,
             project_scope="GLOBAL",
             has_gear=has_real_gear,

@@ -166,10 +166,13 @@ class ProfilesMixin:
         self.meta["first_run_dismissed"] = True
         self._refresh_first_run_banner()
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
         self._rebuild_profile_combo()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
 
         en_cnt = sum(1 for t in self.workspace_tools() if t.enabled)
         msg = tr(self.lang, "msg_profile_applied", name=title, n=en_cnt)
@@ -245,15 +248,27 @@ class ProfilesMixin:
         if not isinstance(pdata, dict):
             return
 
+        prev_srv_cfg = {
+            t.id: (t.port, t.param_value, t.mode_index, t.project_scope, tuple(o.enabled for o in t.options))
+            for t in self.tools
+            if t.id in ("serena", "unity_mcp")
+        }
         tools_snap = pdata.get("tools", {})
+        need_download: list[ToolSpec] = []
         if isinstance(tools_snap, dict):
             for t in self.tools:
                 saved = tools_snap.get(t.id)
                 if not isinstance(saved, dict):
                     t.enabled = False
                     continue
-                if saved.get("enabled") or saved.get("in_workspace"):
-                    t.in_workspace = True
+                wants_ws = bool(saved.get("enabled") or saved.get("in_workspace"))
+                if wants_ws and not getattr(t, "in_workspace", True):
+                    if not getattr(t, "installed", False) and self.sync_live_environment:
+                        if saved.get("enabled"):
+                            need_download.append(t)
+                    else:
+                        t.installed = True
+                        t.in_workspace = True
                 if "enabled" in saved:
                     t.enabled = bool(saved["enabled"]) and bool(getattr(t, "in_workspace", True))
                 if saved.get("auth_mode") in ("key", "oauth"):
@@ -271,7 +286,7 @@ class ProfilesMixin:
                     t.param_value = str(saved["param_value"])
                     if self.store._migrate_tool_secret_in_ram(t, self.vault):
                         saved["param_value"] = ""
-                    if t.id in ("serena", "unity_mcp", "blender_mcp") and t.param_value.isdigit():
+                    if t.port and t.param_value.isdigit():
                         p_int = int(t.param_value)
                         if 1 <= p_int <= 65535:
                             t.port = p_int
@@ -302,19 +317,32 @@ class ProfilesMixin:
         self.meta["first_run_dismissed"] = True
         self._refresh_first_run_banner()
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
         self._rebuild_profile_combo()
+        self._apply_runtime_button_visuals()
+        self._rebuild_tray_menu()
 
         en_cnt = sum(1 for t in self.workspace_tools() if t.enabled)
         msg = tr(self.lang, "msg_profile_applied", name=name, n=en_cnt)
         self.logs.add("INFO", tr(self.lang, "log_src_profile"), msg)
         self._set_config_status(msg)
+        need_srv_restart = any(
+            t.enabled
+            and (t.port, t.param_value, t.mode_index, t.project_scope, tuple(o.enabled for o in t.options))
+            != prev_srv_cfg.get(t.id)
+            for t in self.tools
+            if t.id in ("serena", "unity_mcp")
+        )
         self._refresh_table()
         self._refresh_plugins_tab()
         self._refresh_logs_tab()
-        self._sync_live_environment_async(target_tools=list(self.tools))
+        self._sync_live_environment_async(target_tools=list(self.tools), restart_running=need_srv_restart)
+        if need_download:
+            self.tabs.setCurrentIndex(1)
+            self._run_library_install(need_download, enable_after=True)
 
     def open_profile_wizard(self) -> None:
         dlg = ProfileWizardDialog(self)
@@ -353,7 +381,7 @@ class ProfilesMixin:
                 continue
             t.enabled = t.id in enabled_tool_ids
             if t.enabled and not any(t.clients.values()):
-                t.clients["AGY"] = True
+                t.clients = self._default_active_clients_map()
             if not t.enabled:
                 t.health_state = "off"
                 t.last_ping = tr(self.lang, "st_disabled")
@@ -378,16 +406,19 @@ class ProfilesMixin:
 
         self.active_skills = set(blender_skills)
         presets = self._get_custom_presets()
+        saved_tools_pool = [
+            t for t in self.tools if getattr(t, "in_workspace", True) or t.id in enabled_tool_ids
+        ]
         presets[name] = {
             "name": name,
             "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "enabled_count": sum(1 for t in self.workspace_tools() if t.enabled),
+            "enabled_count": sum(1 for t in saved_tools_pool if t.id in enabled_tool_ids),
             "tags": list(selected_tags or []),
             "active_blender_skills": sorted(self.active_skills),
             "tools": {
                 t.id: {
                     "in_workspace": True,
-                    "enabled": bool(t.enabled),
+                    "enabled": bool(t.id in enabled_tool_ids),
                     "auth_mode": str(getattr(t, "auth_mode", "key")),
                     "clients": dict(t.clients),
                     "project_scope": t.project_scope,
@@ -395,17 +426,19 @@ class ProfilesMixin:
                     "param_value": t.param_value,
                     "options": {o.key: bool(o.enabled) for o in t.options},
                 }
-                for t in self.workspace_tools()
+                for t in saved_tools_pool
             },
         }
         self.meta["active_profile"] = f"custom:{name}"
         self.meta["first_run_dismissed"] = True
         self._refresh_first_run_banner()
         self._save_state()
+        self._rebuild_kind_filter_combo()
         self._rebuild_tag_filter_combo()
         self._rebuild_plugin_filter_combos()
         self._update_tab_titles()
         self._rebuild_profile_combo()
+        self._apply_runtime_button_visuals()
         self._rebuild_tray_menu()
 
         en_cnt = sum(1 for t in self.workspace_tools() if t.enabled)

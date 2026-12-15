@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
 from ...catalog import ToolSpec, localized_tool_text, tag_label, tool_kind_label
 from ...i18n import tr
 from ...oauth import get_oauth_spec, supports_oauth
+from ...tokens import schema_cache_key
 from ..theme import tag_pill_qss
 
 if TYPE_CHECKING:
@@ -96,7 +97,12 @@ class ToolInfoDialog(QDialog):
         if tool.id == "blender_skills":
             tok_info = tr(lang, "info_tok_skills")
         else:
-            tok_info = tr(lang, "info_tok_std", tok=tool.schema_tokens)
+            tok_cache = parent.meta.get("schema_token_cache") if isinstance(parent.meta, dict) else None
+            meas_tok = tok_cache.get(schema_cache_key(tool)) if isinstance(tok_cache, dict) else None
+            if isinstance(meas_tok, int) and meas_tok > 0:
+                tok_info = tr(lang, "info_tok_measured", tok=meas_tok)
+            else:
+                tok_info = tr(lang, "info_tok_std", tok=tool.schema_tokens)
 
         if tool.vault_key_name and tool.vault_key_required:
             key_info = tr(lang, "info_key_req", key=tool.vault_key_name)

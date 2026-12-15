@@ -37,6 +37,7 @@ from ...catalog import (
 )
 from ...i18n import tr
 from ...oauth import supports_oauth
+from ...plugins import is_manual_local_tool
 from ...tokens import CONTEXT_WINDOW_TOKENS, compute_token_breakdown, fmt_tokens
 from ..theme import app_chip_qss, tag_pill_qss, wizard_chip_qss
 
@@ -166,6 +167,8 @@ class ProfileWizardDialog(QDialog):
         uninst_cnt = sum(1 for t in self.all_tools if not getattr(t, "in_workspace", True))
         self.include_lib_cb = QCheckBox(tr(self.lang, "wiz_include_lib_cb", n=uninst_cnt))
         self.include_lib_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        if not self.workspace_tools and uninst_cnt > 0:
+            self.include_lib_cb.setChecked(True)
         self.include_lib_cb.toggled.connect(self._on_include_lib_toggled)
         mid_hdr.addWidget(self.include_lib_cb)
 
@@ -216,6 +219,7 @@ class ProfileWizardDialog(QDialog):
         bot.addWidget(self.btn_save)
         root.addLayout(bot)
 
+        self._refresh_general_chip_labels()
         self._rebuild_app_specific_rows()
         self._rebuild_tools_list()
 
@@ -380,6 +384,8 @@ class ProfileWizardDialog(QDialog):
         return set(self.main_win.active_skills)
 
     def _is_auto_selectable(self, t: ToolSpec) -> bool:
+        if is_manual_local_tool(t) and not getattr(t, "installed", False):
+            return False
         if not any(t.clients.values()):
             return False
         if t.vault_key_required and t.vault_key_name and t.vault_key_name in self.missing_keys:
@@ -579,7 +585,8 @@ class ProfileWizardDialog(QDialog):
 
                 is_inst = bool(getattr(t, "installed", getattr(t, "in_workspace", True)))
                 if not is_inst:
-                    lib_pill = QLabel(tr(self.lang, "wiz_lib_badge"))
+                    badge_key = "wiz_manual_badge" if is_manual_local_tool(t) else "wiz_lib_badge"
+                    lib_pill = QLabel(tr(self.lang, badge_key))
                     lib_pill.setStyleSheet(
                         "background-color: #fffbeb; color: #b45309; border: 1px solid #fde68a; border-radius: 4px; padding: 1px 6px; font-size: 9.5px; font-weight: 700;"
                         if is_light

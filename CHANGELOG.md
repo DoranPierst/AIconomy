@@ -2,6 +2,26 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.0] - 2026-12-15
+
+Major dynamic architecture, zero-to-ready setup, TRELLIS GPU tier installer, and Unity/stdio reliability release (100% EN & TR).
+
+### Zero-to-Ready Onboarding & Dynamic Setup Center
+- **Clean Fresh Install & Startup Splash Screen:** All 100 catalog tools now start uninstalled (`in_workspace=False, installed=False`) on brand-new machines with a clean empty-workspace guide and live progress splash screen (existing user `aiconomy-state.json` preserved).
+- **Dynamic Setup & Readiness Center (`SetupWizardDialog`):** Adapts automatically to detected AI coding editors (opt-in `winget` installers for `Antigravity`, `Codex`, `Claude Code`, and `Cursor`), required runtimes (`uv`, `Node.js`, `Git` filtered strictly by workspace plugins), and engine bridges (`Unity`, `Blender`, `RenderDoc`, `TRELLIS`). **Auto-Fix Missing** never installs optional desktop applications and visibly disables when all requirements are satisfied.
+
+### TRELLIS Automatic GGUF Tier Installer & Live GPU VRAM Awareness
+- **Resumable SHA-256 Verified GGUF Installer:** Native `pwilkin/trellis.cpp` + `ilintar/trellis2-gguf` installer supporting **Q4 (8GB+)**, **Q8 (12–16GB+)**, and **F16 (24GB+)** quantization tiers across **CUDA / CUDA 12 / Vulkan / ROCm** with HTTP Range resume, zip-slip protection, and automatic detection of pre-existing installs.
+- **Dynamic GPU VRAM Warnings:** Resolution warnings (`512px`, `1024px`, `1536px`) evaluate the machine's actual detected VRAM rather than static assumptions; TRELLIS tray/footer VRAM controls stay hidden whenever TRELLIS is off or absent.
+
+### Unity MCP, Blender & `stdio` Reliability Fixes
+- **Canonical `unityMCP` Registration & Live Session Verification:** Switched `unity_mcp` to canonical key `"unityMCP"` (cleaning legacy `"unity-mcp"` automatically), fixed Unity EditorPrefs `Auto-Start on Load` + `HttpUrl` Registry wiring, bypassed Windows WinINet proxy on `127.0.0.1` probes via direct `http.client.HTTPConnection`, and guarded against launching bare `Unity.exe` without a valid project.
+- **Automatic Corrupt `_npx` Cache Pruning & 30s Cold-Start Handshake:** Added `_prune_corrupt_npx_cache_dirs()` before `npx` diagnostics and raised package-runner (`npx`/`uvx`) stdio handshake timeout to `30s`, eliminating mid-extract `_npx` cache corruption and cold-start timeouts (e.g. `glTF-Transform MCP`).
+
+### Fully Dynamic UI, Ports, Reports & Auto-Heal
+- **Zero Static Assumptions Across UI & Core:** Client columns, newly added tool bindings, Diagnostics targets, Token Breakdown cards, Settings backup paths, and config sync summaries dynamically reflect installed/active AI editors. Kind filter, scope port labels (`Blender (:{port})`, `Local GPU (:{port})`), Diagnostics port-release bar, Settings toggles, DCC watcher, tray menu, `stop_all_managed_services`, `kill_zombie_port_process`, and Auto-Heal all resolve configured tool ports and active state dynamically.
+- **Accurate Live Diagnostics Reports:** `Copy report` in Diagnostics now copies the exact live E2E table results (plus failed `stderr` details) rather than unrelated workspace tools, and omits GPU VRAM when no GPU tool is active.
+
 ## [1.6.0] - 2026-11-19
 
 Major security hardening, keyless Browser OAuth, live protocol measurement, and modular architecture release across all 5 engineering phases.

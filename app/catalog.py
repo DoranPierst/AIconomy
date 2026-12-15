@@ -300,6 +300,14 @@ def tool_kind_label(kind: str, lang: str = "en") -> str:
 
 
 def _detect_local_unity_project() -> pathlib.Path | None:
+    try:
+        from .environment import discover_unity_hub_projects
+
+        hub_projs = discover_unity_hub_projects()
+        if hub_projs:
+            return hub_projs[0]
+    except Exception:
+        pass
     for base_dir in [
         pathlib.Path.home() / "Desktop",
         pathlib.Path.home() / "Documents",
@@ -522,7 +530,7 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             param_value="8080",
             param_help="Local HTTP port matching the MCP for Unity window inside Unity Editor (default: 8080).",
             install_cmd="uv tool install --python 3.12 mcpforunityserver",
-            mcp_server_key="unity-mcp",
+            mcp_server_key="unityMCP",
             tags=["unity:automation", "free_local"],
         ),
         ToolSpec(
@@ -576,7 +584,7 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             id="blender_mcp",
             name="Blender MCP",
             category="game_3d",
-            kind="http",
+            kind="stdio",
             version="v2.0.0",
             repo_url="https://github.com/ahujasid/blender-mcp",
             schema_tokens=2800,
@@ -603,22 +611,24 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             name="TRELLIS (local GPU)",
             category="game_3d",
             kind="cli",
-            version="v1.1.0",
-            repo_url="https://github.com/microsoft/TRELLIS",
+            version="v0.8.1",
+            repo_url="https://github.com/pwilkin/trellis.cpp",
             schema_tokens=1100,
-            summary="Generates 3D .glb meshes locally on your NVIDIA GPU from images or text with zero cloud cost.",
-            details="Runs Microsoft TRELLIS locally on GPU. Because model weights use significant VRAM, use Free VRAM in the status bar when you finish generating assets.",
-            when_to_use="Enable when generating local 3D meshes; disable and free VRAM when running heavy game engines.",
+            summary="Local 3D .glb generator (trellis.cpp): supports 8GB (Q4), 12-16GB (Q8), and 24GB+ (F16) VRAM via CUDA or Vulkan.",
+            details="Native GGML/C++ port of Microsoft TRELLIS.2 — requires zero Python or CUDA Toolkit setup. Download from the Plugins library by picking your GPU VRAM tier: Q4 (~6.1 GB, 8 GB+ VRAM), Q8 (~9.3 GB, 12–16 GB+ VRAM), or F16 (~15.3 GB, 24 GB+ VRAM). Because weights are large (6–16 GB), initial setup takes several minutes and is fully resumable with SHA-256 verification.",
+            when_to_use="Enable when generating local 3D meshes from images; disable and free VRAM when running heavy game engines.",
             enabled=False,
             clients={"AGY": True, "CDX": True, "CLD": False, "CUR": False},
             scope_selectable=False,
             fixed_location_label="fixed_local_gpu",
+            modes=["512px Resolution (Fast / Low VRAM)", "1024px Resolution (Balanced / 16 GB)", "1536px Resolution (Ultra / 24 GB+ only)"],
+            mode_index=1,
             has_gear=True,
             port=8790,
             health_url="http://127.0.0.1:8790/health",
             param_label="TRELLIS Install Folder",
             param_value=t_dir,
-            param_help="Local installation directory containing TRELLIS runtime and model weights.",
+            param_help="Local installation directory containing TRELLIS runtime and GGUF model weights (Q4 8GB+ / Q8 12-16GB+ / F16 24GB+).",
             tags=["modeling_3d", "free_local"],
         ),
         ToolSpec(
@@ -626,7 +636,7 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             name="glTF-Transform MCP",
             category="game_3d",
             kind="stdio",
-            version="v4.0.2",
+            version="v0.0.1-beta.6",
             repo_url="https://github.com/GeoLibra/3d-asset-processing-mcp",
             schema_tokens=2100,
             summary="Optimizes .glb/.gltf 3D models (decimation, vertex welding, texture resize) without opening Blender.",
@@ -637,10 +647,10 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             scope_selectable=True,
             project_scope="GLOBAL",
             has_gear=False,
-            install_cmd="npm install -g @gltf-transform/cli",
+            install_cmd="npx -y 3d-asset-processing-mcp@0.0.1-beta.6",
             mcp_server_key="3d-asset-processing",
             mcp_command="npx",
-            mcp_args=["-y", "3d-asset-processing-mcp"],
+            mcp_args=["-y", "3d-asset-processing-mcp@0.0.1-beta.6"],
             tags=["modeling_3d", "free_local"],
         ),
         ToolSpec(
@@ -761,6 +771,11 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
     ]
     from .oauth import supports_oauth
 
+    # Fresh installs start completely clean: zero pre-installed tools in the workspace.
+    for t in starter_tools:
+        t.in_workspace = False
+        t.installed = False
+
     all_tools = starter_tools + build_library_catalog(data_dir=data_dir)
     for t in all_tools:
         if supports_oauth(t.id):
@@ -837,11 +852,12 @@ _TR_TOOL_TEXT: dict[str, dict[str, Any]] = {
         "param_help": "Blender içindeki BlenderMCP eklentisinin dinlediği yerel TCP portu (varsayılan: 9876; değiştirildiğinde BLENDER_PORT ile iletilir).",
     },
     "trellis": {
-        "summary": "Kendi NVIDIA ekran kartınızla (GPU) görsel veya metinden ücretsiz yerel 3D (.glb) model üretir.",
-        "details": "Microsoft TRELLIS modelini yerelde çalıştırır. Model ağırlıkları yüksek VRAM kullandığı için işiniz bittiğinde alt çubuktaki VRAM Boşalt butonunu kullanabilirsiniz.",
-        "when_to_use": "Yerel GPU ile 3D model üretirken açın; ağır oyun motorları çalışırken kapatıp VRAM boşaltın.",
+        "summary": "Yerel 3D (.glb) üretici (trellis.cpp): CUDA veya Vulkan ile 8GB (Q4), 12-16GB (Q8) ve 24GB+ (F16) VRAM seçenekleri.",
+        "details": "Microsoft TRELLIS.2'nin yerel C++/GGML motorudur; Python veya CUDA Toolkit kurulumu gerektirmez. Kütüphaneden ekran kartı VRAM'inize uygun paketi seçip otomatik kurabilirsiniz: Q4 (~6.1 GB, 8 GB+ VRAM), Q8 (~9.3 GB, 12-16 GB+ VRAM) veya F16 (~15.3 GB, 24 GB+ VRAM). Dosyalar büyük (6-16 GB) olduğu için kurulum uzun sürebilir; indirme kaldığı yerden devam eder ve SHA-256 ile doğrulanır.",
+        "when_to_use": "Yerel GPU ile görselden 3D model üretirken açın; ağır oyun motorları çalışırken kapatıp VRAM boşaltın.",
+        "modes": ["512px Çözünürlük (Hızlı / Düşük VRAM)", "1024px Çözünürlük (Dengeli / 16 GB)", "1536px Çözünürlük (Ultra / 24 GB+ gerekir)"],
         "param_label": "TRELLIS Kurulum Klasörü",
-        "param_help": "Yerel TRELLIS çalışma zamanı ve model ağırlıklarının bulunduğu klasör.",
+        "param_help": "Yerel TRELLIS çalışma zamanı ve GGUF model ağırlıklarının bulunduğu klasör (Q4 8GB+ / Q8 12-16GB+ / F16 24GB+).",
     },
     "gltf_transform": {
         "summary": ".glb/.gltf 3D modellerini Blender açmadan oyun bütçesine göre optimize eder (poligon ve doku küçültme).",
@@ -1022,14 +1038,14 @@ PROFILES: dict[str, dict[str, Any]] = {
     "unity_shader": {
         "title_key": "prof_unity_shader_title",
         "desc_key": "prof_unity_shader_desc",
-        "enable": {"unity_mcp", "unity_pipeline", "renderdoc_mcp", "serena", "context7", "caveman"},
-        "tags": ["unity:automation", "unity:testing_qa", "unity:coding_lsp", "unity:shader_gpu", "shader_gpu"],
+        "enable": {"unity_mcp", "renderdoc_mcp", "serena", "context7", "caveman"},
+        "tags": ["unity:automation", "unity:coding_lsp", "unity:shader_gpu", "shader_gpu"],
     },
     "modeling_3d": {
         "title_key": "prof_modeling_3d_title",
         "desc_key": "prof_modeling_3d_desc",
-        "enable": {"blender_mcp", "blender_skills", "trellis", "gltf_transform", "elevenlabs_mcp", "caveman"},
-        "tags": ["blender:modeling_3d", "blender:style_3d", "modeling_3d", "audio_sfx"],
+        "enable": {"blender_mcp", "blender_skills", "gltf_transform", "caveman"},
+        "tags": ["blender:modeling_3d", "blender:style_3d", "modeling_3d"],
     },
     "web_security": {
         "title_key": "prof_web_security_title",

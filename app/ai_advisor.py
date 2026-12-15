@@ -5,7 +5,7 @@ import platform
 from typing import Iterable
 
 from .catalog import ToolSpec, localized_tool_modes, tool_kind_label
-from .security import redact_secrets
+from .security import redact_secrets, turkish_casefold
 
 
 def build_logs_ai_prompt(
@@ -18,16 +18,20 @@ def build_logs_ai_prompt(
 ) -> str:
     """Combine selected logs, affected tool versions, and system metadata into an AI troubleshooting prompt."""
     is_tr = lang == "tr"
-    by_name = {t.name.lower(): t for t in all_tools}
+    by_name = {turkish_casefold(t.name): t for t in all_tools if t.name.strip()}
     affected_tools: list[ToolSpec] = []
     seen_ids: set[str] = set()
 
     for entry in selected_logs:
-        t_nm = str(entry.get("tool", "")).strip().lower()
+        t_nm = turkish_casefold(str(entry.get("tool", "")).strip())
+        if not t_nm:
+            continue
         matched_t = by_name.get(t_nm)
         if matched_t is None:
             for cand in all_tools:
-                if cand.name.lower() in t_nm or t_nm in cand.name.lower():
+                cand_nm = turkish_casefold(cand.name.strip())
+                hint_nm = turkish_casefold((cand.ai_question_hint or "").strip())
+                if (cand_nm and (cand_nm in t_nm or t_nm in cand_nm)) or (hint_nm and hint_nm in t_nm):
                     matched_t = cand
                     break
         if matched_t is not None and matched_t.id not in seen_ids:
@@ -81,13 +85,25 @@ def build_logs_ai_prompt(
                 if t.live_location_detail:
                     lines.append(f"  - Location: {t.live_location_detail}")
 
-    lines.extend(["", "=== 2. TÜM ARAÇLAR ===" if is_tr else "=== 2. ALL TOOLS ==="])
-    ws_only = [t for t in all_tools if getattr(t, "in_workspace", True)] or list(all_tools)
-    compact_tools = [
-        f"{t.name} (v{t.version.lstrip('vV')}, {('AÇIK' if t.enabled else 'KAPALI') if is_tr else ('ON' if t.enabled else 'OFF')}{f', :{t.port}' if t.port else ''})"
-        for t in ws_only
-    ]
-    lines.append(", ".join(compact_tools))
+    ws_only = [t for t in all_tools if getattr(t, "in_workspace", True)]
+    enabled_ws = [t for t in ws_only if t.enabled]
+    display_ws = enabled_ws if enabled_ws else ws_only
+    hdr_sec2 = (
+        "=== 2. AKTİF ARAÇLAR ===" if (is_tr and enabled_ws) else (
+            "=== 2. PANELDEKİ ARAÇLAR ===" if is_tr else (
+                "=== 2. ACTIVE TOOLS ===" if enabled_ws else "=== 2. WORKSPACE TOOLS ==="
+            )
+        )
+    )
+    lines.extend(["", hdr_sec2])
+    if display_ws:
+        compact_tools = [
+            f"{t.name} (v{t.version.lstrip('vV')}, {('AÇIK' if t.enabled else 'KAPALI') if is_tr else ('ON' if t.enabled else 'OFF')}{f', :{t.port}' if t.port else ''})"
+            for t in display_ws
+        ]
+        lines.append(", ".join(compact_tools))
+    else:
+        lines.append("Panelde kurulu araç yok." if is_tr else "No workspace tools installed.")
 
     lines.extend(
         [

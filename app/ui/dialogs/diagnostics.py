@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import threading
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFrame,
@@ -21,9 +23,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ...catalog import AI_CLIENTS
+from ...catalog import AI_CLIENTS, normalize_tool_kind
 from ...diagnostics import inspect_client_config_file, test_tool_for_client_e2e
 from ...i18n import tr
+from ...processes import find_port_owner
 from ..workers import WorkerBridge, safe_emit
 
 if TYPE_CHECKING:
@@ -64,9 +67,7 @@ class DiagnosticsDialog(QDialog):
 
         self.client_cmb = QComboBox()
         self.client_cmb.setMinimumWidth(165)
-        self.client_cmb.addItem(tr(self.lang, "diag_target_all"), "ALL")
-        for code, full_name in AI_CLIENTS:
-            self.client_cmb.addItem(f"{full_name} ({code})", code)
+        self._populate_client_combo()
         self.client_cmb.currentIndexChanged.connect(lambda _idx: self.start_tests(force_dry_run=True, interrupt_running=True))
         top_actions.addWidget(self.client_cmb)
 
@@ -88,11 +89,11 @@ class DiagnosticsDialog(QDialog):
         top_actions.addStretch()
 
         btn_copy_en = QPushButton(tr(self.lang, "diag_btn_copy_enabled"))
-        btn_copy_en.clicked.connect(lambda: self.main_win.copy_tools_status_report(enabled_only=True))
+        btn_copy_en.clicked.connect(lambda: self.copy_diagnostics_report(enabled_only=True))
         top_actions.addWidget(btn_copy_en)
 
         btn_copy_all = QPushButton(tr(self.lang, "diag_btn_copy_all"))
-        btn_copy_all.clicked.connect(lambda: self.main_win.copy_tools_status_report(enabled_only=False))
+        btn_copy_all.clicked.connect(lambda: self.copy_diagnostics_report(enabled_only=False))
         top_actions.addWidget(btn_copy_all)
         lay.addLayout(top_actions)
 
@@ -128,19 +129,20 @@ class DiagnosticsDialog(QDialog):
         self.detail_box.setPlaceholderText(tr(self.lang, "diag_raw_ph"))
         lay.addWidget(self.detail_box)
 
-        # Stuck port release bar
-        port_card = QFrame()
-        port_card.setObjectName("card")
-        pl = QHBoxLayout(port_card)
-        pl.setContentsMargins(10, 7, 10, 7)
-        pl.setSpacing(6)
-        pl.addWidget(QLabel(tr(self.lang, "diag_ports_hdr")))
-        for port_num, name in ((8080, "Unity"), (9876, "Blender"), (9121, "Serena"), (8790, "TRELLIS")):
-            pb = QPushButton(tr(self.lang, "diag_port_btn", port=port_num, name=name))
-            pb.clicked.connect(lambda _=False, p=port_num: self.main_win._handle_kill_zombie_port(p, parent_widget=self))
-            pl.addWidget(pb)
-        pl.addStretch()
-        lay.addWidget(port_card)
+        # Dynamic stuck port release bar (only shows ports for enabled tools or currently live bound workspace ports)
+        self.port_card = QFrame()
+        self.port_card.setObjectName("card")
+        self.port_lay = QHBoxLayout(self.port_card)
+        self.port_lay.setContentsMargins(10, 7, 10, 7)
+        self.port_lay.setSpacing(6)
+        self.port_lay.addWidget(QLabel(tr(self.lang, "diag_ports_hdr")))
+        self.port_btns_lay = QHBoxLayout()
+        self.port_btns_lay.setSpacing(6)
+        self.port_lay.addLayout(self.port_btns_lay)
+        self.port_lay.addStretch()
+        self.port_card.hide()
+        lay.addWidget(self.port_card)
+        self._rebuild_port_bar()
 
         bot = QHBoxLayout()
         self.summary_lbl = QLabel(tr(self.lang, "status_ready"))
@@ -153,9 +155,118 @@ class DiagnosticsDialog(QDialog):
         lay.addLayout(bot)
 
         self._raw_details: list[str] = [""] * len(self.tools)
+        self._row_results: list[tuple[bool, int, str, str] | None] = [None] * len(self.tools)
         self._ok_count = 0
         self._fail_count = 0
         self.start_tests(force_dry_run=False)
+
+    def _populate_client_combo(self) -> None:
+        cur_data = self.client_cmb.currentData() if self.client_cmb.count() else "ALL"
+        inst = set(getattr(self.main_win, "installed_clients", set()) or set())
+        active_on_tools = {
+            c
+            for t in self.main_win.workspace_tools()
+            if t.enabled
+            for c, on in t.clients.items()
+            if on
+        }
+        relevant = inst | active_on_tools
+        if not relevant:
+            relevant = {c for c, _ in AI_CLIENTS}
+        self.client_cmb.blockSignals(True)
+        self.client_cmb.clear()
+        self.client_cmb.addItem(tr(self.lang, "diag_target_all"), "ALL")
+        for code, full_name in AI_CLIENTS:
+            if code in relevant:
+                self.client_cmb.addItem(f"{full_name} ({code})", code)
+        idx = self.client_cmb.findData(cur_data)
+        self.client_cmb.setCurrentIndex(max(0, idx))
+        self.client_cmb.blockSignals(False)
+
+    def _rebuild_port_bar(self) -> None:
+        while self.port_btns_lay.count():
+            item = self.port_btns_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        port_targets: list[tuple[int, str]] = []
+        seen_ports: set[int] = set()
+        short_port_names = {
+            "unity_mcp": "Unity",
+            "blender_mcp": "Blender",
+            "serena": "Serena",
+            "trellis": "TRELLIS",
+        }
+        for wt in self.main_win.workspace_tools():
+            if not wt.port:
+                continue
+            p_num = int(wt.port)
+            if p_num in seen_ports:
+                continue
+            is_enabled = bool(wt.enabled)
+            has_live_listener = False
+            if not is_enabled:
+                if getattr(self.main_win, "sync_live_environment", True):
+                    pid_owner, _ = find_port_owner(p_num)
+                    has_live_listener = bool(pid_owner)
+                if not has_live_listener:
+                    continue
+            seen_ports.add(p_num)
+            short_nm = short_port_names.get(wt.id, wt.name.split()[0])
+            port_targets.append((p_num, short_nm))
+
+        if not port_targets:
+            self.port_card.hide()
+            return
+
+        for port_num, name in port_targets:
+            pb = QPushButton(tr(self.lang, "diag_port_btn", port=port_num, name=name))
+            pb.clicked.connect(lambda _=False, p=port_num: self.main_win._handle_kill_zombie_port(p, parent_widget=self))
+            self.port_btns_lay.addWidget(pb)
+        self.port_card.show()
+
+    def copy_diagnostics_report(self, enabled_only: bool = True) -> None:
+        """Copy the actual live Diagnostics E2E test results (including failed stderr details) to clipboard."""
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        target_lbl = self.client_cmb.currentText()
+        lines = [
+            f"=== AIconomy Diagnostics Report ({now_str}) ===",
+            f"Target: {target_lbl} | Result: {self._ok_count} passed, {self._fail_count} failed ({len(self.tools)} tested)",
+        ]
+        if self.client_cfg_lbl.isVisible() and self.client_cfg_lbl.text().strip():
+            lines.append(f"Config: {self.client_cfg_lbl.text().strip()}")
+        lines.append("")
+        for idx, t in enumerate(self.tools):
+            res = self._row_results[idx] if idx < len(self._row_results) else None
+            ver_s = f"v{t.version.strip().lstrip('vV')}"
+            port_s = f" · :{t.port}" if t.port else ""
+            if res is not None:
+                ok, ms, msg, badge = res
+                tag = "PASS" if ok else ("FAIL" if badge == "fail" else badge.upper())
+                ms_s = f" ({ms}ms)" if ms >= 0 else ""
+                lines.append(f"{idx + 1}. [{tag}] {t.name} ({ver_s}{port_s}){ms_s} — {msg}")
+                raw = (self._raw_details[idx] or "").strip() if idx < len(self._raw_details) else ""
+                if not ok and raw:
+                    for raw_l in raw.splitlines()[:8]:
+                        lines.append(f"     {raw_l}")
+            else:
+                st_txt = self.tbl.item(idx, 1).text() if self.tbl.item(idx, 1) else "—"
+                det_txt = self.tbl.item(idx, 3).text() if self.tbl.item(idx, 3) else ""
+                lines.append(f"{idx + 1}. [{st_txt}] {t.name} ({ver_s}{port_s}) — {det_txt}")
+
+        if not enabled_only:
+            disabled_ws = [t for t in self.main_win.workspace_tools() if not t.enabled]
+            if disabled_ws:
+                lines.append("")
+                lines.append(f"Disabled workspace tools ({len(disabled_ws)}):")
+                for dt_tool in sorted(disabled_ws, key=lambda x: x.name.lower()):
+                    lines.append(f"  - [OFF] {dt_tool.name} (v{dt_tool.version.strip().lstrip('vV')})")
+
+        QApplication.clipboard().setText("\n".join(lines))
+        cnt = len(self.tools) if enabled_only else len(self.main_win.workspace_tools())
+        self.main_win.set_status(tr(self.lang, "msg_report_copied", n=cnt))
+        self.summary_lbl.setText(tr(self.lang, "msg_report_copied", n=cnt))
 
     def _selected_client_code(self) -> str:
         return str(self.client_cmb.currentData() or "ALL")
@@ -173,11 +284,11 @@ class DiagnosticsDialog(QDialog):
                     self.btn_start_now.setEnabled(True)
                     self.start_tests(force_dry_run=False)
                 elif self.main_win._runtime_state == "starting":
-                    QTimer.singleShot(350, _poll_ready)
+                    QTimer.singleShot(350, self, _poll_ready)
                 else:
                     self.btn_start_now.setEnabled(True)
 
-            QTimer.singleShot(350, _poll_ready)
+            QTimer.singleShot(350, self, _poll_ready)
         elif self.main_win._runtime_state == "running":
             self.start_tests(force_dry_run=False)
 
@@ -186,6 +297,8 @@ class DiagnosticsDialog(QDialog):
             return
         self._run_gen += 1
         cur_gen = self._run_gen
+        self._populate_client_combo()
+        self._rebuild_port_bar()
         self.tools = [copy.deepcopy(t) for t in self.main_win.tools if getattr(t, "in_workspace", True) and t.enabled]
         self.tbl.setRowCount(len(self.tools))
         self._running = True
@@ -193,6 +306,7 @@ class DiagnosticsDialog(QDialog):
         self._fail_count = 0
         self.btn_retest.setEnabled(False)
         self._raw_details = [""] * len(self.tools)
+        self._row_results = [None] * len(self.tools)
 
         is_rt_running = self.main_win._runtime_state == "running"
         target_client = self._selected_client_code()
@@ -277,7 +391,7 @@ class DiagnosticsDialog(QDialog):
                 if cur_gen != self._run_gen:
                     return
                 safe_emit(self._bridge.conn_test_row, cur_gen, idx, ok, ms, msg, raw, badge)
-                if ok and rt_active and client_snap == "ALL" and t.id in ("serena", "unity_mcp"):
+                if ok and rt_active and client_snap == "ALL" and normalize_tool_kind(t.kind) == "http" and t.port:
                     tok_val = measure_tool_schema_tokens(t, self.main_win.vault)
                     if isinstance(tok_val, int) and tok_val > 0:
                         measured[schema_cache_key(t)] = tok_val
@@ -309,6 +423,8 @@ class DiagnosticsDialog(QDialog):
         if gen != self._run_gen or row < 0 or row >= len(self.tools):
             return
         self._raw_details[row] = raw
+        if row < len(self._row_results):
+            self._row_results[row] = (ok, ms, msg, badge_state)
         if ok:
             self._ok_count += 1
         else:

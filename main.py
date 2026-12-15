@@ -33,16 +33,32 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow, create_app_icon
-from app.mcp_bridge import BRIDGE_EXE_NAME
+from app.mcp_bridge import BRIDGE_EXE_NAME, verify_bridge_binary_hash
 from app.mcp_config import build_effective_stdio_spec
+from app.oauth import OAUTH_TOOL_SPECS, get_tool_auth_mode
+from app.security import contains_embedded_secret, resolve_executable_no_cwd
 
 APP_USER_MODEL_ID = "DoranPierst.AIconomy.App"
 _SESSION_SUFFIX = (os.environ.get("USERNAME") or "user").replace(" ", "_")
 MUTEX_NAME = f"Local\\AIconomy.SingleInstance.{_SESSION_SUFFIX}"
-SERVER_NAME = f"AIconomy.SingleInstance.{_SESSION_SUFFIX}"
+SERVER_NAME = (os.environ.get("AICONOMY_PIPE_NAME") or "").strip() or f"AIconomy.SingleInstance.{_SESSION_SUFFIX}"
 LEGACY_MUTEX_NAME = "Local\\AIAracMerkeziPySide6Mutex"
 # Strictly pre-rename legacy binaries ONLY — never terminate a running modern AIconomy.exe!
 LEGACY_EXE_NAMES = ("ai-arac-merkezi.exe",)
+_TRUSTED_GUI_PATH = os.environ.get("PATH", "")
+
+
+def _win32_kernel32() -> ctypes.WinDLL:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetNamedPipeClientProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+    k32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+    return k32
 
 
 def _app_root_dir() -> pathlib.Path:
@@ -97,7 +113,7 @@ def _activate_running_instance() -> bool:
     sock.connectToServer(SERVER_NAME)
     if not sock.waitForConnected(1200):
         return False
-    sock.write(b"activate")
+    sock.write(b"activate\n")
     sock.flush()
     sock.waitForBytesWritten(500)
     sock.disconnectFromServer()
@@ -129,15 +145,16 @@ def _bring_to_front(win: MainWindow) -> None:
 
 
 def _is_trusted_bridge_peer(conn: QLocalSocket, data_dir: pathlib.Path) -> bool:
-    """Verify via Win32 kernel ``GetNamedPipeClientProcessId`` that the pipe caller is an official AIconomy bridge."""
+    """Verify via Win32 kernel ``GetNamedPipeClientProcessId`` and binary SHA-256 that the caller is authentic."""
     if os.name != "nt":
         return False
     try:
         desc = int(conn.socketDescriptor())
         if desc <= 0:
             return False
+        k32 = _win32_kernel32()
         client_pid = wintypes.ULONG(0)
-        ok = ctypes.windll.kernel32.GetNamedPipeClientProcessId(
+        ok = k32.GetNamedPipeClientProcessId(
             wintypes.HANDLE(desc),
             ctypes.byref(client_pid),
         )
@@ -153,15 +170,30 @@ def _is_trusted_bridge_peer(conn: QLocalSocket, data_dir: pathlib.Path) -> bool:
         bridge_exe = (data_dir / "bin" / BRIDGE_EXE_NAME).resolve()
 
         if peer_exe == bridge_exe:
-            return True
+            return verify_bridge_binary_hash(peer_exe, data_dir)
         if peer_exe == self_exe:
             if getattr(sys, "frozen", False):
                 return True
             cmdline = [str(x) for x in (peer.cmdline() or [])]
-            return "--mcp-exec" in cmdline
+            if "--mcp-exec" not in cmdline or len(cmdline) < 2:
+                return False
+            expected_script = pathlib.Path(__file__).resolve()
+            for arg in cmdline[1 : cmdline.index("--mcp-exec")]:
+                with contextlib.suppress(OSError):
+                    if pathlib.Path(arg).resolve() == expected_script:
+                        return True
+            return False
     except Exception:
         return False
     return False
+
+
+def _tool_requires_vault_unlock(t_obj: object) -> bool:
+    if get_tool_auth_mode(t_obj) == "oauth":  # type: ignore[arg-type]
+        return False
+    vk = str(getattr(t_obj, "vault_key_name", "") or "").strip()
+    pv = str(getattr(t_obj, "param_value", "") or "").strip()
+    return bool(vk or contains_embedded_secret(pv))
 
 
 def _authorize_bridge_tool_request(
@@ -171,7 +203,7 @@ def _authorize_bridge_tool_request(
     data_dir: pathlib.Path,
     require_dir_binding: bool,
 ) -> tuple[str, object | None]:
-    """Validate kernel peer identity, exact data_dir match, unlocked vault, running runtime, and enabled tool."""
+    """Validate kernel peer identity, exact data_dir match, running runtime, enabled tool, and vault lock."""
     if not _is_trusted_bridge_peer(conn, data_dir):
         return "DENIED", None
 
@@ -189,8 +221,6 @@ def _authorize_bridge_tool_request(
     else:
         req_tid = raw_payload.strip()
 
-    if win.vault.is_locked():
-        return "LOCKED", None
     if not (win.runtime_started and getattr(win, "_runtime_state", "") == "running"):
         return "DENIED", None
 
@@ -200,6 +230,8 @@ def _authorize_bridge_tool_request(
     )
     if t_obj is None:
         return "DENIED", None
+    if win.vault.is_locked() and _tool_requires_vault_unlock(t_obj):
+        return "LOCKED", None
     return "OK", t_obj
 
 
@@ -217,8 +249,8 @@ def handle_ipc_message(
     if clean == b"activate":
         return b"OK\n", True
 
-    # Never expose raw Master Passphrase PBKDF2 entropy over IPC!
-    if clean == b"request_entropy":
+    # Never expose raw Master Passphrase PBKDF2 entropy or raw standalone secrets over IPC!
+    if clean == b"request_entropy" or clean.startswith(b"resolve_secret:"):
         return b"DENIED\n", False
 
     if clean.startswith(b"resolve_launch:"):
@@ -226,33 +258,44 @@ def handle_ipc_message(
         status, t_obj = _authorize_bridge_tool_request(conn, raw_arg, win, data_dir, require_dir_binding=True)
         if status != "OK" or t_obj is None:
             return f"{status}\n".encode("ascii"), False
-        spec = build_effective_stdio_spec(t_obj, win.vault, wrap_windows_npx=False)  # type: ignore[arg-type]
+
+        tid = str(getattr(t_obj, "id", ""))
+        is_oauth = get_tool_auth_mode(t_obj) == "oauth"  # type: ignore[arg-type]
+        ospec = OAUTH_TOOL_SPECS.get(tid) if is_oauth else None
+        use_deferred_cli_oauth = bool(
+            is_oauth and ospec is not None and ospec.kind == "cli_login" and ospec.token_args
+        )
+
+        spec = build_effective_stdio_spec(
+            t_obj,  # type: ignore[arg-type]
+            win.vault,
+            wrap_windows_npx=False,
+            defer_cli_oauth=use_deferred_cli_oauth,
+        )
         if spec is None:
             return b"DENIED\n", False
         cmd, args, env = spec
-        launch_doc = {
+        resolved_cmd = resolve_executable_no_cwd(cmd, path_env=_TRUSTED_GUI_PATH)
+        launch_doc: dict[str, object] = {
             "name": getattr(t_obj, "name", ""),
-            "cmd": cmd,
+            "cmd": resolved_cmd,
             "args": args,
             "env": env,
             "vault_key": getattr(t_obj, "vault_key_name", ""),
         }
+        if use_deferred_cli_oauth and ospec is not None:
+            launch_doc.update(
+                {
+                    "oauth_mode": True,
+                    "oauth_cli_bin": resolve_executable_no_cwd(ospec.cli_binary, path_env=_TRUSTED_GUI_PATH),
+                    "oauth_token_args": list(ospec.token_args),
+                    "vault_required": bool(getattr(t_obj, "vault_key_required", False)),
+                    "secret_arg_flag": "",
+                    "secret_env_var": str(getattr(t_obj, "vault_key_name", "") or ""),
+                }
+            )
         b64 = base64.b64encode(json.dumps(launch_doc, ensure_ascii=False).encode("utf-8")).decode("ascii")
         return f"LAUNCH:{b64}\n".encode("ascii"), False
-
-    if clean.startswith(b"resolve_secret:"):
-        raw_arg = clean.split(b":", 1)[1].decode("ascii", errors="ignore").strip()
-        status, t_obj = _authorize_bridge_tool_request(conn, raw_arg, win, data_dir, require_dir_binding=False)
-        if status != "OK" or t_obj is None:
-            return f"{status}\n".encode("ascii"), False
-        vk = getattr(t_obj, "vault_key_name", "")
-        if not vk:
-            return b"DENIED\n", False
-        sec = win.vault.get_secret(vk)
-        if sec:
-            b64 = base64.b64encode(sec.encode("utf-8")).decode("ascii")
-            return f"SECRET:{b64}\n".encode("ascii"), False
-        return b"EMPTY\n", False
 
     return b"DENIED\n", False
 
@@ -269,15 +312,18 @@ def main() -> int:
     app.setApplicationName("AIconomy")
     app.setWindowIcon(create_app_icon())
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win32_kernel32()
     mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    last_err = ctypes.get_last_error()
+    if last_err == 183:  # ERROR_ALREADY_EXISTS
         if _activate_running_instance():
-            kernel32.CloseHandle(mutex)
+            if mutex:
+                kernel32.CloseHandle(mutex)
             return 0
         if _terminate_stale_instances() == 0:
-            # Another modern AIconomy instance owns the mutex; never force-kill it!
-            kernel32.CloseHandle(mutex)
+            # Another modern AIconomy instance owns the mutex; never force-kill it or steal its pipe!
+            if mutex:
+                kernel32.CloseHandle(mutex)
             return 0
     else:
         # Builds before 1.3.4 used a different mutex name and have no activation server.
@@ -292,7 +338,44 @@ def main() -> int:
     server.listen(SERVER_NAME)
 
     data_dir = resolve_data_dir(_app_root_dir())
-    win = MainWindow(data_dir=data_dir)
+
+    from app.i18n import tr
+    from app.ui.splash import StartupSplashScreen, read_startup_prefs
+
+    init_lang, init_theme = read_startup_prefs(data_dir)
+    splash = StartupSplashScreen(lang=init_lang, theme=init_theme)
+    splash.show()
+    splash.set_progress(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
+
+    startup_shown = False
+    win_holder: list[MainWindow] = []
+
+    def _reveal_main_window() -> None:
+        nonlocal startup_shown
+        if startup_shown or not win_holder:
+            return
+        startup_shown = True
+        w_obj = win_holder[0]
+        eff_l = getattr(w_obj, "lang", init_lang)
+        splash.set_progress(100, tr(eff_l, "splash_step_ready"), tr(eff_l, "splash_det_ready"))
+
+        def _finish_swap() -> None:
+            w_obj.show()
+            w_obj.raise_()
+            w_obj.activateWindow()
+            splash.close()
+            splash.deleteLater()
+
+        QTimer.singleShot(160, _finish_swap)
+
+    win = MainWindow(
+        data_dir=data_dir,
+        progress_cb=splash.set_progress,
+        on_startup_ready=_reveal_main_window,
+    )
+    win_holder.append(win)
+    # Safety cap: never stay on splash longer than 3.5s even if disk/process probes run slowly
+    QTimer.singleShot(3500, _reveal_main_window)
     active_conns: set[QLocalSocket] = set()
 
     def _on_new_connection() -> None:
@@ -301,40 +384,59 @@ def main() -> int:
             if conn is None:
                 continue
             active_conns.add(conn)
+            rx_buf = bytearray()
             handled = False
 
-            def _cleanup(c: QLocalSocket = conn) -> None:
-                active_conns.discard(c)
-                c.deleteLater()
-
-            def _process_ready(c: QLocalSocket = conn) -> None:
+            def _dispatch_frame(c: QLocalSocket = conn, buf: bytearray = rx_buf) -> None:
                 nonlocal handled
-                if handled:
-                    return
-                msg = bytes(c.readAll())
-                if not msg:
+                if handled or not buf:
                     return
                 handled = True
-                reply, should_activate = handle_ipc_message(msg, c, win, data_dir)
+                frame = bytes(buf).splitlines()[0] if b"\n" in buf else bytes(buf)
+                reply, should_activate = handle_ipc_message(frame, c, win, data_dir)
                 if reply is not None:
                     c.write(reply)
                     c.flush()
                     c.waitForBytesWritten(200)
                 c.disconnectFromServer()
                 if should_activate:
+                    if not startup_shown:
+                        _reveal_main_window()
                     _bring_to_front(win)
+
+            def _cleanup(c: QLocalSocket = conn, buf: bytearray = rx_buf) -> None:
+                if not handled and buf:
+                    _dispatch_frame(c, buf)
+                active_conns.discard(c)
+                c.deleteLater()
+
+            def _process_ready(c: QLocalSocket = conn, buf: bytearray = rx_buf) -> None:
+                if handled:
+                    return
+                chunk = bytes(c.readAll())
+                if not chunk:
+                    return
+                if len(buf) + len(chunk) > 16384:
+                    c.disconnectFromServer()
+                    return
+                buf.extend(chunk)
+                if b"\n" in buf:
+                    _dispatch_frame(c, buf)
+                else:
+                    # Compatibility fallback for legacy unframed callers that wait without sending '\n'
+                    QTimer.singleShot(60, c, lambda cc=c, bb=buf: _dispatch_frame(cc, bb) if cc in active_conns else None)
 
             conn.readyRead.connect(_process_ready)
             conn.disconnected.connect(_cleanup)
-            QTimer.singleShot(1500, lambda c=conn: c.disconnectFromServer() if c in active_conns else None)
+            QTimer.singleShot(1500, conn, lambda c=conn: c.disconnectFromServer() if c in active_conns else None)
             if conn.bytesAvailable() > 0:
                 _process_ready()
 
     server.newConnection.connect(_on_new_connection)
-    win.show()
     code = app.exec()
     server.close()
-    kernel32.CloseHandle(mutex)
+    if mutex:
+        kernel32.CloseHandle(mutex)
     return code
 
 

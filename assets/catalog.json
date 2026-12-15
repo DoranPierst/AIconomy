@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 161,
+  "catalog_revision": 162,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -198,8 +198,8 @@
       "name": "OpenAPI Schema MCP",
       "category": "coding_dev",
       "kind": "stdio",
-      "version": "v1.3.0",
-      "repo_url": "https://github.com/snaggle-ai/openapi-mcp-server",
+      "version": "v1.18.0",
+      "repo_url": "https://github.com/ivo-toby/mcp-openapi-server",
       "schema_tokens": 2100,
       "summary": "Turns any OpenAPI v3 / Swagger specification into live callable MCP tools.",
       "details": "Parses a local or remote OpenAPI JSON/YAML spec so coding agents can inspect endpoints, request schemas, and test REST calls accurately.",
@@ -227,12 +227,12 @@
       "vault_key_name": "",
       "vault_key_required": false,
       "vault_key_desc": "",
-      "install_cmd": "npx -y @snaggle-ai/openapi-mcp-server",
+      "install_cmd": "npx -y @ivotoby/openapi-mcp-server@1.18.0",
       "mcp_server_key": "openapi-schema",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "@snaggle-ai/openapi-mcp-server"
+        "@ivotoby/openapi-mcp-server@1.18.0"
       ],
       "tags": [
         "coding_lsp",
@@ -720,8 +720,8 @@
       "name": "Gitea & Forgejo MCP",
       "category": "git_vcs",
       "kind": "stdio",
-      "version": "v0.4.0",
-      "repo_url": "https://gitea.com/gitea/gitea-mcp",
+      "version": "v0.0.10",
+      "repo_url": "https://github.com/seepine/gitea-mcp",
       "schema_tokens": 2200,
       "summary": "Connects to self-hosted Gitea or Forgejo servers for issues, PRs, and releases.",
       "details": "Manage lightweight self-hosted Git repositories, milestones, wiki pages, and pull requests directly from your AI client.",
@@ -749,12 +749,12 @@
       "vault_key_name": "GITEA_ACCESS_TOKEN",
       "vault_key_required": true,
       "vault_key_desc": "Gitea / Forgejo Personal Access Token",
-      "install_cmd": "npx -y gitea-mcp-server",
+      "install_cmd": "npx -y gitea-mcp@0.0.10",
       "mcp_server_key": "gitea",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "gitea-mcp-server"
+        "gitea-mcp@0.0.10"
       ],
       "tags": [
         "git_repo",
@@ -1243,7 +1243,7 @@
       "name": "Jina Reader Markdown MCP",
       "category": "web_browser",
       "kind": "stdio",
-      "version": "v0.3.0",
+      "version": "v1.5.0",
       "repo_url": "https://github.com/jina-ai/MCP",
       "schema_tokens": 1400,
       "summary": "Converts any URL or PDF link into clean LLM-friendly Markdown via Jina Reader.",
@@ -1272,12 +1272,12 @@
       "vault_key_name": "JINA_API_KEY",
       "vault_key_required": false,
       "vault_key_desc": "Jina AI API key (optional, increases rate limits)",
-      "install_cmd": "npx -y @jina-ai/mcp-server",
+      "install_cmd": "npx -y jina-mcp-local@1.5.0",
       "mcp_server_key": "jina-reader",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "@jina-ai/mcp-server"
+        "jina-mcp-local@1.5.0"
       ],
       "tags": [
         "docs_search",
@@ -2470,8 +2470,8 @@
       "name": "Unreal Engine 5 MCP",
       "category": "game_3d",
       "kind": "stdio",
-      "version": "v0.2.4",
-      "repo_url": "https://github.com/chongdashu/unreal-mcp",
+      "version": "v0.34.0",
+      "repo_url": "https://github.com/IvanMurzak/Unreal-MCP",
       "schema_tokens": 2900,
       "summary": "Exclusively for Unreal Engine 5: controls Editor actors, Blueprints, materials, and Python scripts.",
       "details": "Connects over TCP to the UnrealMCP Editor plugin for spawning actors, inspecting level hierarchies, and automating UE5 Blueprints.",
@@ -2499,11 +2499,12 @@
       "vault_key_name": "",
       "vault_key_required": false,
       "vault_key_desc": "",
-      "install_cmd": "uvx unreal-mcp",
+      "install_cmd": "npx -y unreal-mcp-cli@0.34.0",
       "mcp_server_key": "unreal-engine",
-      "mcp_command": "uvx",
+      "mcp_command": "npx",
       "mcp_args": [
-        "unreal-mcp"
+        "-y",
+        "unreal-mcp-cli@0.34.0"
       ],
       "tags": [
         "unreal:modeling_3d",
@@ -2518,7 +2519,7 @@
       "category": "game_3d",
       "kind": "stdio",
       "version": "v1.0.10",
-      "repo_url": "https://github.com/gregkop/sketchfab-mcp",
+      "repo_url": "https://github.com/gregkop/sketchfab-mcp-server",
       "schema_tokens": 1400,
       "summary": "Searches downloadable CC-licensed glTF/GLB 3D models on Sketchfab and fetches archives.",
       "details": "Queries Sketchfab's catalog by polygon count, PBR texture support, and Creative Commons license to pull ready-to-use 3D props.",
@@ -2564,8 +2565,8 @@
       "name": "Blockbench Low-Poly 3D MCP",
       "category": "game_3d",
       "kind": "stdio",
-      "version": "v0.2.1",
-      "repo_url": "https://github.com/jasonjgardner/blockbench-mcp",
+      "version": "v1.0.3",
+      "repo_url": "https://github.com/AnNingUI/blockbench-mcp-pro",
       "schema_tokens": 2100,
       "summary": "Builds low-poly, voxel, and pixel-textured 3D models and animations inside Blockbench.",
       "details": "Connects AI agents to Blockbench for crafting stylized retro/PSX/voxel props, UV pixel atlases, and skeletal animations.",
@@ -2593,12 +2594,12 @@
       "vault_key_name": "",
       "vault_key_required": false,
       "vault_key_desc": "",
-      "install_cmd": "npx -y blockbench-mcp",
+      "install_cmd": "npx -y @anningui/blockbench-mcp@1.0.3",
       "mcp_server_key": "blockbench",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "blockbench-mcp"
+        "@anningui/blockbench-mcp@1.0.3"
       ],
       "tags": [
         "blockbench:modeling_3d",
@@ -2659,8 +2660,8 @@
       "name": "Replicate AI Texture & Media MCP",
       "category": "game_3d",
       "kind": "stdio",
-      "version": "v0.3.1",
-      "repo_url": "https://github.com/replicate/mcp-server-replicate",
+      "version": "v3.3.1",
+      "repo_url": "https://github.com/sena-labs/replicate-mcp-server",
       "schema_tokens": 1900,
       "summary": "Runs cloud image, seamless PBR texture, sprite, and audio generation models on Replicate.",
       "details": "Official Replicate MCP server allowing agents to run Flux, SDXL, seamless tileable texture generators, and upscalers on demand.",
@@ -2688,12 +2689,12 @@
       "vault_key_name": "REPLICATE_API_TOKEN",
       "vault_key_required": true,
       "vault_key_desc": "Replicate API Token (r8_...)",
-      "install_cmd": "npx -y mcp-server-replicate",
+      "install_cmd": "npx -y replicate-mcp-server@3.3.1",
       "mcp_server_key": "replicate",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "mcp-server-replicate"
+        "replicate-mcp-server@3.3.1"
       ],
       "tags": [
         "style_3d",
@@ -2994,8 +2995,8 @@
       "name": "SVG Vector & Icon MCP",
       "category": "design_ui",
       "kind": "stdio",
-      "version": "v0.1.7",
-      "repo_url": "https://github.com/svg-mcp/svg-mcp-server",
+      "version": "v1.1.1",
+      "repo_url": "https://github.com/lihongjie0209/svg-mcp",
       "schema_tokens": 1200,
       "summary": "Validates, minifies, and previews clean SVG vector icons and UI illustrations.",
       "details": "Optimizes SVG path precision via SVGO and checks viewBox alignment for desktop Qt icons, web apps, and game HUDs.",
@@ -3023,12 +3024,12 @@
       "vault_key_name": "",
       "vault_key_required": false,
       "vault_key_desc": "",
-      "install_cmd": "npx -y svg-mcp-server",
+      "install_cmd": "npx -y @svg-mcp/svg-mcp@1.1.1",
       "mcp_server_key": "svg-vector",
       "mcp_command": "npx",
       "mcp_args": [
         "-y",
-        "svg-mcp-server"
+        "@svg-mcp/svg-mcp@1.1.1"
       ],
       "tags": [
         "design_ui",
@@ -3230,7 +3231,7 @@
       "category": "productivity_docs",
       "kind": "stdio",
       "version": "v1.0.0",
-      "repo_url": "https://github.com/StevenStavrakis/mcp-obsidian",
+      "repo_url": "https://github.com/MarkusPfundstein/mcp-obsidian",
       "schema_tokens": 1400,
       "summary": "Searches, reads, and links Markdown notes inside a local Obsidian vault with zero cloud keys.",
       "details": "Operates directly on your local Obsidian folder to search frontmatter tags, backlinks, design notes, and game design documents.",

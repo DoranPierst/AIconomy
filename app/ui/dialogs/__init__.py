@@ -8,9 +8,11 @@ from .diagnostics import DiagnosticsDialog
 from .manage_profiles import ManageProfilesDialog
 from .profile_wizard import ProfileWizardDialog
 from .settings import SettingsDialog
+from .setup_wizard import SetupWizardDialog
 from .token_breakdown import TokenBreakdownDialog
 from .tool_info import ToolInfoDialog
 from .tool_settings import ToolGearDialog
+from .trellis_install import TrellisInstallerDialog
 
 __all__ = [
     "AddRepoDialog",
@@ -20,7 +22,9 @@ __all__ = [
     "ManageProfilesDialog",
     "ProfileWizardDialog",
     "SettingsDialog",
+    "SetupWizardDialog",
     "TokenBreakdownDialog",
     "ToolGearDialog",
     "ToolInfoDialog",
+    "TrellisInstallerDialog",
 ]

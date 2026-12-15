@@ -145,6 +145,13 @@ QPushButton#warnBtn {
 QPushButton#warnBtn:hover {
     background-color: #c2410c;
 }
+QPushButton#primaryBtn:disabled,
+QPushButton#successBtn:disabled,
+QPushButton#warnBtn:disabled {
+    color: #526175;
+    background-color: #111822;
+    border-color: #1b2432;
+}
 QPushButton#runtimeStartBtn {
     background-color: #059669;
     border: 1px solid #10b981;
@@ -323,7 +330,7 @@ QComboBox::drop-down {
     border: none;
 }
 QComboBox::down-arrow {
-    image: url(__CHEVRON_DARK__);
+    image: url("__CHEVRON_DARK__");
     width: 12px;
     height: 12px;
     margin-right: 4px;
@@ -550,6 +557,13 @@ QPushButton#warnBtn {
     color: #ffffff;
     font-weight: 600;
 }
+QPushButton#primaryBtn:disabled,
+QPushButton#successBtn:disabled,
+QPushButton#warnBtn:disabled {
+    color: #94a3b8;
+    background-color: #f1f5f9;
+    border-color: #e2e8f0;
+}
 QPushButton#runtimeStartBtn {
     background-color: #059669;
     border: 1px solid #047857;
@@ -721,7 +735,7 @@ QComboBox::drop-down {
     border: none;
 }
 QComboBox::down-arrow {
-    image: url(__CHEVRON_DARK__);
+    image: url("__CHEVRON_DARK__");
     width: 12px;
     height: 12px;
     margin-right: 4px;
@@ -1052,7 +1066,7 @@ def active_tag_combo_qss(tag_id: str, is_light: bool = False) -> str:
         f"QComboBox {{ background-color: {bg}; border: 1px solid {border}; border-radius: 6px; "
         f"padding: 5px 9px; color: {fg}; font-weight: 700; }}"
         f"QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 24px; border: none; }}"
-        f"QComboBox::down-arrow {{ image: url({url}); width: 12px; height: 12px; margin-right: 4px; }}"
+        f"QComboBox::down-arrow {{ image: url(\"{url}\"); width: 12px; height: 12px; margin-right: 4px; }}"
         f"QComboBox QAbstractItemView {{ background-color: {popup_bg}; border: 1px solid {popup_bd}; "
         f"color: {popup_fg}; selection-background-color: {sel_bg}; selection-color: {sel_fg}; "
         f"font-weight: 500; outline: none; }}"

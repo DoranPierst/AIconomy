@@ -8,18 +8,21 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any
 
-from .security import build_isolated_child_env, split_postgres_uri_secret
+from .security import build_isolated_child_env, resolve_executable_no_cwd, split_postgres_uri_secret
 from .storage import VAULT_FILENAME, WindowsDpapiVault
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 BRIDGE_MANIFEST_FILENAME = "aiconomy-bridge-specs.json"
 BRIDGE_EXE_NAME = "aiconomy-bridge.exe"
-_BRIDGE_VERIFIED_SIGS: dict[str, str] = {}
+_BRIDGE_VERIFIED_SIGS: dict[str, tuple[str, int, int]] = {}
+_PEER_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
 _ACTIVE_JOB_HANDLE: int = 0
 
 
@@ -59,33 +62,67 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+def _ensure_kill_on_close_job() -> int:
+    """Create (and attach self to) a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+    global _ACTIVE_JOB_HANDLE
+    if os.name != "nt":
+        return 0
+    if _ACTIVE_JOB_HANDLE:
+        return _ACTIVE_JOB_HANDLE
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        h_job = k32.CreateJobObjectW(None, None)
+        if not h_job:
+            return 0
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(
+            wintypes.HANDLE(h_job),
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            k32.CloseHandle(wintypes.HANDLE(h_job))
+            return 0
+        _ACTIVE_JOB_HANDLE = int(h_job)
+        # Attach bridge process before spawn so children are born inside the Job Object
+        k32.AssignProcessToJobObject(wintypes.HANDLE(_ACTIVE_JOB_HANDLE), k32.GetCurrentProcess())
+    except Exception:
+        pass
+    return _ACTIVE_JOB_HANDLE
+
+
 def _attach_kill_on_close_job(proc: subprocess.Popen[Any]) -> None:
     """Bind ``proc`` to a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so orphans cannot survive."""
-    global _ACTIVE_JOB_HANDLE
     if os.name != "nt":
         return
     try:
-        k32 = ctypes.windll.kernel32
-        if not _ACTIVE_JOB_HANDLE:
-            k32.CreateJobObjectW.restype = wintypes.HANDLE
-            h_job = k32.CreateJobObjectW(None, None)
-            if not h_job:
-                return
-            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            ok = k32.SetInformationJobObject(
-                wintypes.HANDLE(h_job),
-                9,  # JobObjectExtendedLimitInformation
-                ctypes.byref(info),
-                ctypes.sizeof(info),
-            )
-            if not ok:
-                k32.CloseHandle(wintypes.HANDLE(h_job))
-                return
-            _ACTIVE_JOB_HANDLE = int(h_job)
+        h_job = _ensure_kill_on_close_job()
+        if not h_job:
+            return
         proc_handle = int(getattr(proc, "_handle", 0) or 0)
         if proc_handle:
-            k32.AssignProcessToJobObject(wintypes.HANDLE(_ACTIVE_JOB_HANDLE), wintypes.HANDLE(proc_handle))
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject(wintypes.HANDLE(h_job), wintypes.HANDLE(proc_handle))
     except Exception:
         pass
 
@@ -127,6 +164,44 @@ def _find_csc_compiler() -> pathlib.Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+def _hash_file_sha256_cached(path: pathlib.Path) -> str:
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        key = str(resolved)
+        cached = _PEER_HASH_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        _PEER_HASH_CACHE[key] = (st.st_mtime_ns, st.st_size, digest)
+        return digest
+    except OSError:
+        return ""
+
+
+def verify_bridge_binary_hash(exe_path: pathlib.Path, data_dir: pathlib.Path) -> bool:
+    """Verify that ``exe_path`` is the authentic, untampered ``<data_dir>/bin/aiconomy-bridge.exe``."""
+    try:
+        expected_exe = (data_dir / "bin" / BRIDGE_EXE_NAME).resolve()
+        if exe_path.resolve() != expected_exe or not expected_exe.is_file():
+            return False
+        actual_sha = _hash_file_sha256_cached(expected_exe)
+        if not actual_sha:
+            return False
+        sha_file = data_dir / "bin" / "aiconomy-bridge.sha256"
+        if sha_file.is_file():
+            raw = sha_file.read_text(encoding="utf-8").strip()
+            if "|exe_sha256:" in raw:
+                recorded_sha = raw.split("|exe_sha256:", 1)[1].strip()
+                return bool(recorded_sha and recorded_sha == actual_sha)
+        bundled = _bundled_bridge_exe()
+        if bundled is not None and bundled.is_file():
+            return _hash_file_sha256_cached(bundled) == actual_sha
+    except OSError:
+        return False
+    return False
 
 
 def _replace_exe_safely(src_or_tmp: pathlib.Path, dst_exe: pathlib.Path) -> bool:
@@ -188,24 +263,35 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
         return dst_exe if dst_exe.is_file() else None
 
     dst_key = str(dst_exe.resolve())
-    if _BRIDGE_VERIFIED_SIGS.get(dst_key) == desired_sig and dst_exe.is_file():
-        return dst_exe
+    if dst_exe.is_file():
+        try:
+            st = dst_exe.stat()
+            cached_v = _BRIDGE_VERIFIED_SIGS.get(dst_key)
+            if cached_v == (desired_sig, st.st_mtime_ns, st.st_size):
+                return dst_exe
+        except OSError:
+            pass
 
-    cur_sig = ""
+    needs_rebuild = True
     if sha_file.is_file() and dst_exe.is_file():
         try:
-            cur_sig = sha_file.read_text(encoding="utf-8").strip()
+            raw_sig = sha_file.read_text(encoding="utf-8").strip()
+            if "|exe_sha256:" in raw_sig:
+                src_part, exe_part = raw_sig.split("|exe_sha256:", 1)
+                actual_exe_sha = _hash_file_sha256_cached(dst_exe)
+                if src_part == desired_sig and actual_exe_sha and exe_part.strip() == actual_exe_sha:
+                    needs_rebuild = False
         except OSError:
-            cur_sig = ""
+            needs_rebuild = True
 
-    if cur_sig != desired_sig or not dst_exe.is_file():
+    if needs_rebuild:
         bin_dir.mkdir(parents=True, exist_ok=True)
-        tmp_exe = bin_dir / f"aiconomy-bridge-stage-{os.getpid()}.exe"
+        tmp_exe = bin_dir / f"aiconomy-bridge-stage-{os.getpid()}-{threading.get_ident()}.exe"
         built_ok = False
         if bundled is not None and bundled.is_file() and (
             cs_src is None
             or getattr(sys, "frozen", False)
-            or bundled.stat().st_mtime >= cs_src.stat().st_mtime
+            or bundled.stat().st_mtime > cs_src.stat().st_mtime
         ):
             shutil.copy2(bundled, tmp_exe)
             built_ok = tmp_exe.is_file()
@@ -240,7 +326,10 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
 
         if built_ok and _replace_exe_safely(tmp_exe, dst_exe):
             try:
-                sha_file.write_text(desired_sig + "\n", encoding="utf-8")
+                _PEER_HASH_CACHE.pop(dst_key, None)
+                exe_sha = _hash_file_sha256_cached(dst_exe)
+                if exe_sha:
+                    sha_file.write_text(f"{desired_sig}|exe_sha256:{exe_sha}\n", encoding="utf-8")
             except OSError:
                 pass
 
@@ -259,7 +348,8 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
                 creationflags=NO_WINDOW,
             )
             if ping.returncode == 0 and "AICONOMY_BRIDGE_OK" in ping.stdout:
-                _BRIDGE_VERIFIED_SIGS[dst_key] = desired_sig
+                st = dst_exe.stat()
+                _BRIDGE_VERIFIED_SIGS[dst_key] = (desired_sig, st.st_mtime_ns, st.st_size)
                 return dst_exe
         except Exception:
             if attempt == 0:
@@ -289,7 +379,7 @@ def _request_launch_from_running_gui(
     dir_b64 = base64.b64encode(str(data_dir.resolve()).encode("utf-8")).decode("ascii")
     try:
         with open(pipe_path, "r+b", buffering=0) as pipe:
-            pipe.write(f"resolve_launch:{tool_id}|{dir_b64}".encode("ascii"))
+            pipe.write(f"resolve_launch:{tool_id}|{dir_b64}\n".encode("ascii"))
             chunks: list[bytes] = []
             total_read = 0
             while total_read < 524288:
@@ -347,14 +437,7 @@ def _valid_stdio_stream(stream: object) -> object:
 
 
 def _resolve_executable(cmd: str) -> str:
-    if os.path.isfile(cmd):
-        return os.path.abspath(cmd)
-    if os.name == "nt":
-        for ext in (".cmd", ".exe", ".bat", ""):
-            found = shutil.which(f"{cmd}{ext}")
-            if found:
-                return found
-    return shutil.which(cmd) or cmd
+    return resolve_executable_no_cwd(cmd)
 
 
 def _unwrap_node_batch(exe_path: str, cmd_args: list[str]) -> tuple[str, list[str]]:
@@ -364,11 +447,103 @@ def _unwrap_node_batch(exe_path: str, cmd_args: list[str]) -> tuple[str, list[st
     low = p.name.lower()
     if low not in ("npx.cmd", "npm.cmd"):
         return exe_path, cmd_args
-    node_exe = p.parent / "node.exe"
-    cli_js = p.parent / "node_modules" / "npm" / "bin" / ("npx-cli.js" if low == "npx.cmd" else "npm-cli.js")
-    if node_exe.is_file() and cli_js.is_file():
-        return str(node_exe), [str(cli_js), *cmd_args]
+    js_name = "npx-cli.js" if low == "npx.cmd" else "npm-cli.js"
+    for cand_node, cand_js in (
+        (p.parent / "node.exe", p.parent / "node_modules" / "npm" / "bin" / js_name),
+        (
+            p.parent.parent / "apps" / "nodejs-lts" / "current" / "node.exe",
+            p.parent.parent / "apps" / "nodejs-lts" / "current" / "node_modules" / "npm" / "bin" / js_name,
+        ),
+        (
+            p.parent.parent / "apps" / "nodejs" / "current" / "node.exe",
+            p.parent.parent / "apps" / "nodejs" / "current" / "node_modules" / "npm" / "bin" / js_name,
+        ),
+    ):
+        if cand_node.is_file() and cand_js.is_file():
+            return str(cand_node), [str(cand_js), *cmd_args]
     return exe_path, cmd_args
+
+
+def _prep_batch_env_value(arg: str) -> str:
+    if "\r" in arg or "\n" in arg or "\0" in arg:
+        raise ValueError("Batch CLI argument must not contain newline or NUL characters.")
+    s = re.sub(r'(\\*)"', lambda m: ("\\" * (len(m.group(1)) * 2)) + '""', arg)
+    return re.sub(r"(\\*)$", lambda m: "\\" * (len(m.group(1)) * 2), s)
+
+
+def _prepare_windows_batch_invocation(
+    exe_path: str,
+    cmd_args: list[str],
+    child_env: dict[str, str],
+) -> str:
+    """Build an injection-proof ``cmd.exe /d /v:off /s /c`` command line using env-indirect arguments."""
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    cmd_exe = os.path.join(sys_root, "System32", "cmd.exe")
+    if "\r" in exe_path or "\n" in exe_path or '"' in exe_path:
+        raise ValueError("Invalid batch executable path.")
+    refs: list[str] = []
+    for idx, raw_arg in enumerate(cmd_args):
+        if raw_arg == "":
+            refs.append('""')
+        else:
+            env_key = f"__AIC_ARG_{idx}"
+            child_env[env_key] = _prep_batch_env_value(raw_arg)
+            refs.append(f'"%{env_key}%"')
+    tail = f" {' '.join(refs)}" if refs else ""
+    return f'"{cmd_exe}" /d /v:off /s /c ""{exe_path}"{tail}"'
+
+
+def _inject_resolved_secret(
+    secret_val: str,
+    secret_flag: str,
+    secret_env_var: str,
+    cmd_args: list[str],
+    tool_env: dict[str, str],
+) -> None:
+    if not secret_val:
+        return
+    if secret_flag == "__PG_POSITIONAL__":
+        clean_pg, pg_pw = split_postgres_uri_secret(secret_val)
+        if clean_pg and clean_pg not in cmd_args:
+            cmd_args.append(clean_pg)
+        if pg_pw:
+            tool_env["PGPASSWORD"] = pg_pw
+    elif secret_flag == "__POSITIONAL__":
+        if secret_val not in cmd_args:
+            cmd_args.append(secret_val)
+    elif secret_flag and secret_flag not in cmd_args:
+        cmd_args.extend([secret_flag, secret_val])
+    if secret_env_var and secret_flag != "__PG_POSITIONAL__":
+        tool_env[secret_env_var] = secret_val
+
+
+def _resolve_oauth_cli_token(oauth_cli: str, oauth_targs: list[str]) -> str:
+    cli_exe = _resolve_executable(oauth_cli)
+    if not cli_exe:
+        return ""
+    child_env = build_isolated_child_env({})
+    try:
+        is_batch = os.name == "nt" and cli_exe.lower().endswith((".cmd", ".bat"))
+        popen_cmd: str | list[str] = (
+            _prepare_windows_batch_invocation(cli_exe, oauth_targs, child_env)
+            if is_batch
+            else [cli_exe, *oauth_targs]
+        )
+        proc = subprocess.run(
+            popen_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            env=child_env,
+            creationflags=NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _resolve_from_manifest(
@@ -377,7 +552,7 @@ def _resolve_from_manifest(
 ) -> tuple[str, str, list[str], dict[str, str], str] | int | None:
     """Fast pre-catalog path reading ``aiconomy-bridge-specs.json`` (<5ms) when vault is unprotected."""
     vault = WindowsDpapiVault(data_dir / VAULT_FILENAME)
-    if vault.is_locked():
+    if vault.is_passphrase_enabled():
         auth_spec, is_locked, _is_denied = _request_launch_from_running_gui(tool_id, data_dir)
         if auth_spec is None:
             if is_locked:
@@ -396,6 +571,17 @@ def _resolve_from_manifest(
         c_args = [str(x) for x in (auth_spec.get("args") or [])]
         t_env = {str(k): str(v) for k, v in (auth_spec.get("env") or {}).items()}
         v_key = str(auth_spec.get("vault_key") or "").strip()
+        if bool(auth_spec.get("oauth_mode", False)):
+            oauth_cli = str(auth_spec.get("oauth_cli_bin") or "").strip()
+            oauth_targs = [str(x) for x in (auth_spec.get("oauth_token_args") or [])]
+            vault_req = bool(auth_spec.get("vault_required", False))
+            sec_flag = str(auth_spec.get("secret_arg_flag") or "").strip()
+            sec_env = str(auth_spec.get("secret_env_var") or v_key).strip()
+            tok = _resolve_oauth_cli_token(oauth_cli, oauth_targs) if oauth_cli else ""
+            if not tok and vault_req:
+                _write_err(f"AIconomy --mcp-exec: OAuth CLI token unavailable for '{t_name}'.\n")
+                return 3
+            _inject_resolved_secret(tok, sec_flag, sec_env, c_args, t_env)
         return t_name, r_cmd, c_args, t_env, v_key
 
     manifest_path = data_dir / BRIDGE_MANIFEST_FILENAME
@@ -428,22 +614,7 @@ def _resolve_from_manifest(
 
     secret_val = ""
     if oauth_mode and oauth_cli and vault_key:
-        cli_exe = _resolve_executable(oauth_cli)
-        try:
-            proc = subprocess.run(
-                [cli_exe, *oauth_targs],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=4,
-                env=build_isolated_child_env({}),
-                creationflags=NO_WINDOW,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                secret_val = proc.stdout.strip().splitlines()[0].strip()
-        except Exception:
-            pass
+        secret_val = _resolve_oauth_cli_token(oauth_cli, oauth_targs)
         if not secret_val and vault_req:
             _write_err(f"AIconomy --mcp-exec: OAuth CLI token unavailable for '{tool_name}'.\n")
             return 3
@@ -453,21 +624,7 @@ def _resolve_from_manifest(
             _write_err(f"AIconomy --mcp-exec: missing required credential for '{tool_name}'.\n")
             return 3
 
-    if secret_val:
-        if secret_flag == "__PG_POSITIONAL__":
-            clean_pg, pg_pw = split_postgres_uri_secret(secret_val)
-            if clean_pg and clean_pg not in cmd_args:
-                cmd_args.append(clean_pg)
-            if pg_pw:
-                tool_env["PGPASSWORD"] = pg_pw
-        elif secret_flag == "__POSITIONAL__":
-            if secret_val not in cmd_args:
-                cmd_args.append(secret_val)
-        elif secret_flag and secret_flag not in cmd_args:
-            cmd_args.extend([secret_flag, secret_val])
-        if secret_env_var and secret_flag != "__PG_POSITIONAL__":
-            tool_env[secret_env_var] = secret_val
-
+    _inject_resolved_secret(secret_val, secret_flag, secret_env_var, cmd_args, tool_env)
     return tool_name, raw_cmd, cmd_args, tool_env, vault_key
 
 
@@ -494,19 +651,33 @@ def run_mcp_exec_cli(argv: list[str]) -> int:
     if fast_res is not None:
         _tool_name, raw_cmd, cmd_args, tool_env, vault_key = fast_res
     else:
-        # Lazy fallback for ad-hoc CLI invocations before a manifest is written (unprotected vault only)
+        # When an authoritative bridge manifest exists on disk, unlisted tools are stopped/disabled.
+        if (data_dir / BRIDGE_MANIFEST_FILENAME).is_file():
+            _write_err(
+                f"AIconomy --mcp-exec: unknown or inactive tool '{tool_id}' (ensure Tools are Started and enabled).\n"
+            )
+            return 2
+
         from .catalog import build_default_catalog
         from .mcp_config import build_effective_stdio_spec
         from .storage import STATE_FILENAME, StateStore
 
         vault = WindowsDpapiVault(data_dir / VAULT_FILENAME)
+        if vault.is_passphrase_enabled():
+            _write_err(
+                f"AIconomy vault is protected by a Master Passphrase. Open AIconomy and Start Tools before launching '{tool_id}'.\n"
+            )
+            return 3
         tools = build_default_catalog(data_dir=data_dir)
         store = StateStore(data_dir / STATE_FILENAME, vault=vault)
         store.load_into(tools, vault=vault)
 
-        target = next((t for t in tools if t.id == tool_id), None)
+        target = next(
+            (t for t in tools if t.id == tool_id and getattr(t, "in_workspace", True) and t.enabled),
+            None,
+        )
         if target is None:
-            _write_err(f"AIconomy --mcp-exec: unknown tool '{tool_id}'.\n")
+            _write_err(f"AIconomy --mcp-exec: unknown or disabled tool '{tool_id}'.\n")
             return 2
 
         vault_key = target.vault_key_name
@@ -516,7 +687,7 @@ def run_mcp_exec_cli(argv: list[str]) -> int:
             return 3
         raw_cmd, cmd_args, tool_env = spec
 
-    exe_path = _resolve_executable(raw_cmd)
+    exe_path = _resolve_executable(raw_cmd) or raw_cmd
     exe_path, cmd_args = _unwrap_node_batch(exe_path, cmd_args)
     child_env = build_isolated_child_env(
         tool_env,
@@ -524,8 +695,20 @@ def run_mcp_exec_cli(argv: list[str]) -> int:
     )
 
     try:
+        is_batch = os.name == "nt" and exe_path.lower().endswith((".cmd", ".bat"))
+        popen_args: str | list[str] = (
+            _prepare_windows_batch_invocation(exe_path, cmd_args, child_env)
+            if is_batch
+            else [exe_path, *cmd_args]
+        )
+    except ValueError as exc:
+        _write_err(f"AIconomy --mcp-exec: invalid launch arguments for '{tool_id}': {exc}\n")
+        return 2
+
+    _ensure_kill_on_close_job()
+    try:
         proc = subprocess.Popen(
-            [exe_path, *cmd_args],
+            popen_args,
             stdin=_valid_stdio_stream(getattr(sys, "stdin", None)),
             stdout=_valid_stdio_stream(getattr(sys, "stdout", None)),
             stderr=_valid_stdio_stream(getattr(sys, "stderr", None)),

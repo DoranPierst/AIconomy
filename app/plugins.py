@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -17,32 +18,55 @@ from typing import Any
 
 from .catalog import ToolSpec
 from .host_apps import NO_WINDOW
+from .mcp_bridge import _prepare_windows_batch_invocation
 from .mcp_config import (
     _clean_managed_skills_in_dir,
     _dedupe_yaml_frontmatter_keys,
     _force_rmtree,
     _remove_agy_skill_mirrors,
+    sync_caveman_on_disk,
 )
-from .security import build_isolated_child_env
+from .security import build_isolated_child_env, resolve_executable_no_cwd
 from .updater import get_current_app_version, parse_semver, resolve_github_latest_release_web
 
 
 def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.CompletedProcess[str]:
-    """Run a package/git subprocess with scrubbed host secrets and lifecycle scripts disabled."""
+    """Run a package/git subprocess with scrubbed host secrets, CWD-safe lookup, and lifecycle scripts disabled."""
+    if not cmd:
+        raise ValueError("Empty command")
+    exe = cmd[0]
+    if not pathlib.Path(exe).is_file():
+        resolved = resolve_executable_no_cwd(exe)
+        if resolved:
+            exe = resolved
+    env = build_isolated_child_env({})
+    args = [str(a) for a in cmd[1:]]
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        cmd_str = _prepare_windows_batch_invocation(exe, args, env)
+        return subprocess.run(
+            cmd_str,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            creationflags=NO_WINDOW,
+        )
     return subprocess.run(
-        cmd,
+        [exe, *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
-        env=build_isolated_child_env({}),
+        env=env,
         creationflags=NO_WINDOW,
     )
 
 NPM_PACKAGE_MAP: dict[str, str] = {
     "bla": "bla-agents",
-    "gltf_transform": "@gltf-transform/cli",
+    "gltf_transform": "3d-asset-processing-mcp",
     "context7": "@upstash/context7-mcp",
     "chrome_devtools": "chrome-devtools-mcp",
     "meshy": "@meshy-ai/meshy-mcp-server",
@@ -538,6 +562,56 @@ def _fmt_cmd_raw(cmd: list[str], proc: subprocess.CompletedProcess[str], is_tr: 
     return f"Command: {' '.join(cmd)}\nExit code: {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+def is_manual_local_tool(tool: ToolSpec) -> bool:
+    """Return True for advanced local/engine tools that require manual setup instead of 1-click download."""
+    return tool.id in ("trellis", "unity_pipeline")
+
+
+def detect_manual_tool_installed(
+    tool: ToolSpec,
+    projects_map: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Verify whether a manual local tool's real runtime/package exists on disk."""
+    if tool.id == "trellis":
+        base_str = (tool.param_value or "").strip()
+        if base_str:
+            rt_dir = pathlib.Path(base_str) / "runtime"
+            for exe_name in ("trellis-server.exe", "trellis-cli.exe"):
+                cand = rt_dir / exe_name
+                if cand.is_file():
+                    return True, str(cand)
+            return False, str(rt_dir / "trellis-server.exe")
+        return False, str(pathlib.Path.home() / "Trellis" / "runtime" / "trellis-server.exe")
+
+    if tool.id == "unity_pipeline":
+        candidates: list[pathlib.Path] = []
+        if projects_map and tool.project_scope in projects_map:
+            candidates.append(pathlib.Path(projects_map[tool.project_scope]))
+        if (tool.param_value or "").strip():
+            candidates.append(pathlib.Path(tool.param_value.strip()))
+        if projects_map:
+            for p_str in projects_map.values():
+                if p_str:
+                    candidates.append(pathlib.Path(p_str))
+        seen: set[str] = set()
+        for proj_dir in candidates:
+            key = os.path.normcase(str(proj_dir))
+            if key in seen:
+                continue
+            seen.add(key)
+            manifest = proj_dir / "Packages" / "manifest.json"
+            if manifest.is_file():
+                try:
+                    if "com.unity.pipeline" in manifest.read_text(encoding="utf-8", errors="ignore"):
+                        return True, str(manifest)
+                except OSError:
+                    pass
+        first_exp = str(candidates[0] / "Packages" / "manifest.json") if candidates else "Packages/manifest.json"
+        return False, first_exp
+
+    return False, ""
+
+
 def update_single_tool(
     tool: ToolSpec,
     active_skills: set[str],
@@ -624,7 +698,7 @@ def update_single_tool(
                 )
                 return True, tool.version, msg, str(cav_dir / "SKILL.md")
 
-            git_exe = shutil.which("git.exe") or shutil.which("git")
+            git_exe = resolve_executable_no_cwd("git")
             if not git_exe:
                 err_msg = (
                     f"Caveman indirilemedi ({dl_err}) ve Git bulunamadı."
@@ -666,19 +740,32 @@ def update_single_tool(
 
         if tool.id in UV_TOOL_MAP:
             pkg = UV_TOOL_MAP[tool.id]
+            uv_exe = resolve_executable_no_cwd("uv")
+            if not uv_exe:
+                msg = "uv paket yöneticisi bulunamadı." if is_tr else "uv package manager not found on PATH."
+                return False, "", msg, pkg
             if install_if_missing:
-                cmd = ["uv", "tool", "install", "--upgrade"]
+                cmd = [uv_exe, "tool", "install", "--upgrade"]
                 if pkg == "mcpforunityserver":
                     cmd.extend(["--python", "3.12"])
                 cmd.append(pkg)
             else:
-                cmd = ["uv", "tool", "upgrade", pkg]
+                cmd = [uv_exe, "tool", "upgrade", pkg]
 
             proc = _run_isolated_cmd(cmd, timeout=90)
             combined = (proc.stdout + "\n" + proc.stderr).strip()
             raw = _fmt_cmd_raw(cmd, proc, is_tr)
             if proc.returncode == 0 or "Nothing to upgrade" in combined or "already installed" in combined.lower():
-                return True, tool.version, (f"uv tool ({pkg}): Güncel." if is_tr else f"uv tool ({pkg}): Up to date."), raw
+                det_ver = tool.latest_version or tool.version
+                try:
+                    l_proc = _run_isolated_cmd([uv_exe, "tool", "list"], timeout=15)
+                    if l_proc.returncode == 0:
+                        m_uv = re.search(rf"(?m)^{re.escape(pkg)}\s+v?([0-9][^\s]+)", l_proc.stdout)
+                        if m_uv:
+                            det_ver = f"v{m_uv.group(1).lstrip('vV')}"
+                except Exception:
+                    pass
+                return True, det_ver, (f"uv tool ({pkg}): Güncel ({det_ver})." if is_tr else f"uv tool ({pkg}): Up to date ({det_ver})."), raw
             if "is not installed" in combined.lower() and not install_if_missing:
                 msg = (
                     f"{pkg} özel dizinde kurulu (mevcut kurulum korundu)."
@@ -704,32 +791,31 @@ def update_single_tool(
 
             new_v_tag = f"v{latest_ver}" if latest_ver else tool.version
             target_spec = f"{pkg}@{latest_ver}" if latest_ver else pkg
-            npm_exe = shutil.which("npm.cmd") or shutil.which("npm")
-            if npm_exe:
-                cmd = [npm_exe, "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit", target_spec]
-                proc = _run_isolated_cmd(cmd, timeout=90)
-                raw = _fmt_cmd_raw(cmd, proc, is_tr)
-                if proc.returncode != 0 and "EEXIST" in (proc.stderr + "\n" + proc.stdout):
-                    cache_cmd = [npm_exe, "cache", "add", target_spec]
-                    proc2 = _run_isolated_cmd(cache_cmd, timeout=90)
-                    raw = raw + "\n\n" + _fmt_cmd_raw(cache_cmd, proc2, is_tr)
-                    proc = proc2
-                if proc.returncode != 0:
-                    first_err = (proc.stderr.strip() or proc.stdout.strip() or "npm install error").splitlines()[0]
-                    return False, new_v_tag, f"npm install ({pkg}): {first_err}", raw
+            npm_exe = resolve_executable_no_cwd("npm")
+            if not npm_exe:
                 msg = (
-                    f"{pkg} global olarak {new_v_tag} sürümüne güncellendi (--ignore-scripts)."
+                    "Node.js / npm bulunamadı. Lütfen Node.js kurun."
                     if is_tr
-                    else f"Updated {pkg} globally to {new_v_tag} (--ignore-scripts)."
+                    else "Node.js / npm not found on PATH. Please install Node.js."
                 )
-                return True, new_v_tag, msg, raw
-
+                return False, "", msg, target_spec
+            cmd = [npm_exe, "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit", target_spec]
+            proc = _run_isolated_cmd(cmd, timeout=90)
+            raw = _fmt_cmd_raw(cmd, proc, is_tr)
+            if proc.returncode != 0 and "EEXIST" in (proc.stderr + "\n" + proc.stdout):
+                cache_cmd = [npm_exe, "cache", "add", target_spec]
+                proc2 = _run_isolated_cmd(cache_cmd, timeout=90)
+                raw = raw + "\n\n" + _fmt_cmd_raw(cache_cmd, proc2, is_tr)
+                proc = proc2
+            if proc.returncode != 0:
+                first_err = (proc.stderr.strip() or proc.stdout.strip() or "npm install error").splitlines()[0]
+                return False, "", f"npm install ({pkg}): {first_err}", raw
             msg = (
-                f"npm son sürümü doğrulandı -> {new_v_tag}."
+                f"{pkg} global olarak {new_v_tag} sürümüne güncellendi (--ignore-scripts)."
                 if is_tr
-                else f"Verified latest npm version -> {new_v_tag}."
+                else f"Updated {pkg} globally to {new_v_tag} (--ignore-scripts)."
             )
-            return True, new_v_tag, msg, msg
+            return True, new_v_tag, msg, raw
 
         if tool.id in PYPI_PACKAGE_MAP:
             pkg = PYPI_PACKAGE_MAP[tool.id]
@@ -743,36 +829,66 @@ def update_single_tool(
                 err_lbl = f"PyPI sorgu hatası ({pkg}): {exc}" if is_tr else f"PyPI lookup error ({pkg}): {exc}"
                 return False, "", err_lbl, traceback.format_exc()
             new_v_tag = f"v{latest_ver}" if latest_ver else tool.version
-            uv_exe = shutil.which("uv.exe") or shutil.which("uv")
-            if uv_exe and latest_ver:
-                target_py = f"{pkg}=={latest_ver}"
-                cmd = [uv_exe, "tool", "install", "--upgrade", target_py]
-                proc = _run_isolated_cmd(cmd, timeout=90)
-                comb = (proc.stdout + "\n" + proc.stderr).strip()
-                raw = _fmt_cmd_raw(cmd, proc, is_tr)
-                if proc.returncode != 0 and "no executables are provided" in comb.lower():
-                    warm_cmd = [uv_exe, "tool", "run", "--refresh", target_py, "--help"]
-                    proc2 = _run_isolated_cmd(warm_cmd, timeout=60)
-                    raw = raw + "\n\n" + _fmt_cmd_raw(warm_cmd, proc2, is_tr)
-                    if proc2.returncode == 0:
-                        proc = proc2
-                if proc.returncode == 0 or "already installed" in comb.lower() or "nothing to upgrade" in comb.lower():
-                    msg = (
-                        f"{pkg} {new_v_tag} sürümüne güncellendi."
-                        if is_tr
-                        else f"Updated {pkg} to {new_v_tag}."
-                    )
-                    return True, new_v_tag, msg, raw
-            msg = f"PyPI doğrulandı ({new_v_tag})." if is_tr else f"Verified latest PyPI release ({new_v_tag})."
-            return True, new_v_tag, msg, msg
+            uv_exe = resolve_executable_no_cwd("uv")
+            if not uv_exe:
+                msg = "uv paket yöneticisi bulunamadı. Lütfen uv kurun." if is_tr else "uv package manager not found on PATH. Please install uv."
+                return False, "", msg, pkg
+            if not latest_ver:
+                msg = f"PyPI sürüm bilgisi alınamadı ({pkg})." if is_tr else f"Could not resolve PyPI version ({pkg})."
+                return False, "", msg, pkg
+            target_py = f"{pkg}=={latest_ver}"
+            cmd = [uv_exe, "tool", "install", "--upgrade", target_py]
+            proc = _run_isolated_cmd(cmd, timeout=90)
+            comb = (proc.stdout + "\n" + proc.stderr).strip()
+            raw = _fmt_cmd_raw(cmd, proc, is_tr)
+            if proc.returncode != 0 and "no executables are provided" in comb.lower():
+                warm_cmd = [uv_exe, "tool", "run", "--refresh", target_py, "--help"]
+                proc2 = _run_isolated_cmd(warm_cmd, timeout=60)
+                raw = raw + "\n\n" + _fmt_cmd_raw(warm_cmd, proc2, is_tr)
+                if proc2.returncode == 0:
+                    proc = proc2
+                    comb = (proc2.stdout + "\n" + proc2.stderr).strip()
+            if proc.returncode == 0 or "already installed" in comb.lower() or "nothing to upgrade" in comb.lower():
+                msg = (
+                    f"{pkg} {new_v_tag} sürümüne güncellendi."
+                    if is_tr
+                    else f"Updated {pkg} to {new_v_tag}."
+                )
+                return True, new_v_tag, msg, raw
+            first_err = (proc.stderr.strip() or proc.stdout.strip() or "uv tool install error").splitlines()[0]
+            return False, "", f"uv ({pkg}): {first_err}", raw
 
-        if tool.id in ("unity_pipeline", "trellis"):
+        if tool.id == "trellis":
+            found, found_path = detect_manual_tool_installed(tool)
+            if found:
+                msg = (
+                    "Yerel TRELLIS kurulumu doğrulandı (mevcut ağırlık dosyaları korundu)."
+                    if is_tr
+                    else "Local TRELLIS installation verified (existing weights preserved)."
+                )
+                return True, tool.version, msg, found_path
             msg = (
-                "Yerel kurulum doğrulandı (mevcut proje ve ağırlık dosyaları korundu)."
+                "TRELLIS henüz kurulu değil: Eklentiler kütüphanesindeki 'Kur / Model Seç...' penceresinden ekran kartınıza uygun paketi (8 GB Q4 / 12-16 GB Q8 / 24 GB+ F16) seçip otomatik kurabilir veya mevcut klasörünüzü bağlayabilirsiniz."
                 if is_tr
-                else "Local installation verified (existing weights and project files preserved)."
+                else "TRELLIS is not installed yet: click 'Install / Choose Model...' in the Plugins library to pick your VRAM tier (8 GB Q4 / 12-16 GB Q8 / 24 GB+ F16) and install automatically, or link an existing folder."
             )
-            return True, tool.version, msg, msg
+            return False, "", msg, f"{found_path}\n{tool.repo_url}"
+
+        if tool.id == "unity_pipeline":
+            found, found_path = detect_manual_tool_installed(tool)
+            if found:
+                msg = (
+                    "Unity Pipeline (com.unity.pipeline) paket kurulumu doğrulandı."
+                    if is_tr
+                    else "Unity Pipeline (com.unity.pipeline) package installation verified."
+                )
+                return True, tool.version, msg, found_path
+            msg = (
+                "Unity Pipeline (com.unity.pipeline) bir Unity 6 UPM paketidir; Unity Package Manager üzerinden projenize ekledikten sonra proje klasörünü bağlayın."
+                if is_tr
+                else "Unity Pipeline (com.unity.pipeline) is a Unity 6 UPM package; install it via Unity Package Manager and link your project folder."
+            )
+            return False, "", msg, f"{found_path}\n{tool.repo_url}"
 
         cmd_chk = (tool.install_cmd or "").strip()
         if tool.mcp_command in ("npx", "uvx") or cmd_chk.startswith(("npx ", "npm ", "uvx ", "uv ", "git clone ")):
@@ -866,7 +982,7 @@ def install_library_tool(
                     "Geçerli bir npm paket adı bulunamadı." if is_tr else "Could not determine npm package name.",
                     cmd_text,
                 )
-            npm_exe = shutil.which("npm.cmd") or shutil.which("npm")
+            npm_exe = resolve_executable_no_cwd("npm")
             if not npm_exe:
                 return (
                     False,
@@ -922,7 +1038,7 @@ def install_library_tool(
 
         # 2. Python / uv / uvx MCP packages
         if tool.mcp_command == "uvx" or cmd_text.startswith(("uvx ", "uv ")):
-            uv_exe = shutil.which("uv.exe") or shutil.which("uv")
+            uv_exe = resolve_executable_no_cwd("uv")
             if not uv_exe:
                 return (
                     False,
@@ -1008,7 +1124,7 @@ def install_library_tool(
 
         # 3. Git repository skill packs / rules
         if cmd_text.startswith("git clone ") and tool.repo_url:
-            git_exe = shutil.which("git.exe") or shutil.which("git")
+            git_exe = resolve_executable_no_cwd("git")
             if not git_exe:
                 return (
                     False,
@@ -1107,6 +1223,72 @@ def can_uninstall_tool_from_disk(tool: ToolSpec) -> bool:
     return False
 
 
+def _uninstall_uv_tool_or_fallback(pkg: str, is_tr: bool) -> tuple[bool, str, str]:
+    """Uninstall a uv-managed tool via `uv tool uninstall`, or cleanly purge disk artifacts if `uv` is missing."""
+    uv_exe = resolve_executable_no_cwd("uv")
+    if uv_exe and pathlib.Path(uv_exe).is_file():
+        cmd = [uv_exe, "tool", "uninstall", pkg]
+        proc = _run_isolated_cmd(cmd, timeout=60)
+        raw = _fmt_cmd_raw(cmd, proc, is_tr)
+        comb = (proc.stdout + "\n" + proc.stderr).lower()
+        if proc.returncode == 0 or "is not installed" in comb or "nothing to uninstall" in comb:
+            msg = f"uv aracı bilgisayardan kaldırıldı: {pkg}" if is_tr else f"Uninstalled uv tool: {pkg}"
+            return True, msg, raw
+        err_line = (proc.stderr.strip() or proc.stdout.strip() or "uv uninstall error").splitlines()[0]
+        return False, f"uv ({pkg}): {err_line}", raw
+
+    # Fallback when uv.exe is not installed/removed from PC: clean any uv tool folder + receipt shims directly
+    removed: list[str] = []
+    uv_tool_roots = [
+        pathlib.Path(os.environ.get("APPDATA", "")) / "uv" / "tools" if os.environ.get("APPDATA") else None,
+        pathlib.Path.home() / ".local" / "share" / "uv" / "tools",
+    ]
+    local_bin = pathlib.Path.home() / ".local" / "bin"
+    norm_pkg = pkg.strip().lower().replace("_", "-")
+    for root in uv_tool_roots:
+        if root is None or not root.is_dir():
+            continue
+        for cand in (root / pkg, root / norm_pkg):
+            if not cand.is_dir():
+                continue
+            receipt = cand / "uv-receipt.toml"
+            if receipt.is_file():
+                try:
+                    txt = receipt.read_text(encoding="utf-8", errors="ignore")
+                    for m in re.finditer(r'name\s*=\s*"([^"]+)"', txt):
+                        ep = m.group(1).strip()
+                        for ext in (".exe", ".cmd", ""):
+                            bpath = local_bin / f"{ep}{ext}"
+                            if bpath.is_file():
+                                bpath.unlink(missing_ok=True)
+                                removed.append(str(bpath))
+                except Exception:
+                    pass
+            _force_rmtree(cand)
+            removed.append(str(cand))
+
+    for ext in (".exe", ".cmd", ""):
+        direct_bin = local_bin / f"{pkg}{ext}"
+        if direct_bin.is_file():
+            direct_bin.unlink(missing_ok=True)
+            removed.append(str(direct_bin))
+
+    if removed:
+        msg = (
+            f"uv bulunamadı; diskteki paket dosyaları temizlendi ({pkg})."
+            if is_tr
+            else f"uv not found; removed local package files directly ({pkg})."
+        )
+        return True, msg, "\n".join(removed)
+
+    msg = (
+        f"uv kurulu değil ve diskte {pkg} paketi bulunamadı; kayıt temizlendi."
+        if is_tr
+        else f"uv is not installed and no local files were found for {pkg}; state cleared."
+    )
+    return True, msg, pkg
+
+
 def uninstall_library_tool(
     tool: ToolSpec,
     lang: str = "en",
@@ -1135,28 +1317,12 @@ def uninstall_library_tool(
                 p = pathlib.Path.home() / ".agents" / sub / "caveman"
                 if p.exists():
                     _force_rmtree(p)
-            _remove_agy_skill_mirrors(pathlib.Path.home() / ".gemini" / "config" / "skills", "caveman")
-            if projects_map:
-                for p_str in projects_map.values():
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="caveman")
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="caveman")
+            sync_caveman_on_disk(tool, lang=lang, runtime_active=False, projects_map=projects_map)
             msg = "Caveman kuralı diskten kaldırıldı." if is_tr else "Uninstalled Caveman rule from disk."
             return True, msg, str(pathlib.Path.home() / ".agents")
 
         if tool.id in UV_TOOL_MAP:
-            pkg = UV_TOOL_MAP[tool.id]
-            uv_exe = shutil.which("uv.exe") or shutil.which("uv")
-            if not uv_exe:
-                return False, ("uv bulunamadı." if is_tr else "uv not found on PATH."), pkg
-            cmd = [uv_exe, "tool", "uninstall", pkg]
-            proc = _run_isolated_cmd(cmd, timeout=60)
-            raw = _fmt_cmd_raw(cmd, proc, is_tr)
-            comb = (proc.stdout + "\n" + proc.stderr).lower()
-            if proc.returncode == 0 or "is not installed" in comb or "nothing to uninstall" in comb:
-                msg = f"uv aracı kaldırıldı: {pkg}" if is_tr else f"Uninstalled uv tool: {pkg}"
-                return True, msg, raw
-            err_line = (proc.stderr.strip() or proc.stdout.strip() or "uv uninstall error").splitlines()[0]
-            return False, f"uv ({pkg}): {err_line}", raw
+            return _uninstall_uv_tool_or_fallback(UV_TOOL_MAP[tool.id], is_tr)
 
         cmd_text = (tool.install_cmd or "").strip()
         if tool.id in NPM_PACKAGE_MAP or tool.mcp_command == "npx" or cmd_text.startswith(("npx ", "npm ")):
@@ -1164,8 +1330,8 @@ def uninstall_library_tool(
             base_pkg = _strip_npm_dist_tag(pkg_raw)
             if not base_pkg:
                 return False, ("npm paket adı bulunamadı." if is_tr else "Could not determine npm package."), cmd_text
-            npm_exe = shutil.which("npm.cmd") or shutil.which("npm")
-            if not npm_exe:
+            npm_exe = resolve_executable_no_cwd("npm")
+            if not npm_exe or not pathlib.Path(npm_exe).is_file():
                 return False, ("npm bulunamadı." if is_tr else "npm not found on PATH."), base_pkg
             cmd = [npm_exe, "uninstall", "-g", base_pkg]
             proc = _run_isolated_cmd(cmd, timeout=90)
@@ -1177,9 +1343,6 @@ def uninstall_library_tool(
             return False, f"npm ({base_pkg}): {err_line}", raw
 
         if tool.mcp_command == "uvx" or cmd_text.startswith(("uvx ", "uv ")):
-            uv_exe = shutil.which("uv.exe") or shutil.which("uv")
-            if not uv_exe:
-                return False, ("uv bulunamadı." if is_tr else "uv not found on PATH."), cmd_text
             args_src = list(tool.mcp_args) if tool.mcp_command == "uvx" and tool.mcp_args else cmd_text.split()[1:]
             pkg_spec = ""
             idx = 0
@@ -1196,15 +1359,7 @@ def uninstall_library_tool(
             clean_pkg = re.split(r"==|@", pkg_spec, maxsplit=1)[0]
             if not clean_pkg:
                 return False, ("uv paket adı bulunamadı." if is_tr else "Could not determine uv package."), cmd_text
-            cmd = [uv_exe, "tool", "uninstall", clean_pkg]
-            proc = _run_isolated_cmd(cmd, timeout=60)
-            raw = _fmt_cmd_raw(cmd, proc, is_tr)
-            comb = (proc.stdout + "\n" + proc.stderr).lower()
-            if proc.returncode == 0 or "is not installed" in comb or "nothing to uninstall" in comb:
-                msg = f"uv aracı bilgisayardan kaldırıldı: {clean_pkg}" if is_tr else f"Uninstalled uv tool: {clean_pkg}"
-                return True, msg, raw
-            err_line = (proc.stderr.strip() or proc.stdout.strip() or "uv uninstall error").splitlines()[0]
-            return False, f"uv ({clean_pkg}): {err_line}", raw
+            return _uninstall_uv_tool_or_fallback(clean_pkg, is_tr)
 
         if cmd_text.startswith("git clone "):
             for sub in ("skills", "skills_disabled"):

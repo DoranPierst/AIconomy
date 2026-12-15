@@ -5,22 +5,78 @@ import csv
 import ctypes
 from ctypes import wintypes
 import io
+import json
 import os
 import pathlib
 import shutil
 import socket
 import subprocess
 import time
+from typing import Any
 import urllib.request
 
 import psutil
 
 from .catalog import ToolSpec, localized_tool_modes
-from .host_apps import NO_WINDOW, _find_blender_exe
+from .host_apps import NO_WINDOW, _find_blender_exe, clean_desktop_launch_env
 from .i18n import tr
+from .security import resolve_executable_no_cwd
+from .storage import _atomic_write_text
 
-PROTECTED_EXES = {"unity.exe", "blender.exe", "code.exe", "antigravity.exe", "explorer.exe"}
+PROTECTED_EXES = {
+    "unity.exe",
+    "blender.exe",
+    "code.exe",
+    "antigravity.exe",
+    "cursor.exe",
+    "claude.exe",
+    "codex.exe",
+    "explorer.exe",
+}
 _PY_HOST_EXES = {"python.exe", "pythonw.exe", "uv.exe", "uvx.exe"}
+_SAFE_KILLABLE_MCP_EXES = frozenset(
+    {
+        "serena.exe",
+        "serena-agent.exe",
+        "mcp-for-unity.exe",
+        "unity-mcp.exe",
+        "blender-mcp.exe",
+        "trellis-server.exe",
+        "aiconomy-bridge.exe",
+    }
+)
+_SAFE_KILLABLE_MCP_KEYWORDS = (
+    "serena",
+    "mcp-for-unity",
+    "mcpforunityserver",
+    "unity-mcp",
+    "blender-mcp",
+    "--mcp-exec",
+)
+_SERENA_READONLY_EXCLUDED_TOOLS = (
+    "create_text_file",
+    "delete_lines",
+    "delete_memory",
+    "edit_memory",
+    "execute_shell_command",
+    "insert_after_symbol",
+    "insert_at_line",
+    "insert_before_symbol",
+    "jet_brains_inline_symbol",
+    "jet_brains_move",
+    "jet_brains_rename",
+    "jet_brains_safe_delete",
+    "onboarding",
+    "rename_memory",
+    "rename_symbol",
+    "replace_content",
+    "replace_in_files",
+    "replace_lines",
+    "replace_symbol_body",
+    "safe_delete_symbol",
+    "serena_repl",
+    "write_memory",
+)
 
 _IGNORED_WIN_TITLES = {
     "",
@@ -193,11 +249,18 @@ def get_gui_window_titles(target_pids_by_img: dict[str, list[int]] | None = None
         try:
             import locale
 
+            oem_enc = "utf-8"
+            if os.name == "nt":
+                try:
+                    cp_num = int(ctypes.windll.kernel32.GetOEMCP())
+                    oem_enc = f"cp{cp_num}" if cp_num > 0 else "oem"
+                except Exception:
+                    oem_enc = locale.getpreferredencoding(False) or "utf-8"
             proc = subprocess.run(
                 ["tasklist", "/v", "/fo", "csv", "/nh", "/fi", f"IMAGENAME eq {img}"],
                 capture_output=True,
                 text=True,
-                encoding=locale.getpreferredencoding(False) or "utf-8",
+                encoding=oem_enc,
                 errors="replace",
                 timeout=2.5,
                 creationflags=NO_WINDOW,
@@ -218,18 +281,28 @@ def detect_running_dcc_apps() -> dict[str, bool]:
     pids_by_img: dict[str, list[int]] = {}
     candidates: list[tuple[int, str, str]] = []
     try:
-        for proc in psutil.process_iter(["pid", "name", "exe"]):
-            nm = (proc.info.get("name") or "").lower()
-            pid = int(proc.info.get("pid") or 0)
-            exe = (proc.info.get("exe") or "").lower()
-            if nm == "unity.exe" and "unity hub" not in exe:
-                pids_by_img.setdefault("Unity.exe", []).append(pid)
-                candidates.append((pid, "unity", exe))
-            elif nm == "blender.exe":
-                pids_by_img.setdefault("blender.exe", []).append(pid)
-                candidates.append((pid, "blender", exe))
-            elif nm == "trellis-server.exe":
-                running["trellis_server"] = True
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                nm = (proc.info.get("name") or "").lower()
+                if nm not in ("unity.exe", "blender.exe", "trellis-server.exe"):
+                    continue
+                pid = int(proc.info.get("pid") or 0)
+                if nm == "unity.exe":
+                    exe = (proc.exe() or "").lower()
+                    if "unity hub" in exe:
+                        continue
+                    cmd_low = " ".join(str(x).lower() for x in (proc.cmdline() or []))
+                    if "-batchmode" in cmd_low or "assetimportworker" in cmd_low:
+                        continue
+                    pids_by_img.setdefault("Unity.exe", []).append(pid)
+                    candidates.append((pid, "unity", exe))
+                elif nm == "blender.exe":
+                    pids_by_img.setdefault("blender.exe", []).append(pid)
+                    candidates.append((pid, "blender", ""))
+                elif nm == "trellis-server.exe":
+                    running["trellis_server"] = True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
     except Exception:
         pass
 
@@ -294,6 +367,9 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
             elif nm == "unity.exe":
                 if "unity hub" in exe.lower():
                     continue
+                cmd_low = cmd_joined.lower()
+                if "-batchmode" in cmd_low or "assetimportworker" in cmd_low:
+                    continue
                 pids_by_img.setdefault("Unity.exe", []).append(pid)
                 dcc_procs.append((pid, "unity", exe, cmdline))
 
@@ -348,6 +424,8 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
 
         elif kind == "blender":
             blend_files = [a for a in cmdline if a.lower().endswith(".blend")]
+            cmd_low = [str(a).lower() for a in cmdline]
+            is_batch_render = "-b" in cmd_low or "--background" in cmd_low
             if w_title:
                 live["blender_open"] = "1"
                 live["blender_pid"] = str(pid)
@@ -363,6 +441,13 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                         f"Blender açık: {w_title} (PID {pid})"
                         if is_tr
                         else f"Blender open: {w_title} (PID {pid})"
+                    )
+            elif is_batch_render:
+                if "blender_open" not in live:
+                    live["blender"] = (
+                        f"Arka plan render: blender.exe (PID {pid})"
+                        if is_tr
+                        else f"Headless batch render: blender.exe (PID {pid})"
                     )
             elif "blender_open" not in live:
                 live["blender_zombie_pid"] = str(pid)
@@ -392,18 +477,45 @@ def find_port_owner(port: int) -> tuple[int | None, str]:
     return None, ""
 
 
-def kill_zombie_port_process(port: int, lang: str = "en") -> tuple[bool, str]:
-    """Terminate a stuck background server holding ``port`` while protecting visible GUI editors."""
+def _is_safe_managed_port_process(proc: psutil.Process, port: int, blender_port: int = 9876) -> bool:
+    """Verify ``proc`` is an AIconomy-managed MCP server (never an unrelated user app or headless render)."""
+    try:
+        nm = (proc.name() or "").lower()
+        cmd_tokens = [str(x).lower() for x in (proc.cmdline() or [])]
+        cmd_s = " ".join(cmd_tokens)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+
+    if nm == "blender.exe":
+        if port != int(blender_port or 9876):
+            return False
+        if "-b" in cmd_tokens or "--background" in cmd_tokens:
+            return False
+        return True
+    if nm in _SAFE_KILLABLE_MCP_EXES:
+        return True
+    if nm in (_PY_HOST_EXES | {"node.exe", "aiconomy.exe"}):
+        return any(kw in cmd_s for kw in _SAFE_KILLABLE_MCP_KEYWORDS)
+    return False
+
+
+def kill_zombie_port_process(port: int, lang: str = "en", blender_port: int = 9876) -> tuple[bool, str]:
+    """Terminate a stuck AIconomy-managed background server on ``port`` while protecting user apps & editors."""
     is_tr = lang == "tr"
+    eff_b_port = int(blender_port or 9876)
     cleaned_extra: list[str] = []
-    if port == 9876:
-        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+    if port == eff_b_port:
+        for p in psutil.process_iter(["pid", "name"]):
             try:
                 nm = (p.info.get("name") or "").lower()
-                cmd_s = " ".join(str(x).lower() for x in (p.info.get("cmdline") or []))
-                if nm == "blender-mcp.exe" or (nm in ("uv.exe", "uvx.exe") and "blender-mcp" in cmd_s):
-                    p.terminate()
+                if nm == "blender-mcp.exe":
+                    _terminate_all([p], nm, wait_timeout=1.5)
                     cleaned_extra.append(f"{nm} (PID {p.info['pid']})")
+                elif nm in ("uv.exe", "uvx.exe"):
+                    cmd_s = " ".join(str(x).lower() for x in (p.cmdline() or []))
+                    if "blender-mcp" in cmd_s:
+                        _terminate_all([p], nm, wait_timeout=1.5)
+                        cleaned_extra.append(f"{nm} (PID {p.info['pid']})")
             except Exception:
                 pass
 
@@ -433,11 +545,15 @@ def kill_zombie_port_process(port: int, lang: str = "en") -> tuple[bool, str]:
         return False, msg
     try:
         proc = psutil.Process(pid)
-        proc.terminate()
-        try:
-            proc.wait(timeout=3.0)
-        except psutil.TimeoutExpired:
-            proc.kill()
+        if not _is_safe_managed_port_process(proc, port, blender_port=eff_b_port):
+            msg = (
+                f"Port :{port} harici sürece ({name}, PID {pid}) ait; veri kaybını önlemek için korundu."
+                if is_tr
+                else f"Port :{port} belongs to external process ({name}, PID {pid}); left running to prevent data loss."
+            )
+            return False, msg
+        _terminate_all([proc], name, wait_timeout=3.0)
+        _wait_for_port_release(port, timeout=1.5)
         extra_note = f" + {', '.join(cleaned_extra)}" if cleaned_extra else ""
         msg = (
             f"Port :{port} üzerindeki süreç temizlendi ({name}, PID {pid}{extra_note})."
@@ -462,7 +578,7 @@ def _find_managed_processes(
     """Find only processes explicitly managed by AIconomy (never matches by port ownership)."""
     out: list[psutil.Process] = []
     self_pid = os.getpid()
-    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+    for p in psutil.process_iter(["pid", "name"]):
         try:
             if p.info.get("pid") == self_pid:
                 continue
@@ -471,7 +587,7 @@ def _find_managed_processes(
                 out.append(p)
                 continue
             if nm in _PY_HOST_EXES and host_keywords:
-                cmd_s = " ".join(str(x).lower() for x in (p.info.get("cmdline") or []))
+                cmd_s = " ".join(str(x).lower() for x in (p.cmdline() or []))
                 if any(k in cmd_s for k in host_keywords) and all(k in cmd_s for k in require_all):
                     out.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
@@ -482,7 +598,22 @@ def _find_managed_processes(
 def _terminate_all(procs: list[psutil.Process], label: str, wait_timeout: float = 3.5) -> list[str]:
     stopped: list[str] = []
     targeted: list[psutil.Process] = []
+    seen_pids: set[int] = {os.getpid()}
     for p in procs:
+        if p.pid in seen_pids:
+            continue
+        seen_pids.add(p.pid)
+        try:
+            for ch in p.children(recursive=True):
+                if ch.pid not in seen_pids:
+                    seen_pids.add(ch.pid)
+                    try:
+                        ch.terminate()
+                        targeted.append(ch)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
         try:
             p.terminate()
             targeted.append(p)
@@ -501,6 +632,18 @@ def _terminate_all(procs: list[psutil.Process], label: str, wait_timeout: float 
         if still_alive:
             psutil.wait_procs(still_alive, timeout=1.5)
     return stopped
+
+
+def _wait_for_port_release(port: int, timeout: float = 2.5) -> None:
+    """Wait until no TCP listener holds ``port`` (or ``timeout`` elapses)."""
+    if port <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        owner_pid, _ = find_port_owner(port)
+        if not owner_pid:
+            return
+        time.sleep(0.15)
 
 
 def wait_for_started_ports(ports: list[int], timeout: float = 2.5) -> None:
@@ -584,7 +727,7 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
     # Also find frozen AIconomy.exe --mcp-exec / aiconomy-bridge.exe child bridge processes (never self)
     self_pid = os.getpid()
     bridge_exes: list[psutil.Process] = []
-    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+    for p in psutil.process_iter(["pid", "name"]):
         try:
             if p.info.get("pid") == self_pid:
                 continue
@@ -592,7 +735,7 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
             if nm == "aiconomy-bridge.exe":
                 bridge_exes.append(p)
             elif nm == "aiconomy.exe":
-                cmd_s = " ".join(str(x).lower() for x in (p.info.get("cmdline") or []))
+                cmd_s = " ".join(str(x).lower() for x in (p.cmdline() or []))
                 if "--mcp-exec" in cmd_s:
                     bridge_exes.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
@@ -606,20 +749,19 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
         for p in procs:
             if p.pid in seen_pids or p.pid == self_pid:
                 continue
-            # Also terminate direct children of --mcp-exec bridges (npx/node/uvx)
-            if label == "MCP Bridge":
-                try:
-                    for ch in p.children(recursive=True):
-                        if ch.pid not in seen_pids and ch.pid != self_pid:
-                            seen_pids.add(ch.pid)
-                            try:
-                                ch.terminate()
-                                all_procs.append(ch)
-                                stopped_pids.add(ch.pid)
-                            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                                pass
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
+            # Terminate full child trees (pyright, OmniSharp, dashboard WebView, npx/node/uvx) for all managed servers
+            try:
+                for ch in p.children(recursive=True):
+                    if ch.pid not in seen_pids and ch.pid != self_pid:
+                        seen_pids.add(ch.pid)
+                        try:
+                            ch.terminate()
+                            all_procs.append(ch)
+                            stopped_pids.add(ch.pid)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
             seen_pids.add(p.pid)
             try:
                 p.terminate()
@@ -659,19 +801,20 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
         if force_list:
             psutil.wait_procs(force_list, timeout=1.5)
 
-    # Confirm OS TCP ports previously held by terminated PIDs are completely released
+    # Confirm OS TCP ports previously held by terminated PIDs are completely released (dynamic across configured tool ports)
     if stopped_pids:
-        deadline = time.monotonic() + 1.5
+        ports_to_check = {int(t.port) for t in tools if t.port} | {8080, 9121, 8790, b_port}
+        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             still_bound = False
-            for p_num in (8080, 9121, 8790, b_port):
+            for p_num in ports_to_check:
                 cur_pid, _ = find_port_owner(p_num)
                 if cur_pid and cur_pid in stopped_pids:
                     still_bound = True
                     break
             if not still_bound:
                 break
-            time.sleep(0.2)
+            time.sleep(0.15)
 
     if not stopped_labels:
         msg = "Çalışan yönetilen servis yok." if is_tr else "No managed services were running."
@@ -680,6 +823,35 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
     joined = ", ".join(stopped_labels)
     msg = f"Durduruldu: {joined}." if is_tr else f"Stopped: {joined}."
     return len(stopped_labels), msg
+
+
+def _ensure_serena_readonly_context_yaml(data_dir: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Materialize a Serena context YAML that excludes all editing/shell tools even when base_modes includes editing."""
+    if data_dir is not None:
+        ctx_path = data_dir / "serena-readonly-context.yml"
+    else:
+        base = os.environ.get("LOCALAPPDATA") or str(pathlib.Path.home() / "AppData" / "Local")
+        ctx_path = pathlib.Path(base) / "AIconomy" / "data" / "serena-readonly-context.yml"
+    ctx_path.parent.mkdir(parents=True, exist_ok=True)
+    excluded_lines = "\n".join(f"  - {tname}" for tname in _SERENA_READONLY_EXCLUDED_TOOLS)
+    yaml_txt = (
+        "description: AIconomy strict read-only analysis context for Serena MCP\n"
+        "prompt: |\n"
+        "  You are running in AIconomy strict Read-Only (Planning/Analysis) mode.\n"
+        "  Use Serena's read-only LSP navigation, symbol search, and diagnostics tools.\n"
+        "  File modification and shell execution tools are disabled in this mode.\n"
+        "excluded_tools:\n"
+        f"{excluded_lines}\n"
+        "included_optional_tools: []\n"
+        "tool_description_overrides: {}\n"
+    )
+    try:
+        existing = ctx_path.read_text(encoding="utf-8") if ctx_path.is_file() else ""
+        if existing != yaml_txt:
+            _atomic_write_text(ctx_path, yaml_txt)
+        return ctx_path
+    except OSError:
+        return None
 
 
 def enforce_tool_runtime_state(
@@ -734,9 +906,17 @@ def enforce_tool_runtime_state(
                 ),
                 "Unity MCP",
             )
+            _wait_for_port_release(port, timeout=2.0)
             return f" ({', '.join(killed)} {'durduruldu' if is_tr else 'stopped'})" if killed else ""
         if not allow_start:
             return ""
+        try:
+            from .environment import enable_unity_mcp_auto_start, find_unity_editors, find_unity_hub_exe
+
+            if find_unity_editors() or find_unity_hub_exe():
+                enable_unity_mcp_auto_start(port=port, lang=lang)
+        except Exception:
+            pass
         if restart_if_running:
             _terminate_all(
                 _find_managed_processes(
@@ -745,6 +925,7 @@ def enforce_tool_runtime_state(
                 ),
                 "Unity MCP",
             )
+            _wait_for_port_release(port, timeout=2.5)
         owner_pid, _owner_name = find_port_owner(port)
         if not owner_pid:
             local_bin = pathlib.Path.home() / ".local" / "bin"
@@ -755,25 +936,29 @@ def enforce_tool_runtime_state(
                     cmd = [str(cand), "--transport", "http", "--http-host", "127.0.0.1", "--http-port", str(port)]
                     break
             if cmd is None:
-                which_exe = shutil.which("mcp-for-unity") or shutil.which("unity-mcp")
-                if which_exe:
+                which_exe = resolve_executable_no_cwd("mcp-for-unity")
+                if not (which_exe and pathlib.Path(which_exe).is_file()):
+                    which_exe = resolve_executable_no_cwd("unity-mcp")
+                if which_exe and pathlib.Path(which_exe).is_file():
                     cmd = [which_exe, "--transport", "http", "--http-host", "127.0.0.1", "--http-port", str(port)]
-                elif shutil.which("uvx"):
-                    cmd = [
-                        "uvx",
-                        "--python",
-                        "3.12",
-                        "mcpforunityserver",
-                        "--transport",
-                        "http",
-                        "--http-host",
-                        "127.0.0.1",
-                        "--http-port",
-                        str(port),
-                    ]
+                else:
+                    uvx_exe = resolve_executable_no_cwd("uvx")
+                    if uvx_exe and pathlib.Path(uvx_exe).is_file():
+                        cmd = [
+                            uvx_exe,
+                            "--python",
+                            "3.12",
+                            "mcpforunityserver",
+                            "--transport",
+                            "http",
+                            "--http-host",
+                            "127.0.0.1",
+                            "--http-port",
+                            str(port),
+                        ]
             if cmd:
                 try:
-                    subprocess.Popen(cmd, creationflags=NO_WINDOW)
+                    subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env())
                     return f" (Unity MCP :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
                     return ""
@@ -791,6 +976,7 @@ def enforce_tool_runtime_state(
                 ),
                 "Serena",
             )
+            _wait_for_port_release(port, timeout=2.0)
             return f" ({', '.join(killed)} {'durduruldu' if is_tr else 'stopped'})" if killed else ""
         if not allow_start:
             return ""
@@ -803,12 +989,20 @@ def enforce_tool_runtime_state(
                 ),
                 "Serena",
             )
+            _wait_for_port_release(port, timeout=2.5)
         owner_pid, _ = find_port_owner(port)
         if not owner_pid:
             local_cand = pathlib.Path.home() / ".local" / "bin" / "serena.exe"
-            serena_bin = str(local_cand) if local_cand.is_file() else (shutil.which("serena.exe") or shutil.which("serena") or "")
+            if local_cand.is_file():
+                serena_bin = str(local_cand)
+            else:
+                resolved_s = resolve_executable_no_cwd("serena")
+                serena_bin = resolved_s if (resolved_s and pathlib.Path(resolved_s).is_file()) else ""
             if serena_bin:
-                serena_mode = "editing" if int(tool.mode_index) == 1 else "planning"
+                is_editing = int(tool.mode_index) == 1
+                serena_mode = "editing" if is_editing else "planning"
+                ro_ctx = None if is_editing else _ensure_serena_readonly_context_yaml()
+                ctx_arg = str(ro_ctx) if (ro_ctx is not None and ro_ctx.is_file()) else "desktop-app"
                 cmd = [
                     serena_bin,
                     "start-mcp-server",
@@ -818,6 +1012,8 @@ def enforce_tool_runtime_state(
                     "127.0.0.1",
                     "--port",
                     str(port),
+                    "--context",
+                    ctx_arg,
                     "--mode",
                     serena_mode,
                     "--mode",
@@ -828,9 +1024,18 @@ def enforce_tool_runtime_state(
                     cmd.extend(["--project", proj_dir])
                 opt_map = {o.key: o.enabled for o in tool.options}
                 if opt_map.get("no_dashboard", True):
-                    cmd.extend(["--open-web-dashboard", "False", "--enable-gui-log-window", "False"])
+                    cmd.extend(
+                        [
+                            "--enable-web-dashboard",
+                            "False",
+                            "--open-web-dashboard",
+                            "False",
+                            "--enable-gui-log-window",
+                            "False",
+                        ]
+                    )
                 try:
-                    subprocess.Popen(cmd, creationflags=NO_WINDOW)
+                    subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env())
                     return f" (Serena :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
                     return ""
@@ -981,6 +1186,36 @@ def resolve_disk_location(
     return "Kapsam: Global" if is_tr else "Scope: Global"
 
 
+def probe_unity_mcp_instances(port: int, timeout: float = 1.5) -> tuple[bool, list[dict[str, Any]], str]:
+    """Query `mcp-for-unity` `/api/instances` directly over loopback to verify live Unity Editor sessions.
+
+    Returns ``(endpoint_supported, instances_list, error_detail)``.
+    """
+    import http.client
+
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        conn.request("GET", "/api/instances", headers={"Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        raw = resp.read(16384).decode("utf-8", errors="replace")
+        if resp.status != 200:
+            return False, [], f"HTTP {resp.status}"
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get("instances"), list):
+            insts = [x for x in data["instances"] if isinstance(x, dict)]
+            return True, insts, ""
+        return False, [], "Unexpected JSON schema"
+    except Exception as exc:
+        return False, [], str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def probe_tool_health(
     tool: ToolSpec,
     active_skills_count: int,
@@ -1078,14 +1313,39 @@ def probe_tool_health(
         if not blender_window_open:
             if zombie_pid:
                 return False, "warn", tr(lang, "st_blender_zombie", pid=zombie_pid), -1, loc_detail, loc_detail
+            if _find_blender_exe() is None:
+                miss_app = (
+                    "Bilgisayarda Blender kurulumu bulunamadı. Kurulum merkezinden tek tıkla kurabilirsiniz."
+                    if lang == "tr"
+                    else "Blender is not installed on this PC. Open Setup to install it."
+                )
+                return False, "warn", tr(lang, "st_app_not_installed", app="Blender"), -1, miss_app, loc_detail
             return False, "idle", tr(lang, "st_blender_closed", port=port), -1, loc_detail, loc_detail
 
         t0 = time.perf_counter()
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.65):
                 ms = max(1, int((time.perf_counter() - t0) * 1000))
+                mcp_cmd = (tool.mcp_command or "uvx").strip()
+                if mcp_cmd and not resolve_executable_no_cwd(mcp_cmd):
+                    miss_det = (
+                        f"Blender soketi (:{port}) açık ama AI istemcilerinin köprüyü başlatması için '{mcp_cmd}' bulunamadı."
+                        if lang == "tr"
+                        else f"Blender socket (:{port}) is open, but '{mcp_cmd}' was not found on PATH for AI clients."
+                    )
+                    return False, "warn", tr(lang, "st_missing_cmd", cmd=mcp_cmd), ms, miss_det, loc_detail
                 return True, "ok", tr(lang, "st_running", ms=ms), ms, f"127.0.0.1:{port} active", loc_detail
         except OSError as exc:
+            from .environment import inspect_blender_mcp_addon
+
+            addon_ok, _ = inspect_blender_mcp_addon()
+            if not addon_ok:
+                ad_det = (
+                    "Blender açık ancak Blender MCP eklentisi (blender_mcp.py) kurulu değil. Kurulum merkezinden tek tıkla kurun."
+                    if lang == "tr"
+                    else "Blender is open, but the Blender MCP addon (blender_mcp.py) is not installed. Use Setup to install it."
+                )
+                return False, "warn", tr(lang, "st_addon_missing"), -1, ad_det, loc_detail
             return False, "warn", tr(lang, "st_blender_no_sock", port=port), -1, str(exc), loc_detail
 
     if tool.port:
@@ -1101,15 +1361,76 @@ def probe_tool_health(
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.65):
                 ms = max(1, int((time.perf_counter() - t0) * 1000))
-                if tool.health_url:
+                if tool.id == "unity_mcp":
+                    inst_ok, insts, _inst_err = probe_unity_mcp_instances(port, timeout=0.9)
+                    if inst_ok:
+                        if not insts:
+                            no_sess_det = (
+                                f"MCP sunucusu (:{port}) açık ancak Unity Editör köprüsü bağlı değil (0 oturum). "
+                                "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı olması için Advanced -> Auto-Start on Load açın)."
+                                if lang == "tr"
+                                else f"MCP server (:{port}) is running, but no Unity Editor session is connected (0 sessions). "
+                                "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
+                            )
+                            return False, "warn", tr(lang, "st_unity_no_session", port=port), ms, no_sess_det, loc_detail
+                        proj_names = ", ".join(
+                            str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3]
+                        )
+                        return (
+                            True,
+                            "ok",
+                            tr(lang, "st_running", ms=ms),
+                            ms,
+                            f"Unity MCP OK ({len(insts)} session: {proj_names})",
+                            loc_detail,
+                        )
+                if tool.health_url and tool.health_url != "None":
+                    import http.client
+                    import urllib.parse
+
+                    eff_url = f"http://127.0.0.1:{port}/health" if tool.id == "trellis" else tool.health_url
                     try:
-                        with urllib.request.urlopen(tool.health_url, timeout=1.2) as resp:
+                        parsed_h = urllib.parse.urlparse(eff_url)
+                        if parsed_h.scheme == "http" and parsed_h.hostname in ("127.0.0.1", "localhost"):
+                            h_conn = http.client.HTTPConnection(
+                                parsed_h.hostname, int(parsed_h.port or port), timeout=1.2
+                            )
+                            try:
+                                path_q = parsed_h.path or "/"
+                                if parsed_h.query:
+                                    path_q = f"{path_q}?{parsed_h.query}"
+                                h_conn.request("GET", path_q, headers={"Connection": "close"})
+                                h_resp = h_conn.getresponse()
+                                body = h_resp.read(64).decode("utf-8", errors="replace").strip()
+                                if 200 <= h_resp.status < 400:
+                                    return True, "ok", tr(lang, "st_running", ms=ms), ms, f"HTTP {h_resp.status}: {body}", loc_detail
+                                return False, "error", tr(lang, "st_http_err", port=port), ms, f"HTTP {h_resp.status}: {body}", loc_detail
+                            finally:
+                                h_conn.close()
+                        with urllib.request.urlopen(eff_url, timeout=1.2) as resp:
                             body = resp.read(64).decode("utf-8", errors="replace").strip()
                             return True, "ok", tr(lang, "st_running", ms=ms), ms, f"HTTP 200: {body}", loc_detail
                     except Exception as exc:
                         return False, "error", tr(lang, "st_http_err", port=port), ms, str(exc), loc_detail
                 return True, "ok", tr(lang, "st_running", ms=ms), ms, f"127.0.0.1:{port} TCP OK", loc_detail
         except OSError as exc:
+            if tool.id == "unity_mcp":
+                from .environment import find_unity_editors, find_unity_hub_exe, find_unity_mcp_server_exe
+
+                if not find_unity_editors() and not find_unity_hub_exe():
+                    u_miss = (
+                        "Bilgisayarda Unity veya Unity Hub kurulu değil. Kurulum merkezinden tek tıkla kurabilirsiniz."
+                        if lang == "tr"
+                        else "Unity / Unity Hub is not installed on this PC. Open Setup to install it."
+                    )
+                    return False, "warn", tr(lang, "st_app_not_installed", app="Unity"), -1, u_miss, loc_detail
+                if find_unity_mcp_server_exe() is None and not resolve_executable_no_cwd("uvx"):
+                    s_miss = (
+                        "Unity MCP sunucusu için uv / uvx bulunamadı. Kurulum merkezinden tek tıkla kurabilirsiniz."
+                        if lang == "tr"
+                        else "uv / uvx is missing for Unity MCP server. Open Setup to install automatically."
+                    )
+                    return False, "warn", tr(lang, "st_missing_cmd", cmd="uvx"), -1, s_miss, loc_detail
             if tool.id == "trellis":
                 cli_exe = pathlib.Path(tool.param_value) / "runtime" / "trellis-cli.exe"
                 if cli_exe.is_file():
@@ -1136,18 +1457,46 @@ def probe_tool_health(
         home = pathlib.Path.home()
         act_dir = home / ".agents" / "skills" / tool.id
         dis_dir = home / ".agents" / "skills_disabled" / tool.id
-        agy_root = home / ".gemini" / "config" / "skills"
-        has_agy = (agy_root / tool.id).is_dir() or (
-            agy_root.is_dir() and any(c.name.startswith(f"{tool.id}__") for c in agy_root.iterdir() if c.is_dir())
-        )
         want_agy = bool(tool.clients.get("AGY", False))
         want_agents = bool(tool.clients.get("CDX", False) or tool.clients.get("CLD", False) or tool.clients.get("CUR", False))
-        if (want_agy and has_agy and (not want_agents or act_dir.is_dir())) or (
-            want_agents and not want_agy and act_dir.is_dir()
+        is_proj_scope = (
+            getattr(tool, "scope_selectable", True)
+            and tool.project_scope != "GLOBAL"
+            and tool.project_scope in projects_map
+        )
+        if is_proj_scope:
+            p_base = pathlib.Path(projects_map[tool.project_scope])
+            p_agy_root = p_base / ".agent" / "skills"
+            p_ag_root = p_base / ".agents" / "skills"
+            has_agy = (p_agy_root / tool.id).is_dir() or (
+                p_agy_root.is_dir() and any(c.name.startswith(f"{tool.id}__") for c in p_agy_root.iterdir() if c.is_dir())
+            )
+            has_agents = (p_ag_root / tool.id).is_dir() or (
+                p_ag_root.is_dir() and any(c.name.startswith(f"{tool.id}__") for c in p_ag_root.iterdir() if c.is_dir())
+            )
+            target_ref = str(p_agy_root if want_agy else p_ag_root)
+        else:
+            agy_root = home / ".gemini" / "config" / "skills"
+            has_agy = (agy_root / tool.id).is_dir() or (
+                agy_root.is_dir() and any(c.name.startswith(f"{tool.id}__") for c in agy_root.iterdir() if c.is_dir())
+            )
+            has_agents = act_dir.is_dir()
+            target_ref = str(agy_root if want_agy else act_dir)
+
+        if (want_agy and has_agy and (not want_agents or has_agents)) or (
+            want_agents and not want_agy and has_agents
         ):
-            return True, "ok", tr(lang, "st_ready"), 1, str(agy_root if want_agy else act_dir), loc_detail
+            return True, "ok", tr(lang, "st_ready"), 1, target_ref, loc_detail
         if act_dir.is_dir() or dis_dir.is_dir():
             return True, "idle", tr(lang, "st_ready"), 1, str(act_dir if act_dir.is_dir() else dis_dir), loc_detail
         return False, "warn", tr(lang, "st_not_installed"), -1, str(act_dir), loc_detail
+
+    if tool.mcp_command and not resolve_executable_no_cwd(tool.mcp_command):
+        miss_std = (
+            f"'{tool.mcp_command}' komutu bilgisayarda bulunamadı. Kurulum merkezinden kurabilirsiniz."
+            if lang == "tr"
+            else f"Command '{tool.mcp_command}' was not found on this PC. Open Setup to install it."
+        )
+        return False, "warn", tr(lang, "st_missing_cmd", cmd=tool.mcp_command), -1, miss_std, loc_detail
 
     return True, "ok", tr(lang, "st_ready"), 2, tool.mcp_command or tool.install_cmd or "stdio", loc_detail

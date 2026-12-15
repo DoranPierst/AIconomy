@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import os
 import pathlib
 import threading
@@ -135,6 +136,11 @@ class SettingsDialog(QDialog):
             self.client_vis_checks[code] = cb
             clients_row.addWidget(cb)
         clients_row.addStretch()
+        btn_reset_vis = QPushButton(tr(self.lang, "set_clients_reset_det"))
+        btn_reset_vis.setToolTip(tr(self.lang, "set_clients_reset_det_tip"))
+        btn_reset_vis.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reset_vis.clicked.connect(self._on_reset_visible_clients_to_detected)
+        clients_row.addWidget(btn_reset_vis)
         fl.addRow(tr(self.lang, "set_clients_lbl"), clients_row)
 
         lay.addWidget(form_card)
@@ -150,14 +156,19 @@ class SettingsDialog(QDialog):
         self.tray_cb.toggled.connect(self._on_tray_toggled)
         bl.addWidget(self.tray_cb)
 
+        ws_tools = self.main_win.workspace_tools()
+        has_dcc_ws = any(t.id in ("unity_mcp", "unity_pipeline", "blender_mcp") for t in ws_tools)
         self.auto_detect_cb = QCheckBox(tr(self.lang, "set_autodetect_cb"))
         self.auto_detect_cb.setChecked(bool(self.main_win.meta.get("auto_detect_apps", True)))
         self.auto_detect_cb.toggled.connect(self._on_autodetect_toggled)
+        self.auto_detect_cb.setVisible(has_dcc_ws)
         bl.addWidget(self.auto_detect_cb)
 
+        has_port_ws = any(bool(t.port) for t in ws_tools)
         self.auto_stop_idle_cb = QCheckBox(tr(self.lang, "set_autostop_idle_cb"))
         self.auto_stop_idle_cb.setChecked(bool(self.main_win.meta.get("auto_stop_idle_http", False)))
         self.auto_stop_idle_cb.toggled.connect(self._on_autostop_idle_toggled)
+        self.auto_stop_idle_cb.setVisible(has_port_ws)
         bl.addWidget(self.auto_stop_idle_cb)
 
         lay.addWidget(beh_card)
@@ -187,6 +198,16 @@ class SettingsDialog(QDialog):
         self.main_win._no_client_seconds = 0
         self.main_win._save_state()
 
+    def _on_reset_visible_clients_to_detected(self) -> None:
+        self.main_win.meta.pop("visible_clients", None)
+        vis_now = set(self.main_win.get_visible_client_codes())
+        for code, cb in self.client_vis_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(code in vis_now)
+            cb.blockSignals(False)
+        self.main_win._save_state()
+        self.main_win._refresh_table()
+
     def _on_visible_client_toggled(self, code: str, checked: bool) -> None:
         selected = [c for c, _ in AI_CLIENTS if self.client_vis_checks[c].isChecked()]
         if not selected:
@@ -201,12 +222,14 @@ class SettingsDialog(QDialog):
 
     # --- TAB 1: API KEYS (DYNAMIC DPAPI VAULT) ---
     def _collect_vault_key_rows(self) -> list[tuple[str, str]]:
-        rows: list[tuple[str, str]] = [("GITHUB_TOKEN", tr(self.lang, "set_key_github"))]
-        seen: set[str] = {"GITHUB_TOKEN"}
+        rows: list[tuple[str, str]] = []
+        seen: set[str] = set()
 
-        for t in self.main_win.tools:
-            if not getattr(t, "in_workspace", True) or not t.vault_key_name:
-                continue
+        ws_ordered = sorted(
+            [t for t in self.main_win.tools if getattr(t, "in_workspace", True) and t.vault_key_name],
+            key=lambda x: (0 if x.enabled else 1, x.name.lower()),
+        )
+        for t in ws_ordered:
             k_name = t.vault_key_name.strip()
             if not k_name or k_name in seen:
                 continue
@@ -214,7 +237,12 @@ class SettingsDialog(QDialog):
             desc_txt = localized_tool_text(t, "vault_key_desc", self.lang)
             if not desc_txt:
                 desc_txt = tr(self.lang, "set_key_for_tool", name=t.name)
-            rows.append((k_name, desc_txt))
+            st_tag = tr(self.lang, "set_key_status_on" if t.enabled else "set_key_status_off")
+            rows.append((k_name, f"[{st_tag}] {desc_txt}"))
+
+        if "GITHUB_TOKEN" not in seen:
+            seen.add("GITHUB_TOKEN")
+            rows.append(("GITHUB_TOKEN", tr(self.lang, "set_key_github")))
 
         for saved_k in sorted(self.main_win.vault._read_map().keys()):
             if not saved_k or saved_k in seen:
@@ -402,11 +430,15 @@ class SettingsDialog(QDialog):
         if not self.main_win.vault.unlock(pwd):
             QMessageBox.warning(self, tr(self.lang, "set_pin_dlg_unlock_title"), tr(self.lang, "set_pin_err_wrong"))
             return False
+        if self.main_win.store.flush_pending_vault_migrations(self.main_win.meta, self.main_win.vault):
+            self.main_win._save_state()
         msg = tr(self.lang, "msg_pin_unlocked")
         self.main_win.logs.add("INFO", tr(self.lang, "settings_tab_keys"), msg)
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
         self._refresh_pin_and_key_rows()
+        self.main_win._refresh_table()
+        self.main_win._refresh_plugins_tab()
         self.main_win.run_health_scan()
         self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
         return True
@@ -422,7 +454,7 @@ class SettingsDialog(QDialog):
         )
         if not ok1:
             return
-        if len(pwd1.strip()) < 4:
+        if len(pwd1) < 4 or not pwd1.strip():
             QMessageBox.warning(self, tr(self.lang, "set_pin_dlg_set_title"), tr(self.lang, "set_pin_err_short"))
             return
         pwd2, ok2 = QInputDialog.getText(
@@ -442,6 +474,8 @@ class SettingsDialog(QDialog):
             self.main_win.set_status(msg)
             self.main_win._refresh_logs_tab()
             self._refresh_pin_and_key_rows()
+            self.main_win._refresh_table()
+            self.main_win._refresh_plugins_tab()
             self.main_win.run_health_scan()
             self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
 
@@ -452,6 +486,8 @@ class SettingsDialog(QDialog):
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
         self._refresh_pin_and_key_rows()
+        self.main_win._refresh_table()
+        self.main_win._refresh_plugins_tab()
         self.main_win.run_health_scan()
         self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
 
@@ -464,6 +500,8 @@ class SettingsDialog(QDialog):
             self.main_win.set_status(msg)
             self.main_win._refresh_logs_tab()
             self._refresh_pin_and_key_rows()
+            self.main_win._refresh_table()
+            self.main_win._refresh_plugins_tab()
             self.main_win.run_health_scan()
             self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
 
@@ -480,6 +518,8 @@ class SettingsDialog(QDialog):
         self.main_win.logs.add("INFO", tr(self.lang, "settings_tab_keys"), msg)
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
+        self.main_win._refresh_table()
+        self.main_win._refresh_plugins_tab()
         self.main_win.run_health_scan()
         self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
         btn = self.vault_save_btns[key_name]
@@ -579,9 +619,12 @@ class SettingsDialog(QDialog):
         path_val = pmap.pop(old_key, "")
         if path_val:
             pmap[new_key] = path_val
+            need_restart = False
             for t in self.main_win.tools:
                 if t.project_scope == old_key:
                     t.project_scope = new_key
+                    if t.id in ("serena", "unity_mcp") and t.enabled:
+                        need_restart = True
             presets = self.main_win.meta.get("custom_presets")
             if isinstance(presets, dict):
                 for pdata in presets.values():
@@ -593,7 +636,10 @@ class SettingsDialog(QDialog):
             self.main_win._save_state()
             self.main_win._rebuild_project_filter_combo()
             self.main_win._refresh_table()
-            self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+            self.main_win._sync_live_environment_async(
+                target_tools=list(self.main_win.tools),
+                restart_running=need_restart,
+            )
             self.main_win.set_status(tr(self.lang, "msg_proj_renamed", name=new_key))
             self._reload_projects()
 
@@ -609,9 +655,12 @@ class SettingsDialog(QDialog):
         if ans != QMessageBox.StandardButton.Yes:
             return
         removed_dir_str = self.main_win.projects_map.pop(key, "")
+        need_restart = False
         for t in self.main_win.tools:
             if t.project_scope == key:
                 t.project_scope = "GLOBAL"
+                if t.id in ("serena", "unity_mcp") and t.enabled:
+                    need_restart = True
             if removed_dir_str and t.param_value == removed_dir_str and t.id not in ("serena", "unity_mcp", "blender_mcp"):
                 t.param_value = ""
         presets = self.main_win.meta.get("custom_presets")
@@ -633,7 +682,10 @@ class SettingsDialog(QDialog):
                 args=(pathlib.Path(removed_dir_str), tools_snap, lang_snap),
                 daemon=True,
             ).start()
-        self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+        self.main_win._sync_live_environment_async(
+            target_tools=list(self.main_win.tools),
+            restart_running=need_restart,
+        )
         self.main_win.set_status(tr(self.lang, "msg_proj_removed", name=key))
         self._reload_projects()
 
@@ -670,13 +722,23 @@ class SettingsDialog(QDialog):
         pl = QVBoxLayout(paths_card)
         pl.setContentsMargins(12, 10, 12, 10)
         pl.setSpacing(5)
-        for client_lbl, p_str in (
-            ("Antigravity (AGY)", str(home / ".gemini" / "config" / "mcp_config.json")),
-            ("Codex (CDX)", str(home / ".codex" / "config.toml")),
-            ("Claude Code (CLD)", f"{home / '.claude.json'}  |  <project>\\.mcp.json"),
-            ("Cursor (CUR)", f"{home / '.cursor' / 'mcp.json'}  |  <project>\\.cursor\\mcp.json"),
+        relevant_clients = (
+            set(self.main_win.installed_clients)
+            | set(self.main_win.get_visible_client_codes())
+            | {c for t in self.main_win.workspace_tools() if t.enabled for c, on in t.clients.items() if on}
+        )
+        if not relevant_clients:
+            relevant_clients = {c for c, _ in AI_CLIENTS}
+        for c_code, client_lbl, p_str in (
+            ("AGY", "Antigravity (AGY)", f"{home / '.gemini' / 'config' / 'mcp_config.json'}  |  <project>\\.agents\\plugins\\aiconomy-scoped\\mcp_config.json"),
+            ("CDX", "Codex (CDX)", f"{home / '.codex' / 'config.toml'}  |  <project>\\.codex\\config.toml"),
+            ("CLD", "Claude Code (CLD)", f"{home / '.claude.json'}  |  <project>\\.mcp.json"),
+            ("CUR", "Cursor (CUR)", f"{home / '.cursor' / 'mcp.json'}  |  <project>\\.cursor\\mcp.json"),
         ):
-            lbl = QLabel(f"<b>{client_lbl}:</b>  <span style='color:#94a3b8; font-family:Consolas,monospace; font-size:11px;'>{p_str}</span>")
+            if c_code not in relevant_clients:
+                continue
+            safe_p = html.escape(p_str)
+            lbl = QLabel(f"<b>{html.escape(client_lbl)}:</b>  <span style='color:#94a3b8; font-family:Consolas,monospace; font-size:11px;'>{safe_p}</span>")
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             pl.addWidget(lbl)
         lay.addWidget(paths_card)

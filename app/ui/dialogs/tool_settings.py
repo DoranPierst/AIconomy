@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -39,6 +40,7 @@ class ToolGearDialog(QDialog):
     """Configure a tool's active mode, parameter, real CLI options, API key shortcut, and defaults."""
 
     _oauth_probe_done = Signal(int, bool)
+    _gpu_vram_ready = Signal(int)
 
     def __init__(
         self,
@@ -55,6 +57,8 @@ class ToolGearDialog(QDialog):
         self.reset_requested = False
         self._oauth_probe_gen = 0
         self._oauth_probe_done.connect(self._on_oauth_probe_done)
+        self._gpu_vram_mb = int(getattr(parent, "_gpu_total_mb", 0) or 0)
+        self._gpu_vram_ready.connect(self._on_gpu_vram_ready)
         self.setWindowTitle(tr(self.lang, "gear_title", name=tool.name))
         self.setMinimumWidth(620)
         self.resize(650, 460)
@@ -74,20 +78,41 @@ class ToolGearDialog(QDialog):
         lay.addWidget(loc_card)
 
         self.mode_cmb: QComboBox | None = None
+        self._trellis_res_warn_lbl: QLabel | None = None
         modes_loc = localized_tool_modes(tool, self.lang)
         if len(modes_loc) > 1:
             m_card = QFrame()
             m_card.setObjectName("card")
-            m_lay = QHBoxLayout(m_card)
-            m_lay.setContentsMargins(12, 8, 12, 8)
+            m_outer = QVBoxLayout(m_card)
+            m_outer.setContentsMargins(12, 8, 12, 8)
+            m_outer.setSpacing(4)
+            m_lay = QHBoxLayout()
             m_lay.setSpacing(10)
-            m_lay.addWidget(QLabel(f"<b>{tr(self.lang, 'gear_mode_lbl')}</b>"))
+            mode_lbl_key = "gear_trellis_res_lbl" if tool.id == "trellis" else "gear_mode_lbl"
+            m_lay.addWidget(QLabel(f"<b>{tr(self.lang, mode_lbl_key)}</b>"))
             self.mode_cmb = QComboBox()
             self.mode_cmb.addItems(modes_loc)
             self.mode_cmb.setCurrentIndex(max(0, min(tool.mode_index, len(modes_loc) - 1)))
-            self.mode_cmb.setMinimumWidth(220)
+            self.mode_cmb.setMinimumWidth(260 if tool.id == "trellis" else 220)
             m_lay.addWidget(self.mode_cmb)
             m_lay.addStretch()
+            m_outer.addLayout(m_lay)
+            if tool.id == "trellis":
+                self._trellis_res_warn_lbl = QLabel("")
+                self._trellis_res_warn_lbl.setWordWrap(True)
+                self._trellis_res_warn_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+                self.mode_cmb.currentIndexChanged.connect(lambda _idx: self._update_trellis_res_warning())
+                m_outer.addWidget(self._trellis_res_warn_lbl)
+                self._update_trellis_res_warning()
+                if self._gpu_vram_mb <= 0 and getattr(parent, "sync_live_environment", True):
+                    def _detect_vram() -> None:
+                        from ...trellis_installer import detect_gpu_hardware
+
+                        hw = detect_gpu_hardware()
+                        if hw.vram_mb > 0:
+                            safe_emit(self._gpu_vram_ready, int(hw.vram_mb))
+
+                    threading.Thread(target=_detect_vram, daemon=True).start()
             lay.addWidget(m_card)
 
         self.opt_help_card = QFrame()
@@ -192,6 +217,32 @@ class ToolGearDialog(QDialog):
         if self._oauth_spec is not None:
             self._refresh_auth_ui()
 
+        if tool.id == "trellis":
+            from ...trellis_installer import detect_installed_trellis_info
+
+            tr_card = QFrame()
+            tr_card.setObjectName("card")
+            tr_lay = QHBoxLayout(tr_card)
+            tr_lay.setContentsMargins(12, 8, 12, 8)
+            tr_meta = detect_installed_trellis_info(tool.param_value)
+            tier_tag = str(tr_meta.get("tier") or "").upper()
+            bk_tag = str(tr_meta.get("backend") or "").upper()
+            mod_gb = tr_meta.get("models_gb")
+            if tier_tag and mod_gb:
+                tr_txt = tr(self.lang, "gear_trellis_tier_cur_gb", tier=tier_tag, backend=bk_tag or "GPU", gb=f"{float(mod_gb):.1f}")
+            elif tier_tag:
+                tr_txt = tr(self.lang, "gear_trellis_tier_cur", tier=tier_tag, backend=bk_tag or "GPU")
+            else:
+                tr_txt = tr(self.lang, "gear_trellis_tier_none")
+            self._trellis_tier_lbl = QLabel(tr_txt)
+            self._trellis_tier_lbl.setWordWrap(True)
+            tr_lay.addWidget(self._trellis_tier_lbl, stretch=1)
+            btn_tr_mgr = QPushButton(tr(self.lang, "gear_trellis_manage_btn"))
+            btn_tr_mgr.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_tr_mgr.clicked.connect(self._open_trellis_manager)
+            tr_lay.addWidget(btn_tr_mgr)
+            lay.addWidget(tr_card)
+
         self.opt_checks: dict[str, QCheckBox] = {}
         if tool.options:
             opt_card = QFrame()
@@ -264,6 +315,53 @@ class ToolGearDialog(QDialog):
         bot.addWidget(btn_save)
         lay.addLayout(bot)
 
+    def _on_gpu_vram_ready(self, vram_mb: int) -> None:
+        self._gpu_vram_mb = max(0, int(vram_mb or 0))
+        if hasattr(self.main_win, "_gpu_total_mb") and self._gpu_vram_mb > 0:
+            self.main_win._gpu_total_mb = self._gpu_vram_mb
+        self._update_trellis_res_warning()
+
+    def _update_trellis_res_warning(self) -> None:
+        if self._trellis_res_warn_lbl is None or self.mode_cmb is None:
+            return
+        idx = self.mode_cmb.currentIndex()
+        req_map = {0: (512, 8), 1: (1024, 12), 2: (1536, 24)}
+        res_px, req_gb = req_map.get(idx, (1024, 12))
+        if self._gpu_vram_mb > 0:
+            have_gb = self._gpu_vram_mb / 1024.0
+            if have_gb + 0.8 < req_gb:
+                self._trellis_res_warn_lbl.setText(
+                    tr(self.lang, "gear_trellis_res_vram_warn", res=res_px, req=req_gb, have=f"{have_gb:.1f}")
+                )
+                self._trellis_res_warn_lbl.show()
+            else:
+                self._trellis_res_warn_lbl.hide()
+            return
+        if idx == 2:
+            self._trellis_res_warn_lbl.setText(tr(self.lang, "gear_trellis_res_1536_warn"))
+            self._trellis_res_warn_lbl.show()
+        else:
+            self._trellis_res_warn_lbl.hide()
+
+    def _open_trellis_manager(self) -> None:
+        if hasattr(self.main_win, "open_trellis_installer") and self.main_win.open_trellis_installer(self.tool):
+            if self.param_inp is not None:
+                self.param_inp.setText(self.tool.param_value)
+            from ...trellis_installer import detect_installed_trellis_info
+
+            tr_meta = detect_installed_trellis_info(self.tool.param_value)
+            tier_tag = str(tr_meta.get("tier") or "").upper()
+            bk_tag = str(tr_meta.get("backend") or "").upper()
+            mod_gb = tr_meta.get("models_gb")
+            if hasattr(self, "_trellis_tier_lbl"):
+                if tier_tag and mod_gb:
+                    txt = tr(self.lang, "gear_trellis_tier_cur_gb", tier=tier_tag, backend=bk_tag or "GPU", gb=f"{float(mod_gb):.1f}")
+                elif tier_tag:
+                    txt = tr(self.lang, "gear_trellis_tier_cur", tier=tier_tag, backend=bk_tag or "GPU")
+                else:
+                    txt = tr(self.lang, "gear_trellis_tier_none")
+                self._trellis_tier_lbl.setText(txt)
+
     def _selected_auth_mode(self) -> str:
         if self.auth_cmb is not None:
             return str(self.auth_cmb.currentData() or "key")
@@ -278,13 +376,11 @@ class ToolGearDialog(QDialog):
         if self._oauth_status_lbl is not None:
             self._oauth_status_lbl.setVisible(is_oauth)
             if is_oauth and self._oauth_spec is not None:
-                if self._oauth_spec.kind == "remote_mcp":
-                    txt = tr(self.lang, "gear_oauth_remote_ready")
-                    col = "#10b981"
-                    self._oauth_status_lbl.setText(f"<span style='color:{col}; font-weight:600;'>{txt}</span>")
-                elif not getattr(self.main_win, "sync_live_environment", True):
-                    txt = tr(self.lang, "gear_oauth_cli_missing")
-                    self._oauth_status_lbl.setText(f"<span style='color:#f59e0b; font-weight:600;'>{txt}</span>")
+                if not getattr(self.main_win, "sync_live_environment", True):
+                    key_lbl = "gear_oauth_remote_ready" if self._oauth_spec.kind == "remote_mcp" else "gear_oauth_cli_missing"
+                    col_lbl = "#38bdf8" if self._oauth_spec.kind == "remote_mcp" else "#f59e0b"
+                    txt = tr(self.lang, key_lbl)
+                    self._oauth_status_lbl.setText(f"<span style='color:{col_lbl}; font-weight:600;'>{txt}</span>")
                 else:
                     self._oauth_probe_gen += 1
                     cur_gen = self._oauth_probe_gen
@@ -304,6 +400,9 @@ class ToolGearDialog(QDialog):
         if cli_ok:
             txt = tr(self.lang, "gear_oauth_cli_ok", provider=self._oauth_spec.provider_label)
             col = "#10b981"
+        elif self._oauth_spec.kind == "remote_mcp":
+            txt = tr(self.lang, "gear_oauth_remote_ready")
+            col = "#38bdf8"
         else:
             txt = tr(self.lang, "gear_oauth_cli_missing")
             col = "#f59e0b"
@@ -386,22 +485,31 @@ class ToolGearDialog(QDialog):
         self._show_option_help(tr(self.lang, "btn_reset_defaults"), tr(self.lang, "gear_reset_loaded"))
 
     def _save(self) -> None:
-        if self.auth_cmb is not None:
-            self.tool.auth_mode = self._selected_auth_mode()
         if self.param_inp is not None:
             raw_pv = self.param_inp.text().strip()
             if contains_embedded_secret(raw_pv):
                 vk = self.tool.vault_key_name or auto_vault_key_for_tool(self.tool.id)
+                if self.vault.is_locked():
+                    QMessageBox.warning(
+                        self,
+                        tr(self.lang, "st_vault_locked"),
+                        tr(self.lang, "gear_vault_locked_save"),
+                    )
+                    return
                 self.tool.vault_key_name = vk
-                if not self.vault.is_locked():
-                    self.vault.set_secret(vk, raw_pv)
+                self.vault.set_secret(vk, raw_pv)
                 self.tool.param_value = ""
             else:
                 self.tool.param_value = raw_pv
-            if self.tool.id in ("serena", "unity_mcp", "blender_mcp") and self.tool.param_value.isdigit():
+            if self.tool.port and self.tool.param_value.isdigit():
                 p_val = int(self.tool.param_value)
                 if 1 <= p_val <= 65535:
+                    old_port = int(self.tool.port)
                     self.tool.port = p_val
+                    if self.tool.health_url and f":{old_port}" in self.tool.health_url:
+                        self.tool.health_url = self.tool.health_url.replace(f":{old_port}", f":{p_val}", 1)
+        if self.auth_cmb is not None:
+            self.tool.auth_mode = self._selected_auth_mode()
         if self.mode_cmb is not None:
             self.tool.mode_index = self.mode_cmb.currentIndex()
         for opt in self.tool.options:
