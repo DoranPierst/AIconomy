@@ -11,6 +11,7 @@ Disciplined engineering skill packs in the Plugins library and mandatory CI/AST 
   - **Anthropic Official Skills (`anthropics/skills`):** 20 official Anthropic agent skills (`frontend-design`, `webapp-testing`, `mcp-builder`, `skill-creator`, `pdf`/`docx`/`pptx`/`xlsx`, `doc-coauthoring`).
   - **Vercel Agent Skills (`vercel-labs/agent-skills`):** 9 official React, Next.js, web design, and optimization engineering skills.
 - **Mandatory AST & CI Release Quality Gate (`.github/workflows/release.yml`, `tests/test_audit_regressions.py`, `AGENTS.md`):** Added `test_ast_static_code_quality_gate_and_skill_packs` validating every `.py` module for duplicate methods/functions/syntax errors, added repo-level engineering rules in `AGENTS.md`, and wired the full regression suite into GitHub Actions so no broken build can ever be released.
+- **Fixed Windows CI Catalog SHA-256 Line-Ending Mismatch (`.gitattributes`, `app/library_catalog.py`):** Caught immediately by the new CI quality gate — `windows-latest` Git checkouts (`core.autocrlf=true`) converted `assets/catalog.json` from LF to CRLF, causing `verify_catalog_bytes()` to reject the 86-tool library manifest in packaged CI builds. Added `.gitattributes` enforcing `eol=lf` on text manifests and made `verify_catalog_bytes()` accept canonical LF-normalized bytes while still rejecting any content tampering.
 
 ## [1.7.4] - 2026-12-15
 

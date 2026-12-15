@@ -58,7 +58,14 @@ def verify_catalog_bytes(raw_bytes: bytes, expected_sha256: str) -> bool:
     if not norm or not raw_bytes:
         return False
     actual = hashlib.sha256(raw_bytes).hexdigest().lower()
-    return actual == norm
+    if actual == norm:
+        return True
+    # Windows git checkouts (core.autocrlf=true) can convert LF -> CRLF on text manifests;
+    # accept canonical LF-normalized bytes while still rejecting any content modification.
+    if b"\r\n" in raw_bytes:
+        lf_actual = hashlib.sha256(raw_bytes.replace(b"\r\n", b"\n")).hexdigest().lower()
+        return lf_actual == norm
+    return False
 
 
 def _normalize_tr_dict(raw_tr: dict[str, Any]) -> dict[str, dict[str, Any]]:

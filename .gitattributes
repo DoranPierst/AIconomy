@@ -1,0 +1,16 @@
+# Enforce consistent LF line endings so SHA-256 verified manifests (e.g. assets/catalog.json)
+# never drift between Linux/macOS and Windows GitHub Actions runners (core.autocrlf=true).
+* text=auto eol=lf
+assets/catalog.json text eol=lf
+assets/catalog.sha256 text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.sha256 text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.cs text eol=lf
+*.toml text eol=lf
+*.exe binary
+*.ico binary
+*.png binary

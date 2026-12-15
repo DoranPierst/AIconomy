@@ -376,7 +376,15 @@ class AuditRegressionTests(unittest.TestCase):
                 doc = load_catalog_document(force_reload=True, data_dir=pathlib.Path(td) / "data")
                 self.assertEqual(doc["tools"], [])
 
-        # Real bundled catalog checks
+        # Real bundled catalog checks (including Windows git CRLF line-ending resilience)
+        assets_dir = pathlib.Path(__file__).resolve().parent.parent / "assets"
+        cat_lf = (assets_dir / "catalog.json").read_bytes().replace(b"\r\n", b"\n")
+        cat_crlf = cat_lf.replace(b"\n", b"\r\n")
+        cat_sha = (assets_dir / "catalog.sha256").read_text(encoding="utf-8")
+        self.assertTrue(verify_catalog_bytes(cat_lf, cat_sha))
+        self.assertTrue(verify_catalog_bytes(cat_crlf, cat_sha))
+        self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
+
         lib_specs = build_library_catalog()
         self.assertEqual(len(lib_specs), 86)
         for sp in lib_specs:
