@@ -19,9 +19,12 @@ from .oauth import supports_oauth
 from .plugins import can_uninstall_tool_from_disk, install_library_tool, update_single_tool
 from .processes import (
     enforce_tool_runtime_state,
+    find_port_owner,
     free_trellis_vram,
     kill_zombie_port_process,
+    scan_live_process_locations,
     wait_for_started_ports,
+    wait_for_unity_mcp_session,
 )
 from .storage import WindowsDpapiVault
 
@@ -164,16 +167,23 @@ def classify_log_for_auto_heal(
         )
 
     # 0b. Unity Editor disconnected / Auto-Start disabled
-    if (t_id == "unity_mcp" or "unity" in blob) and ("0 oturum" in blob or "0 sessions" in blob or "unity bağlı değil" in blob or "unity not connected" in blob):
+    if (t_id == "unity_mcp" or "unity" in blob) and (
+        "0 oturum" in blob
+        or "0 sessions" in blob
+        or "unity bağlı değil" in blob
+        or "unity not connected" in blob
+        or "unity kapalı" in blob
+        or "unity closed" in blob
+    ):
         return HealPlan(
             action_id="enable_unity_autostart",
             tool_id="unity_mcp",
             tool_name="Unity MCP",
-            label="Unity Auto-Start Aç" if is_tr else "Enable Unity Auto-Start",
+            label="Unity Köprüsünü Bağla" if is_tr else "Connect Unity Bridge",
             detail=(
-                "Unity EditorPrefs içinde MCP for Unity 'Auto-Start on Load' ayarını otomatik açar."
+                "Unity EditorPrefs 'Auto-Start on Load' ve portu ayarlar, sunucuyu doğrular ve açık Unity oturumunun bağlanmasını bekler."
                 if is_tr
-                else "Enables MCP for Unity 'Auto-Start on Load' directly in Unity EditorPrefs."
+                else "Configures Unity EditorPrefs 'Auto-Start on Load' & port, verifies the server, and waits for the open Unity Editor session to connect."
             ),
             port=port or unity_port,
         )
@@ -808,12 +818,77 @@ def execute_background_heal_plan(
             return ok_u, u_msg, u_msg
 
         if plan.action_id == "enable_unity_autostart":
-            from .environment import enable_unity_mcp_auto_start
+            from .environment import (
+                enable_unity_mcp_auto_start,
+                inspect_unity_project_mcp,
+                install_unity_mcp_upm_package,
+            )
 
             um_tool = by_id.get("unity_mcp")
             eff_u_port = int(plan.port or (um_tool.port if um_tool and um_tool.port else 8080))
+            notes: list[str] = []
             ok_a, a_msg = enable_unity_mcp_auto_start(port=eff_u_port, lang=lang)
-            return ok_a, a_msg, a_msg
+            if a_msg:
+                notes.append(a_msg)
+
+            # Ensure mcp-for-unity server is actually running without killing a live bridge
+            owner_pid, _owner_name = find_port_owner(eff_u_port)
+            if not owner_pid and um_tool is not None:
+                um_tool.enabled = True
+                note_srv = enforce_tool_runtime_state(
+                    um_tool,
+                    projects_map,
+                    allow_stop=False,
+                    allow_start=True,
+                    restart_if_running=False,
+                    lang=lang,
+                )
+                if note_srv:
+                    notes.append(note_srv.strip(" ()"))
+                wait_for_started_ports([eff_u_port], timeout=3.0)
+
+            live_map = scan_live_process_locations(lang=lang)
+            if live_map.get("unity_open") != "1":
+                msg = (
+                    f"Unity Auto-Start (:{eff_u_port}) ve MCP sunucusu hazır; Unity Editör şu an kapalı, açtığınızda otomatik bağlanacaktır."
+                    if is_tr
+                    else f"Unity Auto-Start (:{eff_u_port}) and MCP server are ready; Unity Editor is currently closed and will auto-connect on launch."
+                )
+                return ok_a, msg, "\n".join(notes + [msg])
+
+            # Ensure the open Unity project actually has com.coplaydev.unity-mcp installed
+            open_proj = str(live_map.get("unity_project_path") or "").strip()
+            if open_proj and pathlib.Path(open_proj).is_dir():
+                has_upm, _upm_det = inspect_unity_project_mcp(open_proj)
+                if not has_upm:
+                    ok_upm, upm_msg = install_unity_mcp_upm_package(open_proj, lang=lang)
+                    notes.append(upm_msg)
+                    if not ok_upm:
+                        return False, upm_msg, "\n".join(notes)
+
+            # Wait up to 34s to cover Unity WebSocketTransportClient's 30s ReconnectTailInterval
+            inst_ok, insts, inst_err = wait_for_unity_mcp_session(eff_u_port, timeout=34.0, poll_interval=1.2)
+            if inst_ok and insts:
+                projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
+                msg = (
+                    f"Unity MCP bağlandı ({len(insts)} oturum: {projs})."
+                    if is_tr
+                    else f"Unity MCP connected ({len(insts)} session: {projs})."
+                )
+                return True, msg, "\n".join(notes + [msg])
+
+            fail_msg = (
+                f"Auto-Start (:{eff_u_port}) kaydedildi ve 34 sn beklendi ancak açık Unity oturumu bağlanmadı. "
+                "Unity, Auto-Start açılmadan önce başlatılmış veya oturum manuel kapatılmış olabilir: "
+                "Unity'de bir kez Window -> MCP for Unity -> Connect tıklayın veya Unity'yi yeniden başlatın (sonraki açılışlarda otomatik bağlanır)."
+                if is_tr
+                else f"Auto-Start (:{eff_u_port}) was saved and waited 34s, but the open Unity Editor did not connect. "
+                "Unity may have launched before Auto-Start was enabled or its session was manually stopped: "
+                "click Window -> MCP for Unity -> Connect once or restart Unity (future launches connect automatically)."
+            )
+            if inst_err:
+                notes.append(inst_err)
+            return False, fail_msg, "\n".join(notes + [fail_msg])
 
         if plan.action_id == "install_blender_addon":
             from .environment import install_and_enable_blender_addon

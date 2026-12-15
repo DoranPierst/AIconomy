@@ -41,6 +41,7 @@ _SAFE_KILLABLE_MCP_EXES = frozenset(
         "mcp-for-unity.exe",
         "unity-mcp.exe",
         "blender-mcp.exe",
+        "mcp-for-blender.exe",
         "trellis-server.exe",
         "aiconomy-bridge.exe",
     }
@@ -51,8 +52,15 @@ _SAFE_KILLABLE_MCP_KEYWORDS = (
     "mcpforunityserver",
     "unity-mcp",
     "blender-mcp",
+    "mcp-for-blender",
     "--mcp-exec",
 )
+
+# Unity MCP WebSocketTransportClient uses ReconnectSchedule {0,1,3,5,10,30s} + ReconnectTailInterval=30s.
+# When mcp-for-unity.exe has just started while Unity Editor is open, Unity automatically reconnects
+# on its next backoff tick (<= 30s) without any manual user click.
+UNITY_RECONNECT_GRACE_SECONDS = 36.0
+_UNITY_SERVER_STARTED_AT: dict[int, float] = {}
 _SERENA_READONLY_EXCLUDED_TOOLS = (
     "create_text_file",
     "delete_lines",
@@ -331,6 +339,7 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                 "unity.exe",
                 "blender.exe",
                 "blender-mcp.exe",
+                "mcp-for-blender.exe",
                 "trellis-server.exe",
                 "qrenderdoc.exe",
             ):
@@ -377,7 +386,7 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                 pids_by_img.setdefault("blender.exe", []).append(pid)
                 dcc_procs.append((pid, "blender", exe, cmdline))
 
-            elif nm == "blender-mcp.exe":
+            elif nm in ("blender-mcp.exe", "mcp-for-blender.exe"):
                 live["blender_mcp_bridge_pid"] = str(pid)
 
             elif nm == "trellis-server.exe":
@@ -410,6 +419,7 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
             if w_title or proj_val:
                 live["unity_open"] = "1"
                 if proj_val:
+                    live["unity_project_path"] = proj_val
                     live["unity"] = (
                         f"Açık Unity projesi: {proj_val} (PID {pid})"
                         if is_tr
@@ -508,12 +518,12 @@ def kill_zombie_port_process(port: int, lang: str = "en", blender_port: int = 98
         for p in psutil.process_iter(["pid", "name"]):
             try:
                 nm = (p.info.get("name") or "").lower()
-                if nm == "blender-mcp.exe":
+                if nm in ("blender-mcp.exe", "mcp-for-blender.exe"):
                     _terminate_all([p], nm, wait_timeout=1.5)
                     cleaned_extra.append(f"{nm} (PID {p.info['pid']})")
                 elif nm in ("uv.exe", "uvx.exe"):
                     cmd_s = " ".join(str(x).lower() for x in (p.cmdline() or []))
-                    if "blender-mcp" in cmd_s:
+                    if "blender-mcp" in cmd_s or "mcp-for-blender" in cmd_s:
                         _terminate_all([p], nm, wait_timeout=1.5)
                         cleaned_extra.append(f"{nm} (PID {p.info['pid']})")
             except Exception:
@@ -668,8 +678,8 @@ def wait_for_started_ports(ports: list[int], timeout: float = 2.5) -> None:
 def has_running_managed_services(tools: list[ToolSpec], live_map: dict[str, str]) -> bool:
     """Return True when at least one AIconomy-managed background service is actively running."""
     managed = _find_managed_processes(
-        {"serena.exe", "serena-agent.exe", "mcp-for-unity.exe", "unity-mcp.exe", "blender-mcp.exe", "trellis-server.exe"},
-        host_keywords=("serena", "mcp-for-unity", "mcpforunityserver", "unity-mcp", "blender-mcp"),
+        {"serena.exe", "serena-agent.exe", "mcp-for-unity.exe", "unity-mcp.exe", "blender-mcp.exe", "mcp-for-blender.exe", "trellis-server.exe"},
+        host_keywords=("serena", "mcp-for-unity", "mcpforunityserver", "unity-mcp", "blender-mcp", "mcp-for-blender"),
     )
     if managed:
         return True
@@ -688,11 +698,32 @@ def has_running_managed_services(tools: list[ToolSpec], live_map: dict[str, str]
     return False
 
 
-def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[int, str]:
-    """Stop all AIconomy-managed background servers and wait until processes and ports fully close."""
+def stop_all_managed_services(
+    tools: list[ToolSpec],
+    lang: str = "en",
+    *,
+    preserve_connected_unity: bool = False,
+) -> tuple[int, str]:
+    """Stop all AIconomy-managed background servers and wait until processes and ports fully close.
+
+    When ``preserve_connected_unity=True`` (used during passive app startup), an already-running
+    ``mcp-for-unity`` server with at least one active Unity Editor WebSocket session is kept alive
+    so opening AIconomy does not sever Unity's live bridge and push Unity into its 30s reconnect backoff.
+    """
     is_tr = lang == "tr"
     stopped_labels: list[str] = []
     stopped_pids: set[int] = set()
+
+    um_tool = next((t for t in tools if t.id == "unity_mcp"), None)
+    u_port = int(um_tool.port or 8080) if um_tool else 8080
+    keep_unity_bridge = False
+    if preserve_connected_unity:
+        try:
+            u_ok, u_insts, _ = probe_unity_mcp_instances(u_port, timeout=0.6)
+            if u_ok and u_insts:
+                keep_unity_bridge = True
+        except Exception:
+            keep_unity_bridge = False
 
     groups: list[tuple[list[psutil.Process], str]] = [
         (
@@ -704,15 +735,8 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
             "Serena",
         ),
         (
-            _find_managed_processes(
-                {"mcp-for-unity.exe", "unity-mcp.exe"},
-                host_keywords=("mcp-for-unity", "mcpforunityserver", "unity-mcp"),
-            ),
-            "Unity MCP",
-        ),
-        (
-            _find_managed_processes({"blender-mcp.exe"}, host_keywords=("blender-mcp",)),
-            "blender-mcp",
+            _find_managed_processes({"blender-mcp.exe", "mcp-for-blender.exe"}, host_keywords=("blender-mcp", "mcp-for-blender")),
+            "mcp-for-blender",
         ),
         (
             _find_managed_processes({"trellis-server.exe"}),
@@ -723,6 +747,18 @@ def stop_all_managed_services(tools: list[ToolSpec], lang: str = "en") -> tuple[
             "MCP Bridge",
         ),
     ]
+    if not keep_unity_bridge:
+        groups.insert(
+            1,
+            (
+                _find_managed_processes(
+                    {"mcp-for-unity.exe", "unity-mcp.exe"},
+                    host_keywords=("mcp-for-unity", "mcpforunityserver", "unity-mcp"),
+                ),
+                "Unity MCP",
+            ),
+        )
+        _UNITY_SERVER_STARTED_AT.pop(u_port, None)
 
     # Also find frozen AIconomy.exe --mcp-exec / aiconomy-bridge.exe child bridge processes (never self)
     self_pid = os.getpid()
@@ -868,8 +904,8 @@ def enforce_tool_runtime_state(
         if not allow_stop:
             return ""
         killed = _terminate_all(
-            _find_managed_processes({"blender-mcp.exe"}, host_keywords=("blender-mcp",)),
-            "blender-mcp",
+            _find_managed_processes({"blender-mcp.exe", "mcp-for-blender.exe"}, host_keywords=("blender-mcp", "mcp-for-blender")),
+            "mcp-for-blender",
         )
         owner_pid, owner_name = find_port_owner(int(tool.port or 9876))
         if owner_pid and owner_name.lower() == "blender.exe":
@@ -907,6 +943,7 @@ def enforce_tool_runtime_state(
                 "Unity MCP",
             )
             _wait_for_port_release(port, timeout=2.0)
+            _UNITY_SERVER_STARTED_AT.pop(port, None)
             return f" ({', '.join(killed)} {'durduruldu' if is_tr else 'stopped'})" if killed else ""
         if not allow_start:
             return ""
@@ -959,6 +996,7 @@ def enforce_tool_runtime_state(
             if cmd:
                 try:
                     subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env())
+                    _UNITY_SERVER_STARTED_AT[port] = time.monotonic()
                     return f" (Unity MCP :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
                     return ""
@@ -977,6 +1015,7 @@ def enforce_tool_runtime_state(
                 "Serena",
             )
             _wait_for_port_release(port, timeout=2.0)
+            _UNITY_SERVER_STARTED_AT.pop(port, None)
             return f" ({', '.join(killed)} {'durduruldu' if is_tr else 'stopped'})" if killed else ""
         if not allow_start:
             return ""
@@ -1216,6 +1255,73 @@ def probe_unity_mcp_instances(port: int, timeout: float = 1.5) -> tuple[bool, li
                 pass
 
 
+def is_unity_editor_running(live_map: dict[str, str] | None = None) -> bool:
+    """Return True if a non-batch interactive Unity Editor process is currently running."""
+    if live_map is not None:
+        return live_map.get("unity_open") == "1"
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            nm = (proc.info.get("name") or "").lower()
+            if nm != "unity.exe":
+                continue
+            cmd_low = " ".join(str(x).lower() for x in (proc.info.get("cmdline") or []))
+            if "-batchmode" in cmd_low or "assetimportworker" in cmd_low:
+                continue
+            return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return False
+
+
+def get_unity_mcp_server_age_seconds(port: int) -> float | None:
+    """Return uptime in seconds for a real `mcp-for-unity` process listening on `port`.
+
+    Returns ``None`` if no managed Unity MCP server owns the port (e.g. a mock server inside the current process).
+    """
+    eff_port = int(port or 8080)
+    owner_pid, owner_name = find_port_owner(eff_port)
+    if owner_pid and owner_pid != os.getpid():
+        nm_low = (owner_name or "").lower()
+        try:
+            proc = psutil.Process(owner_pid)
+            cmd_low = " ".join(str(x).lower() for x in (proc.cmdline() or []))
+            is_unity_srv = (
+                nm_low in ("mcp-for-unity.exe", "unity-mcp.exe")
+                or any(k in cmd_low for k in ("mcp-for-unity", "mcpforunityserver", "unity-mcp"))
+            )
+            if is_unity_srv:
+                age = max(0.0, time.time() - float(proc.create_time()))
+                if eff_port in _UNITY_SERVER_STARTED_AT:
+                    age = min(age, max(0.0, time.monotonic() - _UNITY_SERVER_STARTED_AT[eff_port]))
+                return age
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            pass
+    if eff_port in _UNITY_SERVER_STARTED_AT and owner_pid != os.getpid():
+        return max(0.0, time.monotonic() - _UNITY_SERVER_STARTED_AT[eff_port])
+    return None
+
+
+def wait_for_unity_mcp_session(
+    port: int,
+    timeout: float = 34.0,
+    poll_interval: float = 1.2,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Poll `mcp-for-unity` `/api/instances` until a Unity Editor session connects or `timeout` elapses."""
+    inst_ok, insts, inst_err = probe_unity_mcp_instances(port, timeout=1.5)
+    if not inst_ok or insts or timeout <= 0:
+        return inst_ok, insts, inst_err
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(float(poll_interval), rem))
+        inst_ok, insts, inst_err = probe_unity_mcp_instances(port, timeout=1.5)
+        if not inst_ok or insts:
+            return inst_ok, insts, inst_err
+    return inst_ok, insts, inst_err
+
+
 def probe_tool_health(
     tool: ToolSpec,
     active_skills_count: int,
@@ -1365,6 +1471,27 @@ def probe_tool_health(
                     inst_ok, insts, _inst_err = probe_unity_mcp_instances(port, timeout=0.9)
                     if inst_ok:
                         if not insts:
+                            unity_open = live_map.get("unity_open") == "1"
+                            srv_age = get_unity_mcp_server_age_seconds(port)
+                            if unity_open and srv_age is not None and srv_age < UNITY_RECONNECT_GRACE_SECONDS:
+                                rem_s = max(1, int(UNITY_RECONNECT_GRACE_SECONDS - srv_age))
+                                conn_det = (
+                                    f"MCP sunucusu (:{port}) yeni başlatıldı; açık Unity Editör köprüsünün otomatik "
+                                    f"yeniden bağlanması bekleniyor (~{rem_s} sn içinde)."
+                                    if lang == "tr"
+                                    else f"MCP server (:{port}) just started; waiting for open Unity Editor bridge "
+                                    f"to reconnect automatically (~{rem_s}s remaining)."
+                                )
+                                return False, "idle", tr(lang, "st_unity_connecting", port=port), ms, conn_det, loc_detail
+                            if not unity_open and srv_age is not None:
+                                closed_det = (
+                                    f"MCP sunucusu (:{port}) açık ancak Unity Editör kapalı (0 oturum). "
+                                    "Unity açıldığında Auto-Start ile otomatik bağlanacaktır."
+                                    if lang == "tr"
+                                    else f"MCP server (:{port}) is running, but Unity Editor is closed (0 sessions). "
+                                    "Unity will connect automatically on launch via Auto-Start."
+                                )
+                                return False, "warn", tr(lang, "st_unity_closed", port=port), ms, closed_det, loc_detail
                             no_sess_det = (
                                 f"MCP sunucusu (:{port}) açık ancak Unity Editör köprüsü bağlı değil (0 oturum). "
                                 "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı olması için Advanced -> Auto-Start on Load açın)."

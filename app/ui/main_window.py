@@ -205,6 +205,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._shutdown_done = False
         self._health_busy = False
         self._vram_busy = False
+        self._unity_reconnect_poll_pending = False
         self._dcc_busy = False
         self._sync_lock = threading.Lock()
         self._sync_pending_ids: set[str] = set()
@@ -261,6 +262,25 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._refresh_plugins_tab()
         self._refresh_logs_tab()
         self._update_vram_bar()
+
+    def _schedule_unity_reconnect_poll_if_needed(self) -> None:
+        """While Unity MCP is inside its post-start reconnect grace window, auto-reprobe every 3.5s until green."""
+        if self._runtime_state != "running" or getattr(self, "_shutdown_done", False):
+            return
+        um = next((t for t in self.tools if t.id == "unity_mcp" and t.enabled and getattr(t, "in_workspace", True)), None)
+        if um is None:
+            return
+        connecting_lbl = tr(self.lang, "st_unity_connecting", port=int(um.port or 8080))
+        if um.health_state == "idle" and um.last_ping == connecting_lbl:
+            if not self._unity_reconnect_poll_pending:
+                self._unity_reconnect_poll_pending = True
+
+                def _fire() -> None:
+                    self._unity_reconnect_poll_pending = False
+                    if self._runtime_state == "running" and not getattr(self, "_shutdown_done", False):
+                        self.run_health_scan(silent=True)
+
+                QTimer.singleShot(3500, self, _fire)
         _report_init(82, "splash_step_probe", "splash_det_probe")
 
         app_inst = QApplication.instance()
@@ -619,7 +639,11 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         def worker() -> None:
             if self.sync_live_environment:
                 with self._sync_lock:
-                    stop_all_managed_services(all_tools_snap, lang=lang_snap)
+                    stop_all_managed_services(
+                        all_tools_snap,
+                        lang=lang_snap,
+                        preserve_connected_unity=True,
+                    )
                     self._pause_all_configs_and_skills_on_disk(all_tools_snap, skills_snap, proj_snap, lang_snap)
             live_map = scan_live_process_locations(lang=lang_snap)
             out = []
@@ -811,6 +835,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self.logs.add("INFO", tr(self.lang, "log_src_runtime"), summary_msg)
             self._refresh_logs_tab()
             self.set_status(summary_msg)
+        self._schedule_unity_reconnect_poll_if_needed()
         if not self._startup_ready_fired:
             self._startup_ready_fired = True
             cb = getattr(self, "_on_startup_ready", None)
@@ -1924,14 +1949,15 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.last_detected_apps = cur
         self._update_vram_visibility()
 
-    def run_health_scan(self) -> None:
+    def run_health_scan(self, silent: bool = False) -> None:
         self.seconds_left = 30
         if self._health_busy:
             self._health_pending = True
             return
         self._health_busy = True
         self._health_pending = False
-        self.set_status(tr(self.lang, "msg_scanning"))
+        if not silent:
+            self.set_status(tr(self.lang, "msg_scanning"))
         snap_tools = copy.deepcopy(self.workspace_tools())
         sk_cnt = len(self.active_skills)
         proj_snap = dict(self.projects_map)
@@ -1963,7 +1989,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             if self._runtime_epoch != epoch_snap:
                 return
             if self.lang == lang_snap:
-                safe_emit(self.bridge.health_done, out, live_map, False, epoch_snap)
+                safe_emit(self.bridge.health_done, out, live_map, silent, epoch_snap)
             else:
                 self._health_pending = True
                 safe_emit(self.bridge.health_done, [], None, True, epoch_snap)
@@ -2012,7 +2038,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 t.last_latency_ms = ms
                 t.live_location_detail = loc_detail
                 now_mono = time.monotonic()
-                if t.enabled and t.port and not ok and tid != "trellis":
+                if t.enabled and t.port and not ok and h_state in ("warn", "error") and tid != "trellis":
                     if not silent and now_mono - self._last_warn_time.get(tid, 0.0) > 300.0:
                         self._last_warn_time[tid] = now_mono
                         self.logs.add(
@@ -2050,6 +2076,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     self._run_log_auto_heal(plan, auto_triggered=True)
 
         self._update_vram_visibility()
+        self._schedule_unity_reconnect_poll_if_needed()
         has_open_popup = QApplication.activePopupWidget() is not None
         if silent:
             if not has_open_popup:
@@ -2063,6 +2090,25 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             self._refresh_host_dep_banner()
         self._refresh_logs_tab()
         self._update_vram_bar()
+
+    def _schedule_unity_reconnect_poll_if_needed(self) -> None:
+        """While Unity MCP is inside its post-start reconnect grace window, auto-reprobe every 3.5s until green."""
+        if self._runtime_state != "running" or getattr(self, "_shutdown_done", False):
+            return
+        um = next((t for t in self.tools if t.id == "unity_mcp" and t.enabled and getattr(t, "in_workspace", True)), None)
+        if um is None:
+            return
+        connecting_lbl = tr(self.lang, "st_unity_connecting", port=int(um.port or 8080))
+        if um.health_state == "idle" and um.last_ping == connecting_lbl:
+            if not self._unity_reconnect_poll_pending:
+                self._unity_reconnect_poll_pending = True
+
+                def _fire() -> None:
+                    self._unity_reconnect_poll_pending = False
+                    if self._runtime_state == "running" and not getattr(self, "_shutdown_done", False):
+                        self.run_health_scan(silent=True)
+
+                QTimer.singleShot(3500, self, _fire)
         self.set_status(tr(self.lang, "msg_scan_done"))
 
     def _refresh_host_dep_banner(self) -> None:

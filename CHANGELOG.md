@@ -2,6 +2,17 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.7.2] - 2026-12-15
+
+Patch release eliminating false `0 sessions` Unity MCP warnings and fixing Unity Bridge Auto-Heal end-to-end.
+
+- **Preserve Live Unity Bridge on Startup (`stop_all_managed_services(..., preserve_connected_unity=True)`):** Opening AIconomy no longer kills an already-running `mcp-for-unity` server that has an active Unity Editor WebSocket session, avoiding Unity's 30-second `ReconnectTailInterval` backoff sleep so clicking **Start Tools** connects in ~1ms.
+- **Smart 36s Unity Reconnect Grace Window (`probe_tool_health`, `test_tool_connection_e2e`, `MainWindow`):** When `mcp-for-unity` freshly starts while Unity Editor is open, AIconomy displays a calm `Unity connecting... (:8080)` state (no false `WARN`), automatically re-probes every 3.5s until green, and Diagnostics waits out the remaining reconnect window so E2E tests pass on the first run. Also clearly reports `Unity closed (:8080)` when Unity Editor is not running.
+- **Real End-to-End Unity Auto-Heal (`Connect Unity Bridge`):** Ensures `EditorPrefs` Auto-Start & port, starts `mcp-for-unity` if offline, installs missing `com.coplaydev.unity-mcp` UPM package into the open Unity project if absent, actively polls up to 34s for a live Unity session, and never falsely reports success while `0 sessions` remain.
+- **Comprehensive Version Checking & Companion Addon Sync (All 100+ Tools):**
+  - Dynamic npm & PyPI package resolution now checks live registry versions for all 62 `npx` and 32 `uvx` catalog/custom tools (instead of only 9 hardcoded entries) and reads real on-disk installed versions (`uv/tools/*.dist-info`, global `npm/node_modules`, `packages-lock.json`, `plugin.json`) plus `pwilkin/trellis.cpp` releases.
+  - Migrated Blender MCP from deprecated `blender-mcp` wrapper to canonical `mcp-for-blender`, added Blender `blender_mcp.py` addon protocol parity checking (`ADDON_PROTOCOL_VERSION` vs `EXPECTED_ADDON_PROTOCOL_VERSION`), surfaced outdated addon status in Setup Center & Auto-Fix, and automated `install-addon` sync whenever Blender MCP updates.
+
 ## [1.7.1] - 2026-12-15
 
 Patch release adding a free multi-select checkbox filter in the Plugins library and fixing the GitHub Actions release workflow.

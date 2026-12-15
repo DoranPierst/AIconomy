@@ -2008,6 +2008,217 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_unity_mcp_reconnect_grace_preserve_and_honest_heal(self) -> None:
+        """Verify Unity MCP startup session preservation, 30s reconnect grace window, E2E wait, and honest Auto-Heal."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.auto_heal import HealPlan, execute_background_heal_plan
+        from app.diagnostics import test_tool_connection_e2e
+        from app.processes import probe_tool_health, stop_all_managed_services
+
+        shared_instances: list[dict] = []
+
+        class _DelayedUnityHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/instances":
+                    body = json.dumps({"success": True, "instances": shared_instances}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "unity-mcp"}}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DelayedUnityHandler)
+        u_port = int(srv.server_address[1])
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            u_tool = next(t for t in build_default_catalog() if t.id == "unity_mcp")
+            u_tool.enabled = True
+            u_tool.port = u_port
+
+            # 1. Freshly started server + Unity open -> calm 'idle' connecting state (NOT false WARN)
+            with mock.patch("app.processes.get_unity_mcp_server_age_seconds", return_value=4.0):
+                ok_c, st_c, lbl_c, _ms_c, _det_c, _loc_c = probe_tool_health(
+                    u_tool, 0, {}, {"unity_open": "1"}, lang="tr", runtime_active=True
+                )
+            self.assertFalse(ok_c)
+            self.assertEqual(st_c, "idle")
+            self.assertIn("bağlanıyor", lbl_c.lower())
+
+            # 2. Server running + Unity closed -> explicit closed status (not Start/Connect inside closed app)
+            with mock.patch("app.processes.get_unity_mcp_server_age_seconds", return_value=60.0):
+                ok_cl, st_cl, lbl_cl, _ms_cl, det_cl, _loc_cl = probe_tool_health(
+                    u_tool, 0, {}, {}, lang="tr", runtime_active=True
+                )
+            self.assertFalse(ok_cl)
+            self.assertEqual(st_cl, "warn")
+            self.assertIn("kapalı", lbl_cl.lower())
+            self.assertIn("kapalı", det_cl.lower())
+
+            # 3. E2E diagnostics waits during reconnect grace window and passes once Unity connects
+            def _connect_soon() -> None:
+                import time as _t
+
+                _t.sleep(0.4)
+                shared_instances.append({"session_id": "s-live", "project": "DemoUnity", "unity_version": "6000.6.6f1"})
+
+            threading.Thread(target=_connect_soon, daemon=True).start()
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch("app.diagnostics.get_unity_mcp_server_age_seconds", return_value=5.0),
+                mock.patch("app.diagnostics.is_unity_editor_running", return_value=True),
+            ):
+                vault = WindowsDpapiVault(pathlib.Path(td) / "v.json")
+                e2e_ok, _e2e_ms, e2e_lbl, _e2e_det = test_tool_connection_e2e(u_tool, vault, {}, lang="tr")
+                self.assertTrue(e2e_ok)
+                self.assertIn("DemoUnity", e2e_lbl)
+
+                # 4. stop_all_managed_services(preserve_connected_unity=True) MUST NOT kill connected Unity MCP
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 999999
+                with (
+                    mock.patch("app.processes._find_managed_processes", return_value=[fake_proc]) as m_find,
+                    mock.patch("app.processes.find_port_owner", return_value=(0, "")),
+                    mock.patch("psutil.process_iter", return_value=[]),
+                    mock.patch("psutil.wait_procs", return_value=([], [])),
+                ):
+                    stop_all_managed_services([u_tool], lang="tr", preserve_connected_unity=True)
+                    called_names = [call.args[0] for call in m_find.call_args_list if call.args]
+                    self.assertFalse(any("mcp-for-unity.exe" in s for s in called_names))
+
+                # 5. Auto-Heal MUST return False (never lie) if open Unity still has 0 sessions after waiting
+                shared_instances.clear()
+                plan = HealPlan(
+                    action_id="enable_unity_autostart",
+                    tool_id="unity_mcp",
+                    tool_name="Unity MCP",
+                    label="Unity Köprüsünü Bağla",
+                    detail="test",
+                    port=u_port,
+                )
+                with (
+                    mock.patch("app.environment.enable_unity_mcp_auto_start", return_value=(True, "ok")),
+                    mock.patch("app.auto_heal.find_port_owner", return_value=(12345, "mcp-for-unity.exe")),
+                    mock.patch("app.auto_heal.scan_live_process_locations", return_value={"unity_open": "1"}),
+                    mock.patch("app.auto_heal.wait_for_unity_mcp_session", return_value=(True, [], "")),
+                ):
+                    ok_h0, msg_h0, _raw_h0 = execute_background_heal_plan(plan, [u_tool], set(), {}, vault, lang="tr")
+                    self.assertFalse(ok_h0)
+                    self.assertIn("bağlanmadı", msg_h0.lower())
+
+                # And returns True when Unity actually connects during the wait!
+                with (
+                    mock.patch("app.environment.enable_unity_mcp_auto_start", return_value=(True, "ok")),
+                    mock.patch("app.auto_heal.find_port_owner", return_value=(12345, "mcp-for-unity.exe")),
+                    mock.patch("app.auto_heal.scan_live_process_locations", return_value={"unity_open": "1"}),
+                    mock.patch(
+                        "app.auto_heal.wait_for_unity_mcp_session",
+                        return_value=(True, [{"session_id": "s2", "project": "DemoUnity"}], ""),
+                    ),
+                ):
+                    ok_h1, msg_h1, _raw_h1 = execute_background_heal_plan(plan, [u_tool], set(), {}, vault, lang="tr")
+                    self.assertTrue(ok_h1)
+                    self.assertIn("DemoUnity", msg_h1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_comprehensive_version_checks_and_blender_addon_protocol_sync(self) -> None:
+        """Verify dynamic npm/PyPI extraction across all 100 tools, on-disk version reading, and Blender addon protocol checks."""
+        import copy
+        from app.environment import inspect_blender_mcp_addon_versions
+        from app.plugins import (
+            _extract_npm_package_name,
+            _extract_pypi_package_name,
+            check_single_tool_update,
+            detect_installed_local_version,
+            sync_pinned_version_on_tool,
+        )
+
+        catalog = build_default_catalog()
+        # 1. Every npx tool resolves a real npm package name; every non-git uvx tool resolves a real PyPI name
+        npx_tools = [t for t in catalog if t.mcp_command == "npx"]
+        self.assertGreaterEqual(len(npx_tools), 50)
+        for t in npx_tools:
+            pkg = _extract_npm_package_name(t)
+            self.assertTrue(bool(pkg), f"Missing npm pkg extraction for {t.id}")
+            self.assertNotIn("@latest", pkg)
+
+        uvx_pypi_tools = [t for t in catalog if t.mcp_command == "uvx" and "--from" not in (t.mcp_args or [])]
+        self.assertGreaterEqual(len(uvx_pypi_tools), 20)
+        for t in uvx_pypi_tools:
+            pkg = _extract_pypi_package_name(t)
+            self.assertTrue(bool(pkg), f"Missing PyPI pkg extraction for {t.id}")
+
+        # 2. Blender MCP uses canonical mcp-for-blender and migrates legacy blender-mcp pin cleanly
+        bm = next(t for t in catalog if t.id == "blender_mcp")
+        self.assertEqual(_extract_pypi_package_name(bm), "mcp-for-blender")
+        bm_legacy = copy.deepcopy(bm)
+        bm_legacy.mcp_args = ["blender-mcp==2.0.0"]
+        bm_legacy.install_cmd = "uvx blender-mcp==2.0.0"
+        sync_pinned_version_on_tool(bm_legacy, "v2.6.6")
+        self.assertEqual(bm_legacy.mcp_args, ["mcp-for-blender==2.6.6"])
+        self.assertEqual(bm_legacy.install_cmd, "uvx mcp-for-blender==2.6.6")
+
+        # 3. On-disk uv/npm version detection & Blender addon protocol mismatch detection
+        with tempfile.TemporaryDirectory() as td:
+            roaming = pathlib.Path(td) / "Roaming"
+            local_app = pathlib.Path(td) / "Local"
+            # Fake uv tool metadata for serena-agent
+            dist_dir = roaming / "uv" / "tools" / "serena-agent" / "Lib" / "site-packages" / "serena_agent-2.3.4.dist-info"
+            dist_dir.mkdir(parents=True)
+            (dist_dir / "METADATA").write_text("Name: serena-agent\nVersion: 2.3.4\n", encoding="utf-8")
+            serena = next(t for t in catalog if t.id == "serena")
+            self.assertEqual(detect_installed_local_version(serena, appdata_dir=roaming), "2.3.4")
+
+            # Fake npm global package.json for context7
+            npm_pkg_dir = roaming / "npm" / "node_modules" / "@upstash" / "context7-mcp"
+            npm_pkg_dir.mkdir(parents=True)
+            (npm_pkg_dir / "package.json").write_text('{"name":"@upstash/context7-mcp","version":"1.9.2"}', encoding="utf-8")
+            c7 = next(t for t in catalog if t.id == "context7")
+            self.assertEqual(detect_installed_local_version(c7, appdata_dir=roaming), "1.9.2")
+
+            # Fake outdated Blender 5.2 addon (v1.8 / protocol 13) vs bundled expected protocol 21 (v2.8)
+            addon_f = roaming / "Blender Foundation" / "Blender" / "5.2" / "scripts" / "addons" / "blender_mcp.py"
+            addon_f.parent.mkdir(parents=True)
+            addon_f.write_text('bl_info = {"version": (1, 8)}\nADDON_PROTOCOL_VERSION = 13\n', encoding="utf-8")
+            bm_pkg = roaming / "uv" / "tools" / "mcp-for-blender" / "Lib" / "site-packages" / "blender_mcp"
+            (bm_pkg / "bundled").mkdir(parents=True)
+            (bm_pkg / "addon_manager.py").write_text("EXPECTED_ADDON_PROTOCOL_VERSION = 21\n", encoding="utf-8")
+            (bm_pkg / "bundled" / "addon.py").write_text('bl_info = {"version": (2, 8)}\nADDON_PROTOCOL_VERSION = 21\n', encoding="utf-8")
+
+            info = inspect_blender_mcp_addon_versions(appdata_dir=roaming, localappdata_dir=local_app)
+            self.assertTrue(info["installed"])
+            self.assertTrue(info["outdated"])
+            self.assertEqual(info["installed_version"], "1.8")
+            self.assertEqual(info["installed_protocol"], 13)
+            self.assertEqual(info["expected_version"], "2.8")
+            self.assertEqual(info["expected_protocol"], 21)
+
+            # Even when PyPI returns same server version (2.6.6), outdated Blender addon MUST flag has_update=True
+            fake_resp = mock.MagicMock()
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.read.return_value = b'{"info":{"version":"2.6.6"}}'
+            with (
+                mock.patch("urllib.request.urlopen", return_value=fake_resp),
+                mock.patch("app.environment.inspect_blender_mcp_addon_versions", return_value=info),
+            ):
+                chk = check_single_tool_update(bm)
+                self.assertTrue(chk.has_update)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

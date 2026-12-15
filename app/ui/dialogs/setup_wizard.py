@@ -694,9 +694,30 @@ class SetupWizardDialog(QDialog):
 
             if b.installed or need_blender:
                 ba_btns: list[tuple[str, str, Callable[[], None]]] = []
-                if b.addon_installed:
-                    ba_badge, ba_kind = tr(lang, "setup_st_installed"), "ok"
+                if b.addon_installed and not b.addon_outdated:
+                    ver_suffix = f" (v{b.addon_version} / p{b.addon_protocol})" if b.addon_version and b.addon_protocol else ""
+                    ba_badge, ba_kind = f"{tr(lang, 'setup_st_installed')}{ver_suffix}", "ok"
                     ba_sub = b.addon_paths[0] if b.addon_paths else "blender_mcp.py"
+                elif b.addon_installed and b.addon_outdated:
+                    ba_badge = (
+                        f"Eski (v{b.addon_version} / p{b.addon_protocol} -> p{b.expected_protocol})"
+                        if lang == "tr"
+                        else f"Outdated (v{b.addon_version} / p{b.addon_protocol} -> p{b.expected_protocol})"
+                    )
+                    ba_kind = "warn"
+                    ba_sub = b.addon_paths[0] if b.addon_paths else "blender_mcp.py"
+                    if b.installed:
+                        ba_btns.append(
+                            (
+                                "Eklentiyi Güncelle" if lang == "tr" else "Update Addon",
+                                "primaryBtn",
+                                lambda bexe=b.exe_path: self._run_bg_action(
+                                    "install_blender_addon",
+                                    tr(lang, "setup_installing", name="Blender MCP Addon"),
+                                    lambda: install_and_enable_blender_addon(bexe, lang=lang),
+                                ),
+                            )
+                        )
                 else:
                     ba_badge, ba_kind = tr(lang, "setup_st_missing"), "warn"
                     ba_sub = tr(lang, "setup_blender_addon_hint")

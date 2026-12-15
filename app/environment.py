@@ -111,6 +111,10 @@ class BlenderReadiness:
     addon_installed: bool
     addon_paths: tuple[str, ...]
     uvx_ready: bool
+    addon_version: str = ""
+    addon_protocol: int = 0
+    expected_protocol: int = 0
+    addon_outdated: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -170,7 +174,7 @@ class EnvironmentSnapshot:
                 cnt += 1
         want_blender = enabled_tool_ids is None or ("blender_mcp" in enabled_tool_ids)
         if want_blender:
-            if self.blender.installed and not self.blender.addon_installed:
+            if self.blender.installed and (not self.blender.addon_installed or self.blender.addon_outdated):
                 cnt += 1
             elif enabled_tool_ids is not None and not self.blender.installed:
                 cnt += 1
@@ -201,7 +205,7 @@ class EnvironmentSnapshot:
             if self.unity.project_path and not self.unity.project_has_upm:
                 cnt += 1
         want_blender = workspace_tool_ids is None or ("blender_mcp" in workspace_tool_ids)
-        if want_blender and self.blender.installed and not self.blender.addon_installed:
+        if want_blender and self.blender.installed and (not self.blender.addon_installed or self.blender.addon_outdated):
             cnt += 1
         return cnt
 
@@ -1189,6 +1193,32 @@ def find_blender_installations() -> list[pathlib.Path]:
     return found
 
 
+def inspect_unity_mcp_package_version(project_path: pathlib.Path | str) -> str:
+    """Read the installed `com.coplaydev.unity-mcp` UPM package version from a Unity project, if present."""
+    if not project_path:
+        return ""
+    proj = pathlib.Path(project_path)
+    candidates: list[pathlib.Path] = [proj / "Packages" / UNITY_MCP_UPM_KEY / "package.json"]
+    pkg_cache = proj / "Library" / "PackageCache"
+    if pkg_cache.is_dir():
+        try:
+            for item in pkg_cache.iterdir():
+                if item.is_dir() and item.name.startswith(f"{UNITY_MCP_UPM_KEY}@"):
+                    candidates.append(item / "package.json")
+        except OSError:
+            pass
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                ver = str(data.get("version") or "").strip().lstrip("vV")
+                if ver:
+                    return ver
+            except Exception:
+                continue
+    return ""
+
+
 def inspect_blender_mcp_addon(*, appdata_dir: pathlib.Path | None = None) -> tuple[bool, list[pathlib.Path]]:
     appdata = appdata_dir or pathlib.Path(os.environ.get("APPDATA", str(pathlib.Path.home() / "AppData" / "Roaming")))
     b_root = appdata / "Blender Foundation" / "Blender"
@@ -1210,11 +1240,90 @@ def inspect_blender_mcp_addon(*, appdata_dir: pathlib.Path | None = None) -> tup
     return bool(hits), hits
 
 
+def inspect_blender_mcp_addon_versions(
+    *,
+    appdata_dir: pathlib.Path | None = None,
+    localappdata_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Compare installed Blender `blender_mcp.py` addon version/protocol against bundled `mcp-for-blender` package."""
+    ok, paths = inspect_blender_mcp_addon(appdata_dir=appdata_dir)
+    installed_ver = ""
+    installed_proto = 0
+    addon_path = str(paths[0]) if paths else ""
+    ver_re = re.compile(r'"version"\s*:\s*\(\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?\s*\)')
+    proto_re = re.compile(r"(?m)^\s*ADDON_PROTOCOL_VERSION\s*=\s*(\d+)")
+    exp_proto_re = re.compile(r"(?m)^\s*EXPECTED_ADDON_PROTOCOL_VERSION\s*=\s*(\d+)")
+
+    if paths:
+        try:
+            head = paths[0].read_text(encoding="utf-8", errors="ignore")[:8192]
+            mv = ver_re.search(head)
+            if mv:
+                parts = [p for p in mv.groups() if p is not None]
+                installed_ver = ".".join(parts)
+            mp = proto_re.search(head)
+            if mp:
+                installed_proto = int(mp.group(1))
+        except Exception:
+            pass
+
+    expected_proto = 0
+    expected_ver = ""
+    roaming = appdata_dir or pathlib.Path(os.environ.get("APPDATA", str(pathlib.Path.home() / "AppData" / "Roaming")))
+    local_app = localappdata_dir or pathlib.Path(os.environ.get("LOCALAPPDATA", str(pathlib.Path.home() / "AppData" / "Local")))
+    search_roots: list[pathlib.Path] = [
+        roaming / "uv" / "tools" / "mcp-for-blender" / "Lib" / "site-packages" / "blender_mcp",
+        roaming / "uv" / "tools" / "blender-mcp" / "Lib" / "site-packages" / "blender_mcp",
+    ]
+    uv_arch = local_app / "uv" / "cache" / "archive-v0"
+    if uv_arch.is_dir():
+        try:
+            for item in uv_arch.iterdir():
+                cand = item / "Lib" / "site-packages" / "blender_mcp"
+                if cand.is_dir():
+                    search_roots.append(cand)
+        except OSError:
+            pass
+
+    for bm_dir in search_roots:
+        am_file = bm_dir / "addon_manager.py"
+        if not am_file.is_file():
+            continue
+        try:
+            am_txt = am_file.read_text(encoding="utf-8", errors="ignore")[:4096]
+            mep = exp_proto_re.search(am_txt)
+            if mep:
+                cand_p = int(mep.group(1))
+                if cand_p >= expected_proto:
+                    expected_proto = cand_p
+                    bundled = bm_dir / "bundled" / "addon.py"
+                    if bundled.is_file():
+                        b_head = bundled.read_text(encoding="utf-8", errors="ignore")[:4096]
+                        mbv = ver_re.search(b_head)
+                        if mbv:
+                            expected_ver = ".".join(p for p in mbv.groups() if p is not None)
+        except Exception:
+            continue
+
+    outdated = bool(ok and expected_proto > 0 and installed_proto > 0 and installed_proto < expected_proto)
+    return {
+        "installed": ok,
+        "addon_path": addon_path,
+        "installed_version": installed_ver,
+        "installed_protocol": installed_proto,
+        "expected_version": expected_ver,
+        "expected_protocol": expected_proto,
+        "outdated": outdated,
+    }
+
+
 def install_and_enable_blender_addon(
     blender_exe: pathlib.Path | str | None = None,
     lang: str = "en",
+    *,
+    package_spec: str = "",
 ) -> tuple[bool, str]:
-    """Install ``blender_mcp.py`` into Blender via ``uvx blender-mcp==2.0.0 install-addon`` and enable it."""
+    """Install/update ``blender_mcp.py`` into Blender via ``uvx --refresh mcp-for-blender install-addon`` and enable it."""
     from .host_apps import clean_desktop_launch_env
 
     is_tr = lang == "tr"
@@ -1238,9 +1347,10 @@ def install_and_enable_blender_addon(
     if not (uvx_exe and os.path.isfile(uvx_exe)):
         return False, ("uvx bulunamadı." if is_tr else "uvx executable not found.")
 
+    eff_spec = (package_spec or "").strip() or "mcp-for-blender"
     try:
         proc = subprocess.run(
-            [uvx_exe, "blender-mcp==2.0.0", "install-addon"],
+            [uvx_exe, "--refresh", eff_spec, "install-addon"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1303,6 +1413,7 @@ def inspect_blender_readiness(*, appdata_dir: pathlib.Path | None = None) -> Ble
     exe_p = installs[0] if installs else None
     ver_hint = exe_p.parent.name if exe_p else ""
     addon_ok, addon_paths = inspect_blender_mcp_addon(appdata_dir=appdata_dir)
+    addon_info = inspect_blender_mcp_addon_versions(appdata_dir=appdata_dir) if addon_ok else {}
     uvx_exe = resolve_executable_no_cwd("uvx")
     return BlenderReadiness(
         installed=exe_p is not None,
@@ -1311,6 +1422,10 @@ def inspect_blender_readiness(*, appdata_dir: pathlib.Path | None = None) -> Ble
         addon_installed=addon_ok,
         addon_paths=tuple(str(p) for p in addon_paths),
         uvx_ready=bool(uvx_exe and os.path.isfile(uvx_exe)),
+        addon_version=str(addon_info.get("installed_version") or ""),
+        addon_protocol=int(addon_info.get("installed_protocol") or 0),
+        expected_protocol=int(addon_info.get("expected_protocol") or 0),
+        addon_outdated=bool(addon_info.get("outdated", False)),
     )
 
 
@@ -1399,7 +1514,7 @@ def run_auto_setup_fixes(
 
     # 4. Blender addon: only when Blender MCP is in workspace (or unspecified) and Blender is installed
     want_blender = workspace_tool_ids is None or ("blender_mcp" in workspace_tool_ids)
-    if want_blender and snap.blender.installed and not snap.blender.addon_installed:
+    if want_blender and snap.blender.installed and (not snap.blender.addon_installed or snap.blender.addon_outdated):
         ok, msg = install_and_enable_blender_addon(snap.blender.exe_path, lang=lang)
         notes.append(msg)
         if not ok:

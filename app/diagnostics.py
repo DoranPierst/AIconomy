@@ -30,7 +30,13 @@ from .mcp_config import (
     is_tool_credential_ready,
 )
 from .oauth import get_oauth_spec, supports_oauth
-from .processes import probe_unity_mcp_instances
+from .processes import (
+    UNITY_RECONNECT_GRACE_SECONDS,
+    get_unity_mcp_server_age_seconds,
+    is_unity_editor_running,
+    probe_unity_mcp_instances,
+    wait_for_unity_mcp_session,
+)
 from .security import build_isolated_child_env, resolve_executable_no_cwd
 from .storage import WindowsDpapiVault
 from .tokens import estimate_tokens_from_tools_payload
@@ -91,6 +97,66 @@ def _has_skill_mirror_in_root(skills_root: pathlib.Path, tool_id: str) -> bool:
 
 def _has_agy_skill_mirror_on_disk(home: pathlib.Path, tool_id: str) -> bool:
     return _has_skill_mirror_in_root(home / ".gemini" / "config" / "skills", tool_id)
+
+
+def _verify_unity_mcp_session_e2e(
+    port: int,
+    ms: int,
+    cfg_note: str,
+    raw_prefix: str,
+    lang: str = "en",
+) -> tuple[bool, int, str, str] | None:
+    """Verify live Unity Editor WebSocket session on `mcp-for-unity`, honoring the 30s reconnect backoff window."""
+    is_tr = lang == "tr"
+    inst_ok, insts, _inst_err = probe_unity_mcp_instances(port, timeout=1.5)
+    if not inst_ok:
+        return None
+    if not insts:
+        srv_age = get_unity_mcp_server_age_seconds(port)
+        if srv_age is not None:
+            if not is_unity_editor_running():
+                lbl = (
+                    f"Sunucu açık ({ms}ms), Unity Editör kapalı (0 oturum){cfg_note}"
+                    if is_tr
+                    else f"Server running ({ms}ms), Unity Editor closed (0 sessions){cfg_note}"
+                )
+                det = (
+                    f"GET http://127.0.0.1:{port}/api/instances -> 0 bağlı Unity oturumu (Unity Editör kapalı).\n"
+                    "Unity açıldığında Auto-Start ile otomatik bağlanacaktır."
+                    if is_tr
+                    else f"GET http://127.0.0.1:{port}/api/instances -> 0 connected Unity sessions (Unity Editor is closed).\n"
+                    "Unity will connect automatically on launch via Auto-Start."
+                )
+                return False, ms, lbl, det
+            wait_s = (
+                min(34.0, max(8.0, UNITY_RECONNECT_GRACE_SECONDS - srv_age))
+                if srv_age < UNITY_RECONNECT_GRACE_SECONDS
+                else 2.0
+            )
+            inst_ok, insts, _inst_err = wait_for_unity_mcp_session(port, timeout=wait_s, poll_interval=1.2)
+            if not inst_ok:
+                return None
+    if not insts:
+        lbl = (
+            f"Sunucu açık ({ms}ms), Unity bağlı değil (0 oturum){cfg_note}"
+            if is_tr
+            else f"Server running ({ms}ms), Unity not connected (0 sessions){cfg_note}"
+        )
+        det = (
+            f"GET http://127.0.0.1:{port}/api/instances -> 0 bağlı Unity oturumu.\n"
+            "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı için Advanced -> Auto-Start on Load)."
+            if is_tr
+            else f"GET http://127.0.0.1:{port}/api/instances -> 0 connected Unity sessions.\n"
+            "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
+        )
+        return False, ms, lbl, det
+    projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
+    lbl = (
+        f"Unity MCP OK ({len(insts)} oturum: {projs}, {ms}ms){cfg_note}"
+        if is_tr
+        else f"Unity MCP OK ({len(insts)} session: {projs}, {ms}ms){cfg_note}"
+    )
+    return True, ms, lbl, f"{raw_prefix}\ninstances={insts}"
 
 
 def test_tool_connection_e2e(
@@ -190,29 +256,11 @@ def test_tool_connection_e2e(
                 return False, -1, f"HTTP {resp.status}", body[:512]
             if "result" in body or "serverInfo" in body or resp.status == 200:
                 if tool.id == "unity_mcp":
-                    inst_ok, insts, _inst_err = probe_unity_mcp_instances(port, timeout=1.5)
-                    if inst_ok:
-                        if not insts:
-                            lbl = (
-                                f"Sunucu açık ({ms}ms), Unity bağlı değil (0 oturum){cfg_note}"
-                                if is_tr
-                                else f"Server running ({ms}ms), Unity not connected (0 sessions){cfg_note}"
-                            )
-                            det = (
-                                f"GET http://127.0.0.1:{port}/api/instances -> 0 bağlı Unity oturumu.\n"
-                                "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı için Advanced -> Auto-Start on Load)."
-                                if is_tr
-                                else f"GET http://127.0.0.1:{port}/api/instances -> 0 connected Unity sessions.\n"
-                                "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
-                            )
-                            return False, ms, lbl, det
-                        projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
-                        lbl = (
-                            f"Unity MCP OK ({len(insts)} oturum: {projs}, {ms}ms){cfg_note}"
-                            if is_tr
-                            else f"Unity MCP OK ({len(insts)} session: {projs}, {ms}ms){cfg_note}"
-                        )
-                        return True, ms, lbl, f"POST {url} -> HTTP {resp.status}\ninstances={insts}"
+                    u_res = _verify_unity_mcp_session_e2e(
+                        port, ms, cfg_note, f"POST {url} -> HTTP {resp.status}", lang=lang
+                    )
+                    if u_res is not None:
+                        return u_res
                 return True, ms, f"MCP Initialize OK ({ms}ms){cfg_note}", f"POST {url} -> HTTP {resp.status}\n{body[:400]}"
             return False, ms, f"HTTP {resp.status}", body[:400]
         except Exception as exc:
@@ -974,29 +1022,9 @@ def _test_config_entry_live(
                 u_port = int(parsed.port or 8080)
             except Exception:
                 u_port = 8080
-            inst_ok, insts, _inst_err = probe_unity_mcp_instances(u_port, timeout=1.2)
-            if inst_ok:
-                if not insts:
-                    lbl = (
-                        f"Sunucu açık ({ms_h}ms), Unity bağlı değil (0 oturum){cfg_note}"
-                        if is_tr
-                        else f"Server running ({ms_h}ms), Unity not connected (0 sessions){cfg_note}"
-                    )
-                    det = (
-                        f"GET http://127.0.0.1:{u_port}/api/instances -> 0 bağlı Unity oturumu.\n"
-                        "Unity'de Window -> MCP for Unity -> Start/Connect tıklayın (kalıcı için Advanced -> Auto-Start on Load)."
-                        if is_tr
-                        else f"GET http://127.0.0.1:{u_port}/api/instances -> 0 connected Unity sessions.\n"
-                        "In Unity open Window -> MCP for Unity -> Start/Connect (enable Advanced -> Auto-Start on Load)."
-                    )
-                    return False, ms_h, lbl, det
-                projs = ", ".join(str(x.get("project") or x.get("hash") or "Unity") for x in insts[:3])
-                lbl = (
-                    f"Unity MCP OK ({len(insts)} oturum: {projs}, {ms_h}ms){cfg_note}"
-                    if is_tr
-                    else f"Unity MCP OK ({len(insts)} session: {projs}, {ms_h}ms){cfg_note}"
-                )
-                return True, ms_h, lbl, f"{raw_h}\ninstances={insts}"
+            u_res = _verify_unity_mcp_session_e2e(u_port, ms_h, cfg_note, raw_h, lang=lang)
+            if u_res is not None:
+                return u_res
         return ok_h, ms_h, msg_h, raw_h
 
     raw_cmd = str(entry.get("command") or "").strip()
@@ -1061,9 +1089,9 @@ def _check_dry_run_readiness(
     if tool.id == "blender_mcp":
         port = int(tool.port or 9876)
         ms = max(1, int((time.perf_counter() - t0) * 1000))
-        has_uvx = bool(shutil.which("uvx") or shutil.which("blender-mcp"))
+        has_uvx = bool(shutil.which("uvx") or shutil.which("mcp-for-blender") or shutil.which("blender-mcp"))
         if not has_uvx:
-            return False, -1, ("uvx / blender-mcp bulunamadı" if is_tr else "uvx / blender-mcp not found"), "PATH check failed", "fail"
+            return False, -1, ("uvx / mcp-for-blender bulunamadı" if is_tr else "uvx / mcp-for-blender not found"), "PATH check failed", "fail"
         lbl = (
             f"Durduruldu — köprü hazır (:{port})" if is_tr else f"Stopped — bridge ready (:{port})"
         )

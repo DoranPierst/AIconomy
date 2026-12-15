@@ -80,9 +80,162 @@ UV_TOOL_MAP: dict[str, str] = {
 PYPI_PACKAGE_MAP: dict[str, str] = {
     "serena": "serena-agent",
     "unity_mcp": "mcpforunityserver",
-    "blender_mcp": "blender-mcp",
+    "blender_mcp": "mcp-for-blender",
     "elevenlabs_mcp": "elevenlabs-mcp",
 }
+
+
+def _extract_npm_package_name(tool: ToolSpec) -> str:
+    """Resolve the canonical npm package name for any catalog or custom npx/npm tool."""
+    if tool.id in NPM_PACKAGE_MAP:
+        return NPM_PACKAGE_MAP[tool.id]
+    cmd_txt = (tool.install_cmd or "").strip()
+    if tool.mcp_command == "npx" or cmd_txt.startswith(("npx ", "npm ")):
+        spec = _extract_npm_package_spec(tool)
+        if spec and not spec.startswith(("http://", "https://", "git+", ".")):
+            return _strip_npm_dist_tag(spec)
+    return ""
+
+
+def _extract_pypi_package_name(tool: ToolSpec) -> str:
+    """Resolve the canonical PyPI package name for any catalog or custom uvx/uv tool."""
+    if tool.id in PYPI_PACKAGE_MAP:
+        return PYPI_PACKAGE_MAP[tool.id]
+    if tool.id in UV_TOOL_MAP:
+        return UV_TOOL_MAP[tool.id]
+    cmd_txt = (tool.install_cmd or "").strip()
+    if tool.mcp_command != "uvx" and not cmd_txt.startswith(("uvx ", "uv ")):
+        return ""
+    args_src = list(tool.mcp_args) if (tool.mcp_command == "uvx" and tool.mcp_args) else cmd_txt.split()[1:]
+    if "--from" in args_src:
+        idx_f = args_src.index("--from")
+        if idx_f + 1 < len(args_src):
+            from_val = args_src[idx_f + 1]
+            if from_val.startswith(("git+", "http://", "https://")):
+                return ""
+            return re.split(r"==|>=|<=|~=|!=|@|\[", from_val, maxsplit=1)[0].strip()
+    skip_next = False
+    skip_words = {"tool", "install", "upgrade", "run", "--upgrade", "--reinstall", "--refresh"}
+    for tok in args_src:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--python", "-p", "--with", "--index-url", "--extra-index-url"):
+            skip_next = True
+            continue
+        if tok.startswith("-") or tok in skip_words:
+            continue
+        if tok.startswith(("git+", "http://", "https://")):
+            return ""
+        base = re.split(r"==|>=|<=|~=|!=|@|\[", tok, maxsplit=1)[0].strip()
+        if base:
+            return base
+    return ""
+
+
+def _read_uv_tool_installed_version(pkg_name: str, *, appdata_dir: pathlib.Path | None = None) -> str:
+    """Read the real installed PyPI distribution version from `%APPDATA%/uv/tools/<pkg>` without spawning uv."""
+    if not pkg_name:
+        return ""
+    roaming = appdata_dir or pathlib.Path(os.environ.get("APPDATA", str(pathlib.Path.home() / "AppData" / "Roaming")))
+    tool_dir = roaming / "uv" / "tools" / pkg_name / "Lib" / "site-packages"
+    if not tool_dir.is_dir():
+        return ""
+    norm_target = re.sub(r"[-_.]+", "-", pkg_name).lower()
+    try:
+        for dist_info in tool_dir.glob("*.dist-info"):
+            dist_pkg = dist_info.name.removesuffix(".dist-info").rsplit("-", 1)[0]
+            if re.sub(r"[-_.]+", "-", dist_pkg).lower() != norm_target:
+                continue
+            meta = dist_info / "METADATA"
+            if meta.is_file():
+                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                    if line.startswith("Version:"):
+                        ver = line.split(":", 1)[1].strip().lstrip("vV")
+                        if ver:
+                            return ver
+    except OSError:
+        pass
+    return ""
+
+
+def _read_npm_global_installed_version(pkg_name: str, *, appdata_dir: pathlib.Path | None = None) -> str:
+    """Read the real installed global npm package version from `%APPDATA%/npm/node_modules/<pkg>/package.json`."""
+    if not pkg_name:
+        return ""
+    roaming = appdata_dir or pathlib.Path(os.environ.get("APPDATA", str(pathlib.Path.home() / "AppData" / "Roaming")))
+    pkg_json = roaming / "npm" / "node_modules" / pathlib.Path(*pkg_name.split("/")) / "package.json"
+    if not pkg_json.is_file():
+        return ""
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+        return str(data.get("version") or "").strip().lstrip("vV")
+    except Exception:
+        return ""
+
+
+def detect_installed_local_version(
+    tool: ToolSpec,
+    *,
+    appdata_dir: pathlib.Path | None = None,
+    projects_map: dict[str, str] | None = None,
+) -> str:
+    """Detect the real on-disk installed version for a tool before comparing against remote registries."""
+    fallback = tool.version.strip().lstrip("vV") or "1.0.0"
+
+    if tool.id == "blender_skills":
+        p_json = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills" / "plugin.json"
+        if p_json.is_file():
+            try:
+                disk_v = str(json.loads(p_json.read_text(encoding="utf-8")).get("version", "")).strip().lstrip("vV")
+                if disk_v:
+                    return disk_v
+            except Exception:
+                pass
+        return fallback
+
+    if tool.id == "unity_pipeline":
+        candidates: list[pathlib.Path] = []
+        if projects_map and tool.project_scope in projects_map:
+            candidates.append(pathlib.Path(projects_map[tool.project_scope]))
+        if (tool.param_value or "").strip():
+            candidates.append(pathlib.Path(tool.param_value.strip()))
+        if projects_map:
+            candidates.extend(pathlib.Path(p) for p in projects_map.values() if p)
+        for proj_dir in candidates:
+            for fname in ("packages-lock.json", "manifest.json"):
+                fp = proj_dir / "Packages" / fname
+                if fp.is_file():
+                    try:
+                        data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                        deps = data.get("dependencies") or {}
+                        val = deps.get("com.unity.pipeline")
+                        if isinstance(val, dict):
+                            v = str(val.get("version") or "").strip().lstrip("vV")
+                            if v:
+                                return v
+                        elif isinstance(val, str) and val.strip() and not val.startswith(("http", "file:")):
+                            return val.strip().lstrip("vV")
+                    except Exception:
+                        pass
+        return fallback
+
+    pypi_pkg = _extract_pypi_package_name(tool)
+    if pypi_pkg:
+        uv_v = _read_uv_tool_installed_version(pypi_pkg, appdata_dir=appdata_dir)
+        if uv_v:
+            return uv_v
+        # If blender_mcp still has legacy blender-mcp in mcp_args while state version is older/frozen, keep state version
+        return fallback
+
+    npm_pkg = _extract_npm_package_name(tool)
+    if npm_pkg:
+        npm_v = _read_npm_global_installed_version(npm_pkg, appdata_dir=appdata_dir)
+        if npm_v:
+            return npm_v
+        return fallback
+
+    return fallback
 
 
 def _user_agent() -> str:
@@ -417,11 +570,15 @@ def inspect_github_repo(repo_url: str, github_token: str = "", lang: str = "en")
 
 
 def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCheckResult:
-    """Read-only version check for a single tool. Never mutates ``tool`` (safe on worker threads)."""
-    local_ver = tool.version.strip().lstrip("vV") or "1.0.0"
+    """Comprehensive read-only version check across all catalog/custom tools & companion addons.
+
+    Never mutates ``tool`` (safe on worker threads).
+    """
+    local_ver = detect_installed_local_version(tool)
     remote_ver = local_ver
     notes_url = ""
     err_detail = ""
+    companion_needs_update = False
 
     gh_match = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", tool.repo_url)
     if gh_match:
@@ -435,17 +592,13 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
+    npm_pkg = _extract_npm_package_name(tool)
+    pypi_pkg = _extract_pypi_package_name(tool)
+    resolved_remote = False
+
     try:
         if tool.id == "blender_skills":
             notes_url = "https://github.com/arjun988/blender-skills/blob/main/CHANGELOG.md"
-            p_json = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills" / "plugin.json"
-            if p_json.is_file():
-                try:
-                    disk_v = str(json.loads(p_json.read_text(encoding="utf-8")).get("version", "")).strip().lstrip("vV")
-                    if disk_v:
-                        local_ver = disk_v
-                except Exception:
-                    pass
             req = urllib.request.Request(
                 "https://raw.githubusercontent.com/arjun988/blender-skills/main/version.json",
                 headers={"User-Agent": ua},
@@ -454,41 +607,51 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
                 v_raw = str(json.loads(resp.read().decode("utf-8")).get("version", "")).strip().lstrip("vV")
                 if v_raw:
                     remote_ver = v_raw
+                    resolved_remote = True
 
-        elif tool.id in NPM_PACKAGE_MAP:
-            pkg = NPM_PACKAGE_MAP[tool.id]
-            encoded_pkg = pkg.replace("/", "%2F")
+        elif tool.id == "unity_pipeline":
+            remote_ver = local_ver
+            notes_url = tool.repo_url if tool.repo_url.startswith("http") else ""
+            resolved_remote = True
+
+        elif npm_pkg:
+            encoded_pkg = npm_pkg.replace("/", "%2F")
             req = urllib.request.Request(
                 f"https://registry.npmjs.org/{encoded_pkg}/latest",
                 headers={"User-Agent": ua},
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                meta = json.loads(resp.read().decode("utf-8"))
-                v_raw = str(meta.get("version", "")).strip().lstrip("vV")
-                if v_raw:
-                    remote_ver = v_raw
-            if not notes_url:
-                notes_url = f"https://www.npmjs.com/package/{pkg}?activeTab=versions"
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    meta = json.loads(resp.read().decode("utf-8"))
+                    v_raw = str(meta.get("version", "")).strip().lstrip("vV")
+                    if v_raw:
+                        remote_ver = v_raw
+                        resolved_remote = True
+                if not notes_url:
+                    notes_url = f"https://www.npmjs.com/package/{npm_pkg}?activeTab=versions"
+            except urllib.error.HTTPError as npm_exc:
+                if npm_exc.code != 404 or not (gh_owner and gh_repo):
+                    raise
 
-        elif tool.id in PYPI_PACKAGE_MAP:
-            pkg = PYPI_PACKAGE_MAP[tool.id]
+        elif pypi_pkg:
             req = urllib.request.Request(
-                f"https://pypi.org/pypi/{pkg}/json",
+                f"https://pypi.org/pypi/{pypi_pkg}/json",
                 headers={"User-Agent": ua},
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                meta = json.loads(resp.read().decode("utf-8"))
-                v_raw = str(meta.get("info", {}).get("version", "")).strip().lstrip("vV")
-                if v_raw:
-                    remote_ver = v_raw
-            if not notes_url:
-                notes_url = f"https://pypi.org/project/{pkg}/#history"
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    meta = json.loads(resp.read().decode("utf-8"))
+                    v_raw = str(meta.get("info", {}).get("version", "")).strip().lstrip("vV")
+                    if v_raw:
+                        remote_ver = v_raw
+                        resolved_remote = True
+                if not notes_url:
+                    notes_url = f"https://pypi.org/project/{pypi_pkg}/#history"
+            except urllib.error.HTTPError as pypi_exc:
+                if pypi_exc.code != 404 or not (gh_owner and gh_repo):
+                    raise
 
-        elif tool.id in ("unity_pipeline", "trellis"):
-            remote_ver = local_ver
-            notes_url = tool.repo_url if tool.repo_url.startswith("http") else ""
-
-        elif gh_owner and gh_repo:
+        if not resolved_remote and gh_owner and gh_repo:
             used_api = False
             if github_token:
                 try:
@@ -524,7 +687,21 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
     except Exception as exc:
         err_detail = f"{type(exc).__name__}: {exc}"
 
-    has_upd = parse_semver(remote_ver) > parse_semver(local_ver)
+    # Companion addon version/protocol check for Blender MCP (catches stale blender_mcp.py even if server matches)
+    if tool.id == "blender_mcp":
+        try:
+            from .environment import inspect_blender_mcp_addon_versions
+
+            b_info = inspect_blender_mcp_addon_versions()
+            if b_info.get("outdated"):
+                companion_needs_update = True
+            # Also flag upgrade if user's tool is still pinned to deprecated blender-mcp wrapper
+            if any("blender-mcp" in str(a) for a in (tool.mcp_args or [])):
+                companion_needs_update = True
+        except Exception:
+            pass
+
+    has_upd = parse_semver(remote_ver) > parse_semver(local_ver) or companion_needs_update
     return PluginCheckResult(
         tool_id=tool.id,
         tool_name=tool.name,
@@ -849,10 +1026,24 @@ def update_single_tool(
                     proc = proc2
                     comb = (proc2.stdout + "\n" + proc2.stderr).strip()
             if proc.returncode == 0 or "already installed" in comb.lower() or "nothing to upgrade" in comb.lower():
+                addon_note = ""
+                if tool.id == "blender_mcp":
+                    try:
+                        from .environment import find_blender_installations, install_and_enable_blender_addon
+
+                        if find_blender_installations():
+                            ok_ad, ad_msg = install_and_enable_blender_addon(
+                                lang=lang,
+                                package_spec=target_py,
+                            )
+                            addon_note = f" | {ad_msg}"
+                            raw = f"{raw}\n\n[Blender Addon Sync] ok={ok_ad}: {ad_msg}"
+                    except Exception as ad_exc:
+                        raw = f"{raw}\n\n[Blender Addon Sync Error] {ad_exc}"
                 msg = (
-                    f"{pkg} {new_v_tag} sürümüne güncellendi."
+                    f"{pkg} {new_v_tag} sürümüne güncellendi.{addon_note}"
                     if is_tr
-                    else f"Updated {pkg} to {new_v_tag}."
+                    else f"Updated {pkg} to {new_v_tag}.{addon_note}"
                 )
                 return True, new_v_tag, msg, raw
             first_err = (proc.stderr.strip() or proc.stdout.strip() or "uv tool install error").splitlines()[0]
@@ -1201,6 +1392,8 @@ def sync_pinned_version_on_tool(tool: ToolSpec, new_ver: str) -> None:
                     updated_uv.append(a)
                     continue
                 base = a.split("==", 1)[0]
+                if tool.id == "blender_mcp" and base == "blender-mcp":
+                    base = "mcp-for-blender"
                 new_spec = f"{base}=={clean_v}"
                 changed_uv = (a, new_spec)
                 updated_uv.append(new_spec)
