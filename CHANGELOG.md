@@ -2,6 +2,19 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.1] - 2026-12-16
+
+Eliminates PyInstaller `_MEI*` temp cleanup warnings on self-update and upgrades the Duplicates & Token Bloat tab with 1-click Agent Disable (`.backup`), Backup, and Restore controls.
+
+- **Fixed PyInstaller `_MEI*` Temp Folder Lock on Exit & Self-Update (`app/host_apps.py`, `app/processes.py`, `app/updater.py`):** Added a thread-safe `without_pyinstaller_dll_dir()` guard that temporarily clears Windows `SetDllDirectoryW(None)` during `subprocess.Popen` (and restores it immediately in `finally:`), preventing spawned desktop apps (`Unity`, `Blender`, `RenderDoc`, `TRELLIS`, `serena`, `mcp-for-unity`, and the PowerShell relauncher) from inheriting `_MEI*` and locking `VCRUNTIME140.dll`. Hardened the self-update PowerShell relauncher with `DETACHED_PROCESS`, `close_fds=True`, `DEVNULL` stdio, and waiting for both Python and parent PyInstaller bootloader PIDs (`AICONOMY_BOOT_PID`).
+- **Actionable Duplicate & Bloat Controls (`app/duplicate_detector.py`, `app/ui/dialogs/diagnostics.py`, `app/i18n.py`):**
+  - Fixed Qt mnemonic escaping (`&&`) in the **Duplicates & Token Bloat** tab title so `&` renders properly instead of `_`.
+  - Added safe sibling-directory actions (never modifying `config.json`/`settings.json`, never leaving `.backup` inside `plugins/`, and refusing built-in or AIconomy-managed plugins):
+    - **Disable in Agent (`.backup`):** Moves native plugin into sibling `plugins_disabled/<name>.backup` (1-click reversible).
+    - **Backup:** Copies native plugin into sibling `plugins_backups/<name>.backup` (timestamped on repeat, non-destructive).
+    - **1-Click Restore Section:** Lists all quarantined `plugins_disabled/*.backup` folders with instant restore back to `plugins/`.
+    - **Inline Plugin Controls & Manage All Modal:** Category 2 cards offer side-by-side **Disable in Agent (`.backup`)**, **Disable AIconomy Copy**, and **Backup** buttons; Category 3 cards list affected/heaviest plugins inline with 1-click disable/backup plus a **Manage All** dialog when >4 plugins are involved.
+
 ## [1.8.0] - 2026-12-16
 
 Major modular architecture refactor, dynamic cross-editor 2x Token Burn & Duplicate Detector, and 8 newly verified official catalog integrations (111 total tools).

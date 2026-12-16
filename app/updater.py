@@ -521,7 +521,19 @@ def perform_exe_atomic_swap(
         swapped_in_proc = True
 
     if spawn_relauncher:
-        from .host_apps import clean_desktop_launch_env
+        from .host_apps import clean_desktop_launch_env, without_pyinstaller_dll_dir
+
+        boot_pid = ""
+        try:
+            import psutil
+
+            ppid_val = os.getppid()
+            if ppid_val and ppid_val != os.getpid():
+                p_name = (psutil.Process(ppid_val).name() or "").lower()
+                if p_name == current_exe.name.lower():
+                    boot_pid = str(ppid_val)
+        except Exception:
+            boot_pid = ""
 
         env = clean_desktop_launch_env(
             {
@@ -529,33 +541,37 @@ def perform_exe_atomic_swap(
                 "AICONOMY_NEW_EXE": str(new_exe),
                 "AICONOMY_OLD_EXE": str(old_exe),
                 "AICONOMY_PARENT_PID": str(os.getpid()),
+                "AICONOMY_BOOT_PID": boot_pid,
             }
         )
         scrub_ps = (
             "Get-ChildItem Env: | Where-Object { $_.Name -match '^(_MEI|_PYI_)' } | "
             "ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) -ErrorAction SilentlyContinue }; "
         )
+        wait_pids_ps = (
+            "$pids = @([int]$env:AICONOMY_PARENT_PID); "
+            "if ($env:AICONOMY_BOOT_PID -match '^\\d+$') { $pids += [int]$env:AICONOMY_BOOT_PID }; "
+            "for ($i = 0; $i -lt 50; $i++) { "
+            "  $alive = $false; "
+            "  foreach ($pidItem in $pids) { "
+            "    if (Get-Process -Id $pidItem -ErrorAction SilentlyContinue) { $alive = $true; break } "
+            "  }; "
+            "  if (-not $alive) { break }; "
+            "  Start-Sleep -Milliseconds 250 "
+            "}; "
+            "Start-Sleep -Milliseconds 400; "
+        )
         if swapped_in_proc:
             ps_script = (
-                "$ppid = [int]$env:AICONOMY_PARENT_PID; "
-                "for ($i = 0; $i -lt 40; $i++) { "
-                "  if (-not (Get-Process -Id $ppid -ErrorAction SilentlyContinue)) { break } "
-                "  Start-Sleep -Milliseconds 250 "
-                "} "
-                "Start-Sleep -Milliseconds 400; "
-                "Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
+                wait_pids_ps
+                + "Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
                 + scrub_ps
-                + "Start-Process -FilePath $env:AICONOMY_CUR_EXE"
+                + "Start-Process -FilePath $env:AICONOMY_CUR_EXE -WorkingDirectory (Split-Path -Parent $env:AICONOMY_CUR_EXE)"
             )
         else:
             ps_script = (
-                "$ppid = [int]$env:AICONOMY_PARENT_PID; "
-                "for ($i = 0; $i -lt 60; $i++) { "
-                "  if (-not (Get-Process -Id $ppid -ErrorAction SilentlyContinue)) { break } "
-                "  Start-Sleep -Milliseconds 500 "
-                "} "
-                "Start-Sleep -Milliseconds 400; "
-                "$swapped = $false; "
+                wait_pids_ps
+                + "$swapped = $false; "
                 "for ($t = 0; $t -lt 20; $t++) { "
                 "  try { "
                 "    if (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE) { "
@@ -574,16 +590,23 @@ def perform_exe_atomic_swap(
                 "if ($swapped) { "
                 "  Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
                 + scrub_ps
-                + "  Start-Process -FilePath $env:AICONOMY_CUR_EXE "
+                + "  Start-Process -FilePath $env:AICONOMY_CUR_EXE -WorkingDirectory (Split-Path -Parent $env:AICONOMY_CUR_EXE) "
                 "} elseif ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
                 "  Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
                 "}"
             )
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
-            env=env,
-            creationflags=NO_WINDOW,
-        )
+        detach_flags = NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+                cwd=str(current_exe.parent),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=detach_flags,
+            )
     return swapped_in_proc, old_exe
 
 
@@ -804,7 +827,7 @@ def restart_running_python_app() -> None:
         "    time.sleep(1.5)\n"
         "subprocess.Popen(argv, cwd=cwd)\n"
     )
-    from .host_apps import clean_desktop_launch_env
+    from .host_apps import clean_desktop_launch_env, without_pyinstaller_dll_dir
 
     env = clean_desktop_launch_env(
         {
@@ -813,8 +836,13 @@ def restart_running_python_app() -> None:
             "AICONOMY_RELAUNCH_CWD": str(get_source_root()),
         }
     )
-    subprocess.Popen(
-        [sys.executable, "-c", helper],
-        env=env,
-        creationflags=NO_WINDOW,
-    )
+    with without_pyinstaller_dll_dir():
+        subprocess.Popen(
+            [sys.executable, "-c", helper],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=NO_WINDOW,
+        )

@@ -3126,6 +3126,150 @@ class AuditRegressionTests(unittest.TestCase):
                     self.assertEqual(cmd, "cmd")
                     self.assertEqual(args[:2], ["/c", str(dart_bat)])
 
+    def test_v181_pyinstaller_dll_dir_isolation_and_native_plugin_backup_restore(self) -> None:
+        """Verify SetDllDirectoryW _MEI isolation, detached updater relauncher, sibling .backup disable/backup/restore, and Qt Tab 1 escaping."""
+        import ctypes
+        from PySide6.QtWidgets import QApplication, QPushButton
+        from app.duplicate_detector import (
+            backup_native_plugin_dir,
+            disable_native_plugin_to_backup,
+            list_disabled_native_plugins,
+            restore_disabled_native_plugin,
+            scan_duplicate_configs_and_bloat,
+        )
+        from app.host_apps import without_pyinstaller_dll_dir
+        from app.ui.dialogs.diagnostics import DiagnosticsDialog
+        from app.ui.main_window import MainWindow
+        from app.updater import perform_exe_atomic_swap
+
+        # 1. without_pyinstaller_dll_dir clears SetDllDirectoryW(None) during child Popen and restores previous path
+        set_calls: list[object] = []
+
+        def _fake_get_dll_dir(_n: int, buf: ctypes.Array) -> int:
+            val = r"C:\Temp\_MEI_FAKE_1234"
+            buf.value = val
+            return len(val)
+
+        def _fake_set_dll_dir(path_val: object) -> int:
+            set_calls.append(path_val)
+            return 1
+
+        fake_k32 = mock.Mock()
+        fake_k32.GetDllDirectoryW.side_effect = _fake_get_dll_dir
+        fake_k32.SetDllDirectoryW.side_effect = _fake_set_dll_dir
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(ctypes, "windll", mock.Mock(kernel32=fake_k32), create=True),
+        ):
+            with without_pyinstaller_dll_dir():
+                self.assertEqual(set_calls, [None])
+            self.assertEqual(set_calls, [None, r"C:\Temp\_MEI_FAKE_1234"])
+
+        # 2. perform_exe_atomic_swap spawns detached PowerShell with close_fds=True, cwd=exe.parent, DEVNULL stdio, and boot-PID wait
+        with tempfile.TemporaryDirectory() as td:
+            cur_e = pathlib.Path(td) / "AIconomy.exe"
+            new_e = pathlib.Path(td) / "AIconomy.exe.new"
+            cur_e.write_bytes(b"MZold")
+            new_e.write_bytes(b"MZnew")
+            with mock.patch("subprocess.Popen") as m_pop:
+                perform_exe_atomic_swap(cur_e, new_e, spawn_relauncher=True)
+                self.assertTrue(m_pop.called)
+                kw = m_pop.call_args.kwargs
+                self.assertEqual(pathlib.Path(kw["cwd"]).resolve(), pathlib.Path(td).resolve())
+                self.assertTrue(kw.get("close_fds"))
+                self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)
+                self.assertEqual(kw.get("stdout"), subprocess.DEVNULL)
+                self.assertEqual(kw.get("stderr"), subprocess.DEVNULL)
+                self.assertIn("AICONOMY_BOOT_PID", kw.get("env") or {})
+
+        # 3. Safe sibling .backup backup, disable, security refusal, and 1-click restore (never touches config.json!)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            home = pathlib.Path(td) / "home"
+            cfg_dir = home / ".gemini" / "config"
+            plugs_dir = cfg_dir / "plugins"
+            p_alpha = plugs_dir / "alpha-science"
+            p_beta = plugs_dir / "beta-science"
+            for p_dir, nm in ((p_alpha, "alpha-science"), (p_beta, "beta-science")):
+                (p_dir / "skills" / "shared-skill").mkdir(parents=True)
+                (p_dir / "plugin.json").write_text(json.dumps({"name": nm}), encoding="utf-8")
+                (p_dir / "skills" / "shared-skill" / "SKILL.md").write_text("---\nname: shared-skill\n---\n# s\n", encoding="utf-8")
+            # Built-in & AIconomy-managed plugins MUST be refused
+            builtin_p = home / "builtin" / "plugins" / "swarm"
+            builtin_p.mkdir(parents=True)
+            agy_cav = plugs_dir / "aiconomy-caveman"
+            agy_cav.mkdir(parents=True)
+            (agy_cav / "plugin.json").write_text('{"name":"aiconomy-caveman"}', encoding="utf-8")
+            cfg_json = cfg_dir / "config.json"
+            cfg_json.write_text('{"protected": true}', encoding="utf-8")
+            cfg_bytes_before = cfg_json.read_bytes()
+
+            ok_bi, _msg_bi, _ = disable_native_plugin_to_backup(builtin_p, lang="tr")
+            self.assertFalse(ok_bi)
+            ok_mg, _msg_mg, _ = disable_native_plugin_to_backup(agy_cav, lang="tr")
+            self.assertFalse(ok_mg)
+
+            # Backup copies into sibling plugins_backups/<name>.backup (NOT inside plugins/)
+            ok_b1, _m1, b1_path = backup_native_plugin_dir(p_alpha, lang="tr")
+            self.assertTrue(ok_b1)
+            self.assertEqual(pathlib.Path(b1_path).parent.name, "plugins_backups")
+            self.assertTrue(pathlib.Path(b1_path).name.endswith(".backup"))
+            self.assertTrue(p_alpha.is_dir())
+            # Second backup does not overwrite first
+            ok_b2, _m2, b2_path = backup_native_plugin_dir(p_alpha, lang="tr")
+            self.assertTrue(ok_b2)
+            self.assertNotEqual(b1_path, b2_path)
+
+            # Before disable: 2x duplicate skill issue with 2 plugin targets
+            rep_before = scan_duplicate_configs_and_bloat([], home_dir=home, lang="tr")
+            self.assertEqual(len(rep_before.intra_bloat_issues), 1)
+            self.assertEqual(len(rep_before.intra_bloat_issues[0].native_plugin_targets), 2)
+
+            # Disable moves into sibling plugins_disabled/alpha-science.backup & clears duplicate
+            ok_d, _md, d_path = disable_native_plugin_to_backup(p_alpha, lang="tr")
+            self.assertTrue(ok_d)
+            self.assertFalse(p_alpha.exists())
+            self.assertEqual(pathlib.Path(d_path).parent.name, "plugins_disabled")
+            self.assertEqual(pathlib.Path(d_path).name, "alpha-science.backup")
+            self.assertEqual(cfg_json.read_bytes(), cfg_bytes_before)
+
+            rep_after = scan_duplicate_configs_and_bloat([], home_dir=home, lang="tr")
+            self.assertEqual(len(rep_after.issues), 0)
+            self.assertEqual(len(rep_after.disabled_backups), 1)
+            self.assertEqual(rep_after.disabled_backups[0]["plugin_id"], "alpha-science")
+
+            # Restore puts alpha-science cleanly back into plugins/
+            ok_r, _mr = restore_disabled_native_plugin(d_path, lang="tr")
+            self.assertTrue(ok_r)
+            self.assertTrue(p_alpha.is_dir())
+            self.assertEqual(list_disabled_native_plugins(home_dir=home), [])
+            self.assertEqual(cfg_json.read_bytes(), cfg_bytes_before)
+
+            # 4. Headless Qt DiagnosticsDialog Tab 1 escapes '&' as '&&' and exposes Agent Disable / Backup / Restore buttons
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(data_dir=pathlib.Path(td) / "data", sync_live_environment=False)
+            try:
+                win.lang = "tr"
+                dlg = DiagnosticsDialog(win, initial_tab=DiagnosticsDialog.TAB_DUPLICATES)
+                try:
+                    dlg._dup_home_dir = home
+                    dlg.render_duplicate_report(rep_before)
+                    tab_txt = dlg.diag_tabs.tabText(DiagnosticsDialog.TAB_DUPLICATES)
+                    self.assertIn("&&", tab_txt, f"Expected Qt-escaped '&&' in tab text, got: {tab_txt!r}")
+                    btn_texts = [b.text() for b in dlg.dup_cards_host.findChildren(QPushButton)]
+                    self.assertIn(tr("tr", "dup_btn_disable_agent"), btn_texts)
+                    self.assertIn(tr("tr", "dup_btn_backup_plugin"), btn_texts)
+
+                    # Render post-disable state and verify 1-click Restore button appears
+                    dlg.render_duplicate_report(rep_after)
+                    btn_texts_after = [b.text() for b in dlg.dup_cards_host.findChildren(QPushButton)]
+                    self.assertIn(tr("tr", "dup_btn_restore_plugin"), btn_texts_after)
+                finally:
+                    dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -18,7 +18,7 @@ import urllib.request
 import psutil
 
 from .catalog import ToolSpec, localized_tool_modes
-from .host_apps import NO_WINDOW, _find_blender_exe, clean_desktop_launch_env
+from .host_apps import NO_WINDOW, _find_blender_exe, clean_desktop_launch_env, without_pyinstaller_dll_dir
 from .i18n import tr
 from .security import resolve_executable_no_cwd
 from .storage import _atomic_write_text
@@ -995,7 +995,8 @@ def enforce_tool_runtime_state(
                         ]
             if cmd:
                 try:
-                    subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env())
+                    with without_pyinstaller_dll_dir():
+                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env(), close_fds=True)
                     _UNITY_SERVER_STARTED_AT[port] = time.monotonic()
                     return f" (Unity MCP :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
@@ -1074,7 +1075,8 @@ def enforce_tool_runtime_state(
                         ]
                     )
                 try:
-                    subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env())
+                    with without_pyinstaller_dll_dir():
+                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env(), close_fds=True)
                     return f" (Serena :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
                     return ""

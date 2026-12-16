@@ -35,7 +35,10 @@ from ...diagnostics import inspect_client_config_file, test_tool_for_client_e2e
 from ...duplicate_detector import (
     DuplicateIssue,
     DuplicateScanReport,
+    backup_native_plugin_dir,
     clean_direct_config_conflict,
+    disable_native_plugin_to_backup,
+    restore_disabled_native_plugin,
     scan_duplicate_configs_and_bloat,
 )
 from ...i18n import tr
@@ -210,7 +213,7 @@ class DiagnosticsDialog(QDialog):
         self.dup_scroll.setWidget(self.dup_cards_host)
         d_lay.addWidget(self.dup_scroll, stretch=1)
 
-        self.diag_tabs.addTab(dup_tab, tr(self.lang, "diag_tab_duplicates"))
+        self.diag_tabs.addTab(dup_tab, tr(self.lang, "diag_tab_duplicates").replace("&", "&&"))
 
         bot = QHBoxLayout()
         self.summary_lbl = QLabel(tr(self.lang, "status_ready"))
@@ -242,11 +245,16 @@ class DiagnosticsDialog(QDialog):
         self.start_tests(force_dry_run=False)
 
     # --- TAB 1: DUPLICATE SCANNER ACTIONS ---
+    @staticmethod
+    def _qt_tab_label(text: str) -> str:
+        return (text or "").replace("&", "&&")
+
     def _update_dup_tab_title(self, issue_count: int) -> None:
         if issue_count > 0:
-            self.diag_tabs.setTabText(self.TAB_DUPLICATES, tr(self.lang, "diag_tab_duplicates_cnt", n=issue_count))
+            raw_lbl = tr(self.lang, "diag_tab_duplicates_cnt", n=issue_count)
         else:
-            self.diag_tabs.setTabText(self.TAB_DUPLICATES, tr(self.lang, "diag_tab_duplicates"))
+            raw_lbl = tr(self.lang, "diag_tab_duplicates")
+        self.diag_tabs.setTabText(self.TAB_DUPLICATES, self._qt_tab_label(raw_lbl))
 
     def run_duplicate_scan(self, home_dir: pathlib.Path | None = None) -> None:
         if self._dup_scanning:
@@ -304,13 +312,14 @@ class DiagnosticsDialog(QDialog):
             empty_card = QFrame(self.dup_cards_host)
             empty_card.setObjectName("card")
             e_lay = QVBoxLayout(empty_card)
-            e_lay.setContentsMargins(16, 24, 16, 24)
+            e_lay.setContentsMargins(16, 20, 16, 20)
             e_lbl = QLabel(tr(self.lang, "dup_empty_state"))
             e_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             e_lbl.setWordWrap(True)
             e_lbl.setStyleSheet(f"color: {muted_col};")
             e_lay.addWidget(e_lbl)
             self.dup_cards_lay.addWidget(empty_card)
+            self._append_disabled_backups_section(report, muted_col)
             self.dup_cards_lay.addStretch()
             return
 
@@ -376,6 +385,41 @@ class DiagnosticsDialog(QDialog):
             det_lbl.setWordWrap(True)
             det_lbl.setStyleSheet(f"color: {muted_col}; font-size: 11px;")
             left.addWidget(det_lbl)
+
+            if issue.category == "intra_editor_bloat" and issue.native_plugin_targets:
+                targets = list(issue.native_plugin_targets)
+                shown_targets = targets[:4]
+                for tgt in shown_targets:
+                    t_row = QHBoxLayout()
+                    t_row.setSpacing(6)
+                    t_row.setContentsMargins(0, 2, 0, 0)
+                    p_name = str(tgt.get("display_name") or tgt.get("plugin_id") or "")
+                    p_dir = str(tgt.get("plugin_dir") or "")
+                    p_meta = tr(
+                        self.lang,
+                        "dup_plugin_meta_counts",
+                        skills=int(tgt.get("skill_count", 0) or 0),
+                        mcps=int(tgt.get("mcp_count", 0) or 0),
+                    )
+                    p_lbl = QLabel(f"• <b>{html.escape(p_name)}</b> <span style='color:{muted_col};'>({html.escape(p_meta)})</span>")
+                    p_lbl.setStyleSheet("font-size: 11px;")
+                    t_row.addWidget(p_lbl, stretch=1)
+
+                    b_dis_ag = QPushButton(tr(self.lang, "dup_btn_disable_agent"))
+                    b_dis_ag.setToolTip(tr(self.lang, "dup_btn_disable_agent_tip"))
+                    b_dis_ag.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_dis_ag.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+                    b_dis_ag.clicked.connect(lambda _=False, p=p_dir: self._handle_disable_native_plugin(p))
+                    t_row.addWidget(b_dis_ag)
+
+                    b_bak = QPushButton(tr(self.lang, "dup_btn_backup_plugin"))
+                    b_bak.setToolTip(tr(self.lang, "dup_btn_backup_plugin_tip"))
+                    b_bak.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_bak.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+                    b_bak.clicked.connect(lambda _=False, p=p_dir: self._handle_backup_native_plugin(p))
+                    t_row.addWidget(b_bak)
+                    left.addLayout(t_row)
+
             c_lay.addLayout(left, stretch=1)
 
             btns = QVBoxLayout()
@@ -387,26 +431,176 @@ class DiagnosticsDialog(QDialog):
                 btn_clean.clicked.connect(lambda _=False, iss=issue: self._handle_clean_direct_conflict(iss))
                 btns.addWidget(btn_clean)
             elif issue.category == "aiconomy_native_conflict":
-                btn_manage = QPushButton(tr(self.lang, "dup_btn_manage_aiconomy"))
-                btn_manage.setObjectName("primaryBtn")
-                btn_manage.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_manage.clicked.connect(lambda _=False, iss=issue: self._handle_manage_in_aiconomy_guide(iss))
-                btns.addWidget(btn_manage)
+                if issue.native_plugin_dir and pathlib.Path(issue.native_plugin_dir).is_dir():
+                    btn_dis_agent = QPushButton(tr(self.lang, "dup_btn_disable_agent"))
+                    btn_dis_agent.setObjectName("primaryBtn")
+                    btn_dis_agent.setToolTip(tr(self.lang, "dup_btn_disable_agent_tip"))
+                    btn_dis_agent.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_dis_agent.clicked.connect(
+                        lambda _=False, p=issue.native_plugin_dir: self._handle_disable_native_plugin(p)
+                    )
+                    btns.addWidget(btn_dis_agent)
 
                 btn_dis = QPushButton(tr(self.lang, "dup_btn_disable_aiconomy"))
                 btn_dis.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_dis.clicked.connect(lambda _=False, iss=issue: self._handle_disable_aiconomy_copy(iss))
                 btns.addWidget(btn_dis)
-            elif issue.native_plugin_dir and pathlib.Path(issue.native_plugin_dir).is_dir():
-                btn_dir = QPushButton(tr(self.lang, "dup_btn_open_folder"))
-                btn_dir.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_dir.clicked.connect(lambda _=False, p=issue.native_plugin_dir: self._open_plugin_folder(p))
-                btns.addWidget(btn_dir)
+
+                if issue.native_plugin_dir and pathlib.Path(issue.native_plugin_dir).is_dir():
+                    btn_bak = QPushButton(tr(self.lang, "dup_btn_backup_plugin"))
+                    btn_bak.setToolTip(tr(self.lang, "dup_btn_backup_plugin_tip"))
+                    btn_bak.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_bak.clicked.connect(
+                        lambda _=False, p=issue.native_plugin_dir: self._handle_backup_native_plugin(p)
+                    )
+                    btns.addWidget(btn_bak)
+            else:
+                if issue.native_plugin_targets and len(issue.native_plugin_targets) > 4:
+                    btn_all = QPushButton(tr(self.lang, "dup_btn_manage_all_plugins", n=len(issue.native_plugin_targets)))
+                    btn_all.setObjectName("primaryBtn")
+                    btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_all.clicked.connect(
+                        lambda _=False, tgts=list(issue.native_plugin_targets): self._open_manage_native_plugins_dialog(tgts)
+                    )
+                    btns.addWidget(btn_all)
+                if issue.native_plugin_dir and pathlib.Path(issue.native_plugin_dir).is_dir():
+                    btn_dir = QPushButton(tr(self.lang, "dup_btn_open_folder"))
+                    btn_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_dir.clicked.connect(lambda _=False, p=issue.native_plugin_dir: self._open_plugin_folder(p))
+                    btns.addWidget(btn_dir)
             btns.addStretch()
             c_lay.addLayout(btns)
             self.dup_cards_lay.addWidget(card)
 
+        self._append_disabled_backups_section(report, muted_col)
         self.dup_cards_lay.addStretch()
+
+    def _append_disabled_backups_section(self, report: DuplicateScanReport, muted_col: str) -> None:
+        backups = list(getattr(report, "disabled_backups", []) or [])
+        if not backups:
+            return
+        sec_card = QFrame(self.dup_cards_host)
+        sec_card.setObjectName("card")
+        s_lay = QVBoxLayout(sec_card)
+        s_lay.setContentsMargins(12, 10, 12, 10)
+        s_lay.setSpacing(6)
+        hdr = QLabel(f"<b>{html.escape(tr(self.lang, 'dup_disabled_section_hdr', n=len(backups)))}</b>")
+        s_lay.addWidget(hdr)
+        for bk in backups:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            ed = str(bk.get("editor") or "")
+            pid = str(bk.get("plugin_id") or "")
+            bname = str(bk.get("backup_name") or "")
+            bdir = str(bk.get("backup_dir") or "")
+            lbl = QLabel(f"[{html.escape(ed)}] <b>{html.escape(pid)}</b> <span style='color:{muted_col};'>({html.escape(bname)})</span>")
+            lbl.setStyleSheet("font-size: 11px;")
+            row.addWidget(lbl, stretch=1)
+            btn_res = QPushButton(tr(self.lang, "dup_btn_restore_plugin"))
+            btn_res.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_res.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+            btn_res.clicked.connect(lambda _=False, p=bdir: self._handle_restore_native_plugin(p))
+            row.addWidget(btn_res)
+            s_lay.addLayout(row)
+        self.dup_cards_lay.addWidget(sec_card)
+
+    def _handle_disable_native_plugin(self, plugin_dir: str) -> None:
+        ok, msg, _dest = disable_native_plugin_to_backup(plugin_dir, lang=self.lang)
+        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
+        self.main_win._refresh_logs_tab()
+        self.main_win.set_status(msg)
+        self.summary_lbl.setText(msg)
+        if not ok and self.isVisible():
+            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
+        self.run_duplicate_scan()
+
+    def _handle_backup_native_plugin(self, plugin_dir: str) -> None:
+        ok, msg, _dest = backup_native_plugin_dir(plugin_dir, lang=self.lang)
+        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
+        self.main_win._refresh_logs_tab()
+        self.main_win.set_status(msg)
+        self.summary_lbl.setText(msg)
+        if not ok and self.isVisible():
+            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
+
+    def _handle_restore_native_plugin(self, backup_dir: str) -> None:
+        ok, msg = restore_disabled_native_plugin(backup_dir, lang=self.lang)
+        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
+        self.main_win._refresh_logs_tab()
+        self.main_win.set_status(msg)
+        self.summary_lbl.setText(msg)
+        if not ok and self.isVisible():
+            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
+        self.run_duplicate_scan()
+
+    def _open_manage_native_plugins_dialog(self, targets: list[dict[str, object]]) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr(self.lang, "dup_manage_all_title"))
+        dlg.resize(680, 480)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(8)
+        info = QLabel(tr(self.lang, "dup_manage_all_desc"))
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        scroll = QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        host = QWidget(scroll)
+        h_lay = QVBoxLayout(host)
+        h_lay.setSpacing(6)
+        is_light = self.main_win.meta.get("theme", "dark") == "light"
+        muted_col = "#64748b" if is_light else "#94a3b8"
+
+        for tgt in targets:
+            row_card = QFrame(host)
+            row_card.setObjectName("card")
+            r_lay = QHBoxLayout(row_card)
+            r_lay.setContentsMargins(10, 7, 10, 7)
+            r_lay.setSpacing(8)
+            p_name = str(tgt.get("display_name") or tgt.get("plugin_id") or "")
+            p_dir = str(tgt.get("plugin_dir") or "")
+            p_meta = tr(
+                self.lang,
+                "dup_plugin_meta_counts",
+                skills=int(tgt.get("skill_count", 0) or 0),
+                mcps=int(tgt.get("mcp_count", 0) or 0),
+            )
+            lbl = QLabel(f"<b>{html.escape(p_name)}</b> <span style='color:{muted_col};'>({html.escape(p_meta)})</span>")
+            r_lay.addWidget(lbl, stretch=1)
+
+            b_dis = QPushButton(tr(self.lang, "dup_btn_disable_agent"))
+            b_dis.setObjectName("warnBtn")
+            b_dis.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _do_dis(_checked: bool = False, p: str = p_dir, rc: QFrame = row_card) -> None:
+                ok, msg, _dst = disable_native_plugin_to_backup(p, lang=self.lang)
+                self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
+                self.main_win._refresh_logs_tab()
+                self.main_win.set_status(msg)
+                if ok:
+                    rc.hide()
+                else:
+                    QMessageBox.warning(dlg, tr(self.lang, "dup_manage_all_title"), msg)
+
+            b_dis.clicked.connect(_do_dis)
+            r_lay.addWidget(b_dis)
+
+            b_bak = QPushButton(tr(self.lang, "dup_btn_backup_plugin"))
+            b_bak.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_bak.clicked.connect(lambda _=False, p=p_dir: self._handle_backup_native_plugin(p))
+            r_lay.addWidget(b_bak)
+            h_lay.addWidget(row_card)
+
+        h_lay.addStretch()
+        scroll.setWidget(host)
+        lay.addWidget(scroll, stretch=1)
+
+        btn_done = QPushButton(tr(self.lang, "btn_close"))
+        btn_done.clicked.connect(dlg.accept)
+        lay.addWidget(btn_done, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+        self.run_duplicate_scan()
 
     def _handle_clean_direct_conflict(self, issue: DuplicateIssue) -> None:
         ok, msg = clean_direct_config_conflict(

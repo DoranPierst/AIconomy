@@ -1,18 +1,49 @@
 """Host desktop application discovery and launching (emoji-free, EN & TR)."""
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
-from typing import Any
+import threading
+from typing import Any, Iterator
 
 from .catalog import ToolSpec
 from .security import resolve_executable_no_cwd
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_DLL_DIR_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def without_pyinstaller_dll_dir() -> Iterator[None]:
+    """Temporarily clear Windows SetDllDirectoryW so child processes never inherit PyInstaller _MEI DLL locks.
+
+    PyInstaller's --onefile bootloader sets the process DLL search directory to ``sys._MEIPASS``.
+    Windows inherits that PEB setting across ``CreateProcessW``, causing spawned desktop apps
+    (Unity, Blender, PowerShell updater, HTTP servers) to load ``VCRUNTIME140.dll`` from ``_MEI*``
+    and preventing PyInstaller from removing its temp folder on exit/self-update.
+    """
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        yield
+        return
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(32768)
+    with _DLL_DIR_LOCK:
+        n = int(k32.GetDllDirectoryW(len(buf), buf) or 0)
+        prev = buf.value if n > 0 else None
+        if prev:
+            k32.SetDllDirectoryW(None)
+        try:
+            yield
+        finally:
+            if prev:
+                k32.SetDllDirectoryW(prev)
 
 _PYINSTALLER_LEAK_VARS = (
     "_MEIPASS",
@@ -525,7 +556,8 @@ def launch_host_app_for_tool(
             f"bpy.app.timers.register(lambda: ((bpy.ops.blendermcp.start_server() and None) if hasattr(bpy.ops, 'blendermcp') else None), first_interval=1.2)"
         )
         b_env = clean_desktop_launch_env({"BLENDER_PORT": str(eff_b_port)} if eff_b_port != 9876 else None)
-        subprocess.Popen([str(b_exe), "--python-expr", py_expr], startupinfo=si_minimized, env=b_env)
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen([str(b_exe), "--python-expr", py_expr], startupinfo=si_minimized, env=b_env, close_fds=True)
         return True, (
             f"Blender simge durumunda başlatıldı ve :{eff_b_port} MCP köprüsü tetiklendi."
             if is_tr
@@ -560,7 +592,8 @@ def launch_host_app_for_tool(
             enable_unity_mcp_auto_start(port=int(unity_port or 8080), lang=lang)
             hub_exe = find_unity_hub_exe()
             if not headless and hub_exe is not None:
-                subprocess.Popen([str(hub_exe)], env=clean_desktop_launch_env())
+                with without_pyinstaller_dll_dir():
+                    subprocess.Popen([str(hub_exe)], env=clean_desktop_launch_env(), close_fds=True)
                 return True, (
                     "Kayıtlı Unity projesi bulunamadı; proje seçmek veya oluşturmak için Unity Hub açıldı."
                     if is_tr
@@ -580,13 +613,15 @@ def launch_host_app_for_tool(
         u_env = clean_desktop_launch_env()
         if headless:
             cmd.extend(["-batchmode", "-nographics"])
-            subprocess.Popen(cmd, creationflags=NO_WINDOW, env=u_env)
+            with without_pyinstaller_dll_dir():
+                subprocess.Popen(cmd, creationflags=NO_WINDOW, env=u_env, close_fds=True)
             return True, (
                 f"Unity arka planda başlatıldı: {proj_path}"
                 if is_tr
                 else f"Started Unity in batchmode: {proj_path}"
             )
-        subprocess.Popen(cmd, startupinfo=si_minimized, env=u_env)
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen(cmd, startupinfo=si_minimized, env=u_env, close_fds=True)
         return True, (
             f"Unity Editor (Auto-Start aktif) simge durumunda başlatıldı: {proj_path}"
             if is_tr
@@ -597,7 +632,8 @@ def launch_host_app_for_tool(
         r_exe = _find_renderdoc_exe()
         if not r_exe:
             return False, ("qrenderdoc.exe bulunamadı." if is_tr else "qrenderdoc.exe was not found.")
-        subprocess.Popen([str(r_exe)], startupinfo=si_minimized, env=clean_desktop_launch_env())
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen([str(r_exe)], startupinfo=si_minimized, env=clean_desktop_launch_env(), close_fds=True)
         return True, ("RenderDoc simge durumunda başlatıldı." if is_tr else "Launched RenderDoc minimized.")
 
     if host_kind == "trellis":
@@ -625,12 +661,14 @@ def launch_host_app_for_tool(
             "--res",
             str(eff_res),
         ]
-        subprocess.Popen(
-            cmd,
-            cwd=str(srv_exe.parent),
-            creationflags=NO_WINDOW,
-            env=clean_desktop_launch_env(),
-        )
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen(
+                cmd,
+                cwd=str(srv_exe.parent),
+                creationflags=NO_WINDOW,
+                env=clean_desktop_launch_env(),
+                close_fds=True,
+            )
         return True, (
             f"TRELLIS GPU sunucusu arka planda başlatıldı (:{eff_port}, res {eff_res})."
             if is_tr

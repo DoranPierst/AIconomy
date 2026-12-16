@@ -99,6 +99,7 @@ class DuplicateIssue:
     native_plugin_dir: str = ""
     duplicate_sources: list[str] = dataclasses.field(default_factory=list)
     occurrence_count: int = 2
+    native_plugin_targets: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -110,6 +111,8 @@ class DuplicateScanReport:
     native_skill_counts: dict[str, int] = dataclasses.field(default_factory=dict)
     scanned_at_ts: float = 0.0
     lang: str = "en"
+    active_native_plugins: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    disabled_backups: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     @property
     def has_issues(self) -> bool:
@@ -1003,6 +1006,7 @@ def scan_duplicate_configs_and_bloat(
                     native_plugin_id=plug.plugin_id,
                     native_plugin_dir=str(plug.plugin_dir),
                     occurrence_count=2,
+                    native_plugin_targets=[_plugin_target_dict(plug)],
                 )
             )
 
@@ -1014,6 +1018,7 @@ def scan_duplicate_configs_and_bloat(
 
     for ed in editors_with_native:
         ed_plugins = [p for p in active_native if p.editor == ed]
+        ed_plug_by_id = {p.plugin_id: p for p in ed_plugins}
         ed_global_skills = global_skills_by_editor.get(ed, [])
         ed_plugins_root = editor_plugin_roots.get(ed)
         ed_plugins_dir_str = str(ed_plugins_root) if (ed_plugins_root is not None and ed_plugins_root.is_dir()) else ""
@@ -1059,6 +1064,7 @@ def scan_duplicate_configs_and_bloat(
                     native_plugin_dir=ed_plugins_dir_str,
                     duplicate_sources=list(srcs),
                     occurrence_count=occ,
+                    native_plugin_targets=[_plugin_target_dict(ed_plug_by_id[s]) for s in srcs if s in ed_plug_by_id],
                 )
             )
 
@@ -1106,6 +1112,7 @@ def scan_duplicate_configs_and_bloat(
                     native_plugin_dir=ed_plugins_dir_str,
                     duplicate_sources=list(srcs),
                     occurrence_count=occ,
+                    native_plugin_targets=[_plugin_target_dict(ed_plug_by_id[s]) for s in srcs if s in ed_plug_by_id],
                 )
             )
 
@@ -1125,6 +1132,11 @@ def scan_duplicate_configs_and_bloat(
                 else f"Detected {total_skills} active native skills in {ed} (recommended threshold: {skill_threshold}). "
                 f"Disabling unused plugins in your editor's Plugins Manager reduces system-prompt context bloat."
             )
+            heaviest = sorted(
+                [p for p in ed_plugins if p.skills or p.mcp_servers],
+                key=lambda x: (len(x.skills) + len(x.mcp_servers) * 5, x.plugin_id.lower()),
+                reverse=True,
+            )
             issues.append(
                 DuplicateIssue(
                     issue_id=f"cat3_bloat:{ed}",
@@ -1135,12 +1147,22 @@ def scan_duplicate_configs_and_bloat(
                     detail=detail,
                     wasted_tokens_est=est_tok,
                     native_plugin_dir=ed_plugins_dir_str,
-                    duplicate_sources=[p.plugin_id for p in ed_plugins if p.skills][:10],
+                    duplicate_sources=[p.plugin_id for p in heaviest][:10],
                     occurrence_count=total_skills,
+                    native_plugin_targets=[_plugin_target_dict(p) for p in heaviest],
                 )
             )
 
     total_wasted = sum(max(0, int(i.wasted_tokens_est)) for i in issues)
+    active_native_dicts = [
+        _plugin_target_dict(p)
+        for p in sorted(
+            active_native,
+            key=lambda x: (len(x.skills) + len(x.mcp_servers) * 5, x.plugin_id.lower()),
+            reverse=True,
+        )
+    ]
+    disabled_backups = list_disabled_native_plugins(home_dir=home)
     return DuplicateScanReport(
         scanned_editors=sorted(scanned_editors_set),
         issues=issues,
@@ -1149,6 +1171,8 @@ def scan_duplicate_configs_and_bloat(
         native_skill_counts=native_skill_counts,
         scanned_at_ts=time.time(),
         lang=lang,
+        active_native_plugins=active_native_dicts,
+        disabled_backups=disabled_backups,
     )
 
 
@@ -1485,3 +1509,213 @@ def clean_direct_config_conflict(
             return False, (f"Desteklenmeyen config biçimi: {fmt}" if is_tr else f"Unsupported config format: {fmt}")
         except Exception as exc:
             return False, (f"Temizleme hatası: {exc}" if is_tr else f"Cleanup error: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Safe sibling-folder native plugin backup, disable (.backup), and restore
+# ---------------------------------------------------------------------------
+
+def _plugin_target_dict(plug: NativePluginEntry) -> dict[str, Any]:
+    return {
+        "editor": plug.editor,
+        "plugin_id": plug.plugin_id,
+        "display_name": plug.display_name or plug.plugin_id,
+        "plugin_dir": str(plug.plugin_dir),
+        "skill_count": len(plug.skills),
+        "mcp_count": len(plug.mcp_servers),
+    }
+
+
+def _validate_native_plugin_dir(
+    plugin_dir: str | pathlib.Path,
+    *,
+    lang: str = "en",
+) -> tuple[pathlib.Path | None, str]:
+    """Validate that ``plugin_dir`` is a user-installed native plugin directly under a ``plugins`` directory.
+
+    Refuses built-in plugins, protected internal config files, non-plugin paths, and AIconomy-managed bundles.
+    """
+    is_tr = lang == "tr"
+    if not plugin_dir:
+        return None, ("Geçersiz eklenti yolu." if is_tr else "Invalid plugin path.")
+    raw = pathlib.Path(plugin_dir)
+    if not raw.is_dir():
+        return None, (
+            f"Eklenti klasörü bulunamadı: {raw}" if is_tr else f"Plugin folder not found: {raw}"
+        )
+    resolved = raw.resolve()
+    low_parts = {p.lower() for p in resolved.parts}
+    if "builtin" in low_parts:
+        return None, (
+            "Yerleşik (built-in) editör eklentileri taşınamaz."
+            if is_tr
+            else "Built-in editor plugins cannot be moved."
+        )
+    if resolved.parent.name.lower() != "plugins":
+        return None, (
+            "Güvenlik engeli: Yalnızca 'plugins' dizini altındaki eklenti klasörleri işlenebilir."
+            if is_tr
+            else "Security block: Only plugin folders directly inside a 'plugins' directory are permitted."
+        )
+    if resolved.name.lower() in _AICONOMY_MANAGED_PLUGIN_DIRS or (resolved / _AGY_SKILL_MARKER).is_file():
+        return None, (
+            "Bu klasör AIconomy tarafından yönetiliyor; AIconomy ana panelinden kapatabilirsiniz."
+            if is_tr
+            else "This folder is managed by AIconomy; disable it from AIconomy's main Tools tab."
+        )
+    meta = _read_json_file_ro(resolved / "plugin.json") or _read_json_file_ro(resolved / ".claude-plugin" / "plugin.json")
+    if _is_aiconomy_managed_plugin_dir(resolved, meta):
+        return None, (
+            "Bu klasör AIconomy tarafından yönetiliyor; AIconomy ana panelinden kapatabilirsiniz."
+            if is_tr
+            else "This folder is managed by AIconomy; disable it from AIconomy's main Tools tab."
+        )
+    return resolved, ""
+
+
+def _unique_backup_dest(target_root: pathlib.Path, plugin_name: str) -> pathlib.Path:
+    cand = target_root / f"{plugin_name}.backup"
+    if not cand.exists():
+        return cand
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    cand2 = target_root / f"{plugin_name}_{ts}.backup"
+    idx = 2
+    while cand2.exists():
+        cand2 = target_root / f"{plugin_name}_{ts}_{idx}.backup"
+        idx += 1
+    return cand2
+
+
+def backup_native_plugin_dir(
+    plugin_dir: str | pathlib.Path,
+    *,
+    lang: str = "en",
+) -> tuple[bool, str, str]:
+    """Copy a native plugin into sibling ``plugins_backups/<name>.backup`` without modifying ``config.json``.
+
+    Stored next to ``plugins/`` (never inside ``plugins/``) so the editor never double-loads the backup copy.
+    """
+    is_tr = lang == "tr"
+    src, err = _validate_native_plugin_dir(plugin_dir, lang=lang)
+    if src is None:
+        return False, err, ""
+    backups_root = src.parent.parent / "plugins_backups"
+    try:
+        backups_root.mkdir(parents=True, exist_ok=True)
+        dest = _unique_backup_dest(backups_root, src.name)
+        shutil.copytree(src, dest)
+        msg = (
+            f"'{src.name}' yedeği alındı: {dest}"
+            if is_tr
+            else f"Backup created for '{src.name}': {dest}"
+        )
+        return True, msg, str(dest)
+    except Exception as exc:
+        return False, (f"Yedekleme hatası: {exc}" if is_tr else f"Backup error: {exc}"), ""
+
+
+def disable_native_plugin_to_backup(
+    plugin_dir: str | pathlib.Path,
+    *,
+    lang: str = "en",
+) -> tuple[bool, str, str]:
+    """Disable a native plugin by moving it to sibling ``plugins_disabled/<name>.backup`` (100% reversible).
+
+    Never edits ``config.json`` or ``settings.json`` and never leaves ``.backup`` inside ``plugins/``
+    (where editors would still scan and load ``plugin.json``).
+    """
+    is_tr = lang == "tr"
+    src, err = _validate_native_plugin_dir(plugin_dir, lang=lang)
+    if src is None:
+        return False, err, ""
+    disabled_root = src.parent.parent / "plugins_disabled"
+    try:
+        disabled_root.mkdir(parents=True, exist_ok=True)
+        dest = _unique_backup_dest(disabled_root, src.name)
+        shutil.move(str(src), str(dest))
+        msg = (
+            f"'{src.name}' agent içinde devre dışı bırakıldı (yedek: {dest.parent.name}/{dest.name}). Tek tıkla geri yükleyebilirsiniz."
+            if is_tr
+            else f"Disabled '{src.name}' in agent (moved to {dest.parent.name}/{dest.name}). You can restore it with 1 click."
+        )
+        return True, msg, str(dest)
+    except Exception as exc:
+        return False, (f"Devre dışı bırakma hatası: {exc}" if is_tr else f"Disable error: {exc}"), ""
+
+
+def list_disabled_native_plugins(
+    *,
+    home_dir: pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return all ``*.backup`` plugin folders currently quarantined in sibling ``plugins_disabled`` directories."""
+    home = home_dir or pathlib.Path.home()
+    roots = [
+        ("AGY", home / ".gemini" / "config" / "plugins_disabled"),
+        ("CLD", home / ".claude" / "plugins_disabled"),
+        ("CUR", home / ".cursor" / "plugins_disabled"),
+    ]
+    out: list[dict[str, Any]] = []
+    for editor, droot in roots:
+        if not droot.is_dir():
+            continue
+        try:
+            children = sorted(droot.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or not child.name.lower().endswith(".backup"):
+                continue
+            base_name = child.name[:-7]  # strip ".backup"
+            orig_name = re.sub(r"_\d{8}_\d{6}(?:_\d+)?$", "", base_name) or base_name
+            out.append(
+                {
+                    "editor": editor,
+                    "plugin_id": orig_name,
+                    "backup_name": child.name,
+                    "backup_dir": str(child),
+                    "restore_parent": str(droot.parent / "plugins"),
+                }
+            )
+    return out
+
+
+def restore_disabled_native_plugin(
+    backup_dir: str | pathlib.Path,
+    *,
+    lang: str = "en",
+) -> tuple[bool, str]:
+    """Restore a quarantined ``plugins_disabled/<name>.backup`` folder back into ``plugins/<name>``."""
+    is_tr = lang == "tr"
+    if not backup_dir:
+        return False, ("Geçersiz yedek yolu." if is_tr else "Invalid backup path.")
+    raw = pathlib.Path(backup_dir)
+    if not raw.is_dir():
+        return False, (f"Yedek klasörü bulunamadı: {raw}" if is_tr else f"Backup folder not found: {raw}")
+    src = raw.resolve()
+    if src.parent.name.lower() != "plugins_disabled" or not src.name.lower().endswith(".backup"):
+        return False, (
+            "Güvenlik engeli: Yalnızca 'plugins_disabled/*.backup' klasörleri geri yüklenebilir."
+            if is_tr
+            else "Security block: Only 'plugins_disabled/*.backup' folders can be restored."
+        )
+    base_name = src.name[:-7]
+    orig_name = re.sub(r"_\d{8}_\d{6}(?:_\d+)?$", "", base_name) or base_name
+    plugins_root = src.parent.parent / "plugins"
+    dest = plugins_root / orig_name
+    if dest.exists():
+        return False, (
+            f"'{orig_name}' zaten aktif eklentiler klasöründe mevcut; üzerine yazılmadı."
+            if is_tr
+            else f"'{orig_name}' already exists in active plugins; restore aborted to avoid overwriting."
+        )
+    try:
+        plugins_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+        msg = (
+            f"'{orig_name}' geri yüklendi ({dest})."
+            if is_tr
+            else f"Restored '{orig_name}' to {dest}."
+        )
+        return True, msg
+    except Exception as exc:
+        return False, (f"Geri yükleme hatası: {exc}" if is_tr else f"Restore error: {exc}")
