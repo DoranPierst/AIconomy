@@ -2,9 +2,26 @@
 from __future__ import annotations
 
 import math
+import weakref
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QApplication
+
+_CACHE_APP_REF: weakref.ReferenceType[QApplication] | None = None
+_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_DOT_CACHE: dict[tuple[str, int], QPixmap] = {}
+
+
+def _ensure_cache_app() -> bool:
+    global _CACHE_APP_REF
+    app = QApplication.instance()
+    prev = _CACHE_APP_REF() if _CACHE_APP_REF is not None else None
+    if prev is not app:
+        _ICON_CACHE.clear()
+        _DOT_CACHE.clear()
+        _CACHE_APP_REF = weakref.ref(app) if isinstance(app, QApplication) else None
+    return app is not None
 
 
 def _make_canvas(size: int = 16, dpr: float = 2.0) -> tuple[QPixmap, QPainter]:
@@ -32,6 +49,10 @@ def icon_color(is_light: bool, muted: bool = False) -> str:
 
 def make_icon(name: str, color: str = "#e2e8f0", size: int = 16) -> QIcon:
     """Return a crisp monochrome vector QIcon drawn on a 16x16 coordinate grid."""
+    app_id = _ensure_cache_app()
+    cache_key = (name, color, size)
+    if app_id and cache_key in _ICON_CACHE:
+        return _ICON_CACHE[cache_key]
     pix, p = _make_canvas(size)
     scale = size / 16.0
     p.scale(scale, scale)
@@ -77,75 +98,11 @@ def make_icon(name: str, color: str = "#e2e8f0", size: int = 16) -> QIcon:
         for x in (3.5, 8.0, 12.5):
             p.drawEllipse(QPointF(x, 8.0), 1.25, 1.25)
 
-    elif name == "refresh":
-        p.drawArc(QRectF(2.8, 2.8, 10.4, 10.4), 35 * 16, 290 * 16)
-        p.drawLine(QPointF(11.8, 2.6), QPointF(13.3, 5.2))
-        p.drawLine(QPointF(13.3, 5.2), QPointF(10.4, 5.5))
-
-    elif name == "plus":
-        p.drawLine(QPointF(8.0, 3.0), QPointF(8.0, 13.0))
-        p.drawLine(QPointF(3.0, 8.0), QPointF(13.0, 8.0))
-
-    elif name == "info":
-        p.drawEllipse(QRectF(2.2, 2.2, 11.6, 11.6))
-        p.drawLine(QPointF(8.0, 7.2), QPointF(8.0, 11.2))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(8.0, 5.0), 0.9, 0.9)
-
-    elif name == "key":
-        p.drawEllipse(QRectF(2.2, 5.2, 5.2, 5.2))
-        p.drawLine(QPointF(7.4, 7.8), QPointF(13.8, 7.8))
-        p.drawLine(QPointF(11.5, 7.8), QPointF(11.5, 10.2))
-        p.drawLine(QPointF(13.6, 7.8), QPointF(13.6, 10.0))
-
-    elif name == "folder":
-        path = QPainterPath()
-        path.moveTo(2.2, 4.2)
-        path.lineTo(6.2, 4.2)
-        path.lineTo(7.6, 5.8)
-        path.lineTo(13.8, 5.8)
-        path.lineTo(13.8, 12.6)
-        path.lineTo(2.2, 12.6)
-        path.closeSubpath()
-        p.drawPath(path)
-
     elif name == "download":
         p.drawLine(QPointF(8.0, 2.5), QPointF(8.0, 10.2))
         p.drawLine(QPointF(5.2, 7.6), QPointF(8.0, 10.5))
         p.drawLine(QPointF(10.8, 7.6), QPointF(8.0, 10.5))
         p.drawLine(QPointF(2.8, 12.8), QPointF(13.2, 12.8))
-
-    elif name == "trash":
-        p.drawLine(QPointF(3.0, 4.5), QPointF(13.0, 4.5))
-        p.drawLine(QPointF(6.2, 2.8), QPointF(9.8, 2.8))
-        p.drawRect(QRectF(4.4, 4.5, 7.2, 8.6))
-
-    elif name == "copy":
-        p.drawRoundedRect(QRectF(5.2, 5.2, 8.2, 8.6), 1.4, 1.4)
-        path = QPainterPath()
-        path.moveTo(5.0, 10.6)
-        path.lineTo(3.4, 10.6)
-        path.lineTo(3.4, 2.8)
-        path.lineTo(10.6, 2.8)
-        path.lineTo(10.6, 4.6)
-        p.drawPath(path)
-
-    elif name == "search":
-        p.drawEllipse(QRectF(2.5, 2.5, 8.2, 8.2))
-        p.drawLine(QPointF(9.6, 9.6), QPointF(13.6, 13.6))
-
-    elif name == "external":
-        p.drawLine(QPointF(7.5, 8.5), QPointF(13.2, 2.8))
-        p.drawLine(QPointF(9.4, 2.8), QPointF(13.2, 2.8))
-        p.drawLine(QPointF(13.2, 2.8), QPointF(13.2, 6.6))
-        path = QPainterPath()
-        path.moveTo(11.5, 9.0)
-        path.lineTo(11.5, 13.2)
-        path.lineTo(2.8, 13.2)
-        path.lineTo(2.8, 4.5)
-        path.lineTo(7.0, 4.5)
-        p.drawPath(path)
 
     elif name == "check":
         p.drawLine(QPointF(3.0, 8.2), QPointF(6.5, 11.8))
@@ -162,19 +119,24 @@ def make_icon(name: str, color: str = "#e2e8f0", size: int = 16) -> QIcon:
     elif name == "stop":
         p.drawRoundedRect(QRectF(4.0, 4.0, 8.0, 8.0), 1.4, 1.4)
 
-    elif name == "x":
-        p.drawLine(QPointF(4.0, 4.0), QPointF(12.0, 12.0))
-        p.drawLine(QPointF(12.0, 4.0), QPointF(4.0, 12.0))
-
     p.end()
-    return QIcon(pix)
+    ico = QIcon(pix)
+    if app_id:
+        _ICON_CACHE[cache_key] = ico
+    return ico
 
 
 def make_status_dot_pixmap(color: str, size: int = 8) -> QPixmap:
     """Render a crisp anti-aliased status dot pixmap."""
+    app_id = _ensure_cache_app()
+    cache_key = (color, size)
+    if app_id and cache_key in _DOT_CACHE:
+        return _DOT_CACHE[cache_key]
     pix, p = _make_canvas(size)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor(color))
     p.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
     p.end()
+    if app_id:
+        _DOT_CACHE[cache_key] = pix
     return pix

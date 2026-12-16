@@ -19,8 +19,8 @@ import urllib.request
 
 import psutil
 
-from .catalog import AI_CLIENTS, ToolSpec
-from .host_apps import NO_WINDOW
+from .catalog import AI_CLIENTS, BLENDER_SKILLS_94, ToolSpec
+from .host_apps import NO_WINDOW, without_pyinstaller_dll_dir
 from .mcp_bridge import _prepare_windows_batch_invocation, _unwrap_node_batch
 from .mcp_config import (
     AGY_CAVEMAN_PLUGIN_DIR,
@@ -327,7 +327,7 @@ def test_tool_connection_e2e(
         if spec is None:
             return False, -1, ("Yapılandırma eksik" if is_tr else "Configuration missing"), tool.name
         raw_bin, eff_args, eff_env = spec
-        cmd_bin = shutil.which(f"{raw_bin}.cmd") or shutil.which(raw_bin)
+        cmd_bin = resolve_executable_no_cwd(f"{raw_bin}.cmd") or resolve_executable_no_cwd(raw_bin)
         if not cmd_bin:
             lbl = f"Komut bulunamadı: {raw_bin}" if is_tr else f"Command not found: {raw_bin}"
             return False, -1, lbl, f"'{raw_bin}' is not on PATH."
@@ -337,12 +337,13 @@ def test_tool_connection_e2e(
 
     if tool.id == "blender_skills":
         plugin_dir = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills"
-        ok = (plugin_dir / "skills").is_dir()
+        ok = (plugin_dir / "skills").is_dir() or (plugin_dir / "skills_disabled").is_dir()
         ms = max(1, int((time.perf_counter() - t0) * 1000))
+        tot_bs = len(BLENDER_SKILLS_94)
         lbl = (
-            f"{active_skills_count}/94 skill hazır" if ok else "Kurulu değil"
+            f"{active_skills_count}/{tot_bs} skill hazır" if ok else "Kurulu değil"
         ) if is_tr else (
-            f"{active_skills_count}/94 skills ready" if ok else "Not installed"
+            f"{active_skills_count}/{tot_bs} skills ready" if ok else "Not installed"
         )
         return ok, ms, lbl, str(plugin_dir)
 
@@ -504,17 +505,19 @@ def _run_stdio_handshake(
     except ValueError as exc:
         return False, -1, ("Geçersiz komut argümanı" if is_tr else "Invalid CLI argument"), str(exc)
 
-    proc = subprocess.Popen(
-        popen_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=run_env,
-        creationflags=NO_WINDOW,
-    )
+    with without_pyinstaller_dll_dir():
+        proc = subprocess.Popen(
+            popen_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=run_env,
+            creationflags=NO_WINDOW,
+            close_fds=True,
+        )
     out_lines: list[str] = []
     err_lines: list[str] = []
 
@@ -677,23 +680,25 @@ def measure_tool_schema_tokens(
     if spec is None:
         return None
     raw_bin, eff_args, eff_env = spec
-    cmd_bin = shutil.which(f"{raw_bin}.cmd") or shutil.which(raw_bin)
+    cmd_bin = resolve_executable_no_cwd(f"{raw_bin}.cmd") or resolve_executable_no_cwd(raw_bin)
     if not cmd_bin:
         return None
     env = build_isolated_child_env(eff_env, allowed_secret_key=tool.vault_key_name)
 
     try:
-        proc = subprocess.Popen(
-            [cmd_bin, *eff_args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            creationflags=NO_WINDOW,
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.Popen(
+                [cmd_bin, *eff_args],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
     except Exception:
         return None
 
@@ -1064,13 +1069,17 @@ def _check_dry_run_readiness(
         port = int(tool.port)
         local_bin = pathlib.Path.home() / ".local" / "bin"
         if tool.id == "serena":
-            found = (local_bin / "serena.exe").is_file() or bool(shutil.which("serena"))
+            found = (local_bin / "serena.exe").is_file() or bool(resolve_executable_no_cwd("serena"))
             bin_lbl = str(local_bin / "serena.exe")
         else:
             found = (
                 (local_bin / "mcp-for-unity.exe").is_file()
                 or (local_bin / "unity-mcp.exe").is_file()
-                or bool(shutil.which("mcp-for-unity") or shutil.which("unity-mcp") or shutil.which("uvx"))
+                or bool(
+                    resolve_executable_no_cwd("mcp-for-unity")
+                    or resolve_executable_no_cwd("unity-mcp")
+                    or resolve_executable_no_cwd("uvx")
+                )
             )
             bin_lbl = str(local_bin / "mcp-for-unity.exe")
         ms = max(1, int((time.perf_counter() - t0) * 1000))
@@ -1089,7 +1098,11 @@ def _check_dry_run_readiness(
     if tool.id == "blender_mcp":
         port = int(tool.port or 9876)
         ms = max(1, int((time.perf_counter() - t0) * 1000))
-        has_uvx = bool(shutil.which("uvx") or shutil.which("mcp-for-blender") or shutil.which("blender-mcp"))
+        has_uvx = bool(
+            resolve_executable_no_cwd("uvx")
+            or resolve_executable_no_cwd("mcp-for-blender")
+            or resolve_executable_no_cwd("blender-mcp")
+        )
         if not has_uvx:
             return False, -1, ("uvx / mcp-for-blender bulunamadı" if is_tr else "uvx / mcp-for-blender not found"), "PATH check failed", "fail"
         lbl = (
@@ -1112,11 +1125,12 @@ def _check_dry_run_readiness(
         plugin_dir = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills"
         ok = (plugin_dir / "skills").is_dir() or (plugin_dir / "skills_disabled").is_dir()
         ms = max(1, int((time.perf_counter() - t0) * 1000))
+        tot_bs = len(BLENDER_SKILLS_94)
         if ok:
             lbl = (
-                f"Durduruldu — {active_skills_count}/94 skill diskte hazır"
+                f"Durduruldu — {active_skills_count}/{tot_bs} skill diskte hazır"
                 if is_tr
-                else f"Stopped — {active_skills_count}/94 skills ready on disk"
+                else f"Stopped — {active_skills_count}/{tot_bs} skills ready on disk"
             )
             return True, ms, lbl, str(plugin_dir), "ready_stopped"
         return False, -1, ("Blender Skills kurulu değil" if is_tr else "Blender Skills not installed"), str(plugin_dir), "fail"
@@ -1154,7 +1168,7 @@ def _check_dry_run_readiness(
 
         ospec = get_oauth_spec(tool.id) if is_oauth else None
         if ospec is not None and ospec.kind == "remote_mcp":
-            npx_bin = shutil.which("npx.cmd") or shutil.which("npx")
+            npx_bin = resolve_executable_no_cwd("npx.cmd") or resolve_executable_no_cwd("npx")
             ms = max(1, int((time.perf_counter() - t0) * 1000))
             if not npx_bin:
                 lbl = "Komut bulunamadı: npx" if is_tr else "Command not found: npx"
@@ -1170,7 +1184,11 @@ def _check_dry_run_readiness(
         if spec is None:
             return False, -1, ("Yapılandırma eksik" if is_tr else "Configuration missing"), tool.name, "fail"
         raw_bin, eff_args, _eff_env = spec
-        cmd_bin = raw_bin if pathlib.Path(raw_bin).is_file() else (shutil.which(f"{raw_bin}.cmd") or shutil.which(raw_bin))
+        cmd_bin = (
+            raw_bin
+            if pathlib.Path(raw_bin).is_file()
+            else (resolve_executable_no_cwd(f"{raw_bin}.cmd") or resolve_executable_no_cwd(raw_bin))
+        )
         if not cmd_bin:
             lbl = f"Komut bulunamadı: {raw_bin}" if is_tr else f"Command not found: {raw_bin}"
             return False, -1, lbl, f"'{raw_bin}' is not on PATH.", "fail"

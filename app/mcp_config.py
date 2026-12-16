@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
-import stat
 import sys
-import tempfile
 import threading
+import time
 import tomllib
 from typing import Any
 
@@ -22,8 +22,16 @@ from .oauth import (
     resolve_cli_oauth_token,
     supports_oauth,
 )
-from .security import auto_vault_key_for_tool, contains_embedded_secret, split_postgres_uri_secret
-from .storage import WindowsDpapiVault
+from .security import (
+    NTFS_RACY_WINDOW_NS,
+    auto_vault_key_for_tool,
+    contains_embedded_secret,
+    is_racy_stat_ns,
+    ntfs_meta_sig,
+    resolve_executable_no_cwd,
+    split_postgres_uri_secret,
+)
+from .storage import WindowsDpapiVault, _atomic_write_text, rmtree_robust as _force_rmtree
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -150,21 +158,6 @@ def _sync_cursor_caveman_mdc(rules_dir: pathlib.Path, block_body: str | None) ->
         _atomic_write_text(mdc_path, mdc_txt)
 
 
-def _force_rmtree(target: pathlib.Path) -> None:
-    """Remove directories containing read-only files (such as .git pack files) on Windows."""
-    if not target.exists():
-        return
-
-    def _handle_readonly(func: Any, fpath: str, _exc: Any) -> None:
-        try:
-            os.chmod(fpath, stat.S_IWRITE)
-            func(fpath)
-        except Exception:
-            pass
-
-    shutil.rmtree(target, onexc=_handle_readonly)
-
-
 def _dedupe_yaml_frontmatter_keys(md_text: str) -> str:
     m_fm = re.match(r"\A(---\r?\n)(.*?\r?\n)(---(?:\r?\n|\Z))(.*)\Z", md_text, flags=re.DOTALL)
     if not m_fm:
@@ -222,23 +215,20 @@ def _dedupe_yaml_frontmatter_keys(md_text: str) -> str:
     return "---\n" + "\n".join(out_lines) + "\n" + close_delim + rest_body
 
 
-def _atomic_write_text(path: pathlib.Path, text: str) -> None:
-    """Write text to a sibling temporary file and atomically replace ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 _AGY_SKILL_MARKER = ".aiconomy_managed"
+_IGNORED_SKILL_SUBDIRS: frozenset[str] = frozenset(
+    {
+        "skills_disabled",
+        "inactive-skills",
+        "disabled-skills",
+        ".git",
+        "node_modules",
+        "__pycache__",
+        "references",
+        "template",
+        "templates",
+    }
+)
 
 
 def _sanitize_skill_folder_name(raw_name: str) -> str:
@@ -284,12 +274,17 @@ def _copy_single_skill_to_agy(
     _atomic_write_text(dst_dir / _AGY_SKILL_MARKER, marker_txt)
 
 
-def _parse_skill_md_frontmatter(skill_md: pathlib.Path) -> tuple[str, str]:
-    """Extract (name, description) from SKILL.md YAML frontmatter if present."""
+_SKILL_MD_FRONTMATTER_READ_BYTES: int = 16384
+
+
+def _parse_skill_md_frontmatter_checked(skill_md: pathlib.Path) -> tuple[str, str, bool]:
+    """Extract (name, description, read_ok) from SKILL.md YAML frontmatter without reading unbounded tails."""
     try:
-        txt = skill_md.read_text(encoding="utf-8", errors="ignore")[:2500]
+        with open(skill_md, "rb") as fh:
+            raw = fh.read(_SKILL_MD_FRONTMATTER_READ_BYTES)
+        txt = raw.decode("utf-8", errors="ignore")[:2500]
     except OSError:
-        return "", ""
+        return "", "", False
     name = ""
     desc = ""
     if txt.lstrip().startswith("---"):
@@ -302,7 +297,75 @@ def _parse_skill_md_frontmatter(skill_md: pathlib.Path) -> tuple[str, str]:
             m_d = re.search(r"(?m)^\s*description\s*:\s*['\"]?([^'\"\r\n]+?)['\"]?\s*$", fm)
             if m_d:
                 desc = m_d.group(1).strip()
+    return name, desc, True
+
+
+def _parse_skill_md_frontmatter(skill_md: pathlib.Path) -> tuple[str, str]:
+    """Extract (name, description) from SKILL.md YAML frontmatter if present."""
+    name, desc, _ok = _parse_skill_md_frontmatter_checked(skill_md)
     return name, desc
+
+
+_SKILL_PACK_ITEMS_CACHE_LOCK = threading.Lock()
+_SkillSigEntry = tuple[str, int, int, int, int, int, int, int, int, int]
+_SKILL_PACK_ITEMS_CACHE: dict[str, tuple[tuple[_SkillSigEntry, ...], list[dict[str, str]]]] = {}
+
+
+def _skill_md_sig_tuple(md_path: pathlib.Path, now_ns: int) -> tuple[int, int, int, int, int, int, int]:
+    """Return (mtime_ns, ctime_ns, change_ns, usn, size, ino, racy_digest) for deterministic NTFS SKILL.md cache coherence."""
+    try:
+        st = md_path.stat()
+    except OSError:
+        return (0, 0, 0, 0, -1, 0, -1)
+    mtime_ns = st.st_mtime_ns
+    ctime_ns = st.st_ctime_ns
+    change_ns, usn = ntfs_meta_sig(md_path, include_usn=True)
+    size = st.st_size
+    ino = st.st_ino
+    if is_racy_stat_ns(now_ns, mtime_ns, ctime_ns, change_ns, NTFS_RACY_WINDOW_NS):
+        try:
+            with open(md_path, "rb") as fh:
+                head = fh.read(_SKILL_MD_FRONTMATTER_READ_BYTES)
+            racy_digest = int.from_bytes(hashlib.blake2b(head, digest_size=8).digest(), "little") or 1
+        except OSError:
+            racy_digest = -1
+    else:
+        racy_digest = 0
+    return (mtime_ns, ctime_ns, change_ns, usn, size, ino, racy_digest)
+
+
+def _walk_skill_pack_tree(
+    src_dir: pathlib.Path,
+) -> tuple[tuple[_SkillSigEntry, ...], list[pathlib.Path]]:
+    """Prune ignored subdirs (.git, node_modules, template, etc.) while collecting racy-safe SKILL.md signature."""
+    now_ns = time.time_ns()
+    sig_entries: list[_SkillSigEntry] = []
+    md_files: list[pathlib.Path] = []
+    for cur_root, dirs, files in os.walk(src_dir):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _IGNORED_SKILL_SUBDIRS)
+        cur_path = pathlib.Path(cur_root)
+        try:
+            rel_str = str(cur_path.relative_to(src_dir))
+        except ValueError:
+            rel_str = ""
+        try:
+            dir_mtime = cur_path.stat().st_mtime_ns
+            dir_change, _ = ntfs_meta_sig(cur_path, include_usn=False)
+        except OSError:
+            dir_mtime = 0
+            dir_change = 0
+        if "SKILL.md" in files:
+            md_path = cur_path / "SKILL.md"
+            md_mtime, md_ctime, md_change, md_usn, md_size, md_ino, md_digest = _skill_md_sig_tuple(md_path, now_ns)
+            if cur_path != src_dir:
+                md_files.append(md_path)
+        else:
+            md_mtime, md_ctime, md_change, md_usn, md_size, md_ino, md_digest = (0, 0, 0, 0, -1, 0, 0)
+        sig_entries.append(
+            (rel_str, dir_mtime, dir_change, md_mtime, md_ctime, md_change, md_usn, md_size, md_ino, md_digest)
+        )
+    md_files.sort()
+    return tuple(sig_entries), md_files
 
 
 def discover_custom_skill_pack_items(
@@ -317,23 +380,57 @@ def discover_custom_skill_pack_items(
     src_dir = active_dir if active_dir.is_dir() else (disabled_dir if disabled_dir.is_dir() else None)
     if src_dir is None:
         return []
-    if (src_dir / "SKILL.md").is_file():
-        fm_name, fm_desc = _parse_skill_md_frontmatter(src_dir / "SKILL.md")
+
+    cache_key = f"{tool_id}::{src_dir.resolve()}"
+    root_md = src_dir / "SKILL.md"
+    if root_md.is_file():
+        try:
+            dir_mtime = src_dir.stat().st_mtime_ns
+            dir_change, _ = ntfs_meta_sig(src_dir, include_usn=False)
+        except OSError:
+            dir_mtime = 0
+            dir_change = 0
+        md_mtime, md_ctime, md_change, md_usn, md_size, md_ino, md_digest = _skill_md_sig_tuple(root_md, time.time_ns())
+        root_sig: tuple[_SkillSigEntry, ...] = (
+            (".", dir_mtime, dir_change, md_mtime, md_ctime, md_change, md_usn, md_size, md_ino, md_digest),
+        )
+        if md_digest >= 0:
+            with _SKILL_PACK_ITEMS_CACHE_LOCK:
+                cached = _SKILL_PACK_ITEMS_CACHE.get(cache_key)
+                if cached is not None and cached[0] == root_sig:
+                    return [dict(it) for it in cached[1]]
+        fm_name, fm_desc, read_ok = _parse_skill_md_frontmatter_checked(root_md)
         sid = _sanitize_skill_folder_name(tool_id)
-        return [{"id": sid, "name": fm_name or tool_id, "description": fm_desc}]
+        single = [{"id": sid, "name": fm_name or tool_id, "description": fm_desc}]
+        if read_ok and md_digest >= 0:
+            with _SKILL_PACK_ITEMS_CACHE_LOCK:
+                _SKILL_PACK_ITEMS_CACHE[cache_key] = (root_sig, single)
+        return [dict(it) for it in single]
+
+    sig, md_files = _walk_skill_pack_tree(src_dir)
+    sig_readable = all(entry[9] >= 0 for entry in sig)
+    if sig_readable:
+        with _SKILL_PACK_ITEMS_CACHE_LOCK:
+            cached = _SKILL_PACK_ITEMS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return [dict(it) for it in cached[1]]
 
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for skill_md in sorted(src_dir.rglob("SKILL.md")):
-        if ".git" in skill_md.parts or "skills_disabled" in skill_md.relative_to(src_dir).parts:
-            continue
+    all_reads_ok = sig_readable
+    for skill_md in md_files:
         sub_id = _sanitize_skill_folder_name(skill_md.parent.name)
-        if not sub_id or sub_id in seen:
+        if not sub_id or sub_id.lower() in _IGNORED_SKILL_SUBDIRS or sub_id in seen:
             continue
         seen.add(sub_id)
-        fm_name, fm_desc = _parse_skill_md_frontmatter(skill_md)
+        fm_name, fm_desc, read_ok = _parse_skill_md_frontmatter_checked(skill_md)
+        if not read_ok:
+            all_reads_ok = False
         out.append({"id": sub_id, "name": fm_name or sub_id, "description": fm_desc})
-    return out
+    if all_reads_ok:
+        with _SKILL_PACK_ITEMS_CACHE_LOCK:
+            _SKILL_PACK_ITEMS_CACHE[cache_key] = (sig, out)
+    return [dict(it) for it in out]
 
 
 def _mirror_skill_dir_to_agy(
@@ -364,12 +461,11 @@ def _mirror_skill_dir_to_agy(
 
     copied = 0
     seen_names: set[str] = set()
-    for skill_md in sorted(src_dir.rglob("SKILL.md")):
-        if ".git" in skill_md.parts:
-            continue
+    _sig, md_files = _walk_skill_pack_tree(src_dir)
+    for skill_md in md_files:
         skill_dir = skill_md.parent
         sub_name = _sanitize_skill_folder_name(skill_dir.name)
-        if sub_name in excl:
+        if sub_name.lower() in _IGNORED_SKILL_SUBDIRS or sub_name in excl:
             continue
         target_name = f"{prefix_clean}__{sub_name}"
         if target_name in seen_names:
@@ -577,7 +673,8 @@ def sync_caveman_on_disk(
             if new_txt != orig_txt:
                 _atomic_write_text(skill_md, new_txt)
 
-        if want_agy and is_global_scope:
+        # Antigravity automatically reads top-level ~/.agents/skills/<dir>/SKILL.md; skip duplicate agy_root copy when want_agents is also active
+        if want_agy and not want_agents and is_global_scope:
             _mirror_skill_dir_to_agy(master_dir, agy_root, "caveman")
         else:
             _remove_agy_skill_mirrors(agy_root, "caveman")
@@ -659,6 +756,8 @@ def sync_custom_skill_tools_on_disk(
             active_dir = root / "skills" / t.id
             disabled_dir = root / "skills_disabled" / t.id
             if not active_dir.is_dir() and not disabled_dir.is_dir():
+                _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
+                _remove_agy_skill_mirrors(root / "skills", t.id)
                 _remove_agy_skill_mirrors(agy_root, t.id)
                 if projects_map:
                     for p_str in projects_map.values():
@@ -712,7 +811,7 @@ def sync_custom_skill_tools_on_disk(
                 master_dir = disabled_dir
                 if want_agents and is_global_scope and disabled_sub:
                     # Keep the git repo pristine in skills_disabled/ while mirroring ONLY active sub-skills into ~/.agents/skills/
-                    _mirror_skill_dir_to_agy(
+                    mirrored_agents = _mirror_skill_dir_to_agy(
                         master_dir,
                         root / "skills",
                         t.id,
@@ -720,9 +819,15 @@ def sync_custom_skill_tools_on_disk(
                         excluded_subskills=disabled_sub,
                     )
                 else:
+                    mirrored_agents = 0
                     _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
 
-            if want_agy and is_global_scope:
+            # Antigravity natively scans top-level ~/.agents/skills/<dir>/SKILL.md (single-skill or selective <id>__<sub>),
+            # so avoid mirroring a second copy into ~/.gemini/config/skills when want_agents already exposed top-level skills.
+            agents_covers_global_agy = bool(
+                want_agents and is_global_scope and (bool(disabled_sub) or (master_dir / "SKILL.md").is_file())
+            )
+            if want_agy and is_global_scope and not agents_covers_global_agy:
                 mirrored = _mirror_skill_dir_to_agy(
                     master_dir, agy_root, t.id, excluded_subskills=disabled_sub
                 )
@@ -731,6 +836,13 @@ def sync_custom_skill_tools_on_disk(
                 )
             else:
                 _remove_agy_skill_mirrors(agy_root, t.id)
+                if want_agy and is_global_scope and agents_covers_global_agy:
+                    cnt_shared = mirrored_agents if disabled_sub else 1
+                    messages.append(
+                        f"{t.name}: AGY+Agents ({cnt_shared} skill)"
+                        if is_tr
+                        else f"{t.name}: AGY+Agents ({cnt_shared} skill(s))"
+                    )
 
             if projects_map:
                 for p_key, p_str in projects_map.items():
@@ -964,7 +1076,8 @@ def sync_blender_skills_on_disk(
         )
 
         is_global_scope = project_scope == "GLOBAL" or not projects_map or project_scope not in projects_map
-        global_agy_effective = active_skills if (want_agy and is_global_scope) else set()
+        # When want_agents is also active globally, ~/.agents/skills/blender-skills__* already serves AGY (prevents 2x load)
+        global_agy_effective = active_skills if (want_agy and not want_agents and is_global_scope) else set()
 
         moved = 0
         for folder in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()):
@@ -1105,6 +1218,45 @@ def _migrate_inline_tool_secret(t: ToolSpec, vault: WindowsDpapiVault) -> None:
         t.param_value = ""
 
 
+def _resolve_tool_plain_args_and_env(
+    t: ToolSpec,
+    *,
+    strip_embedded_arg_secrets: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve non-secret CLI option flags and parameter args/env for a stdio ToolSpec in one place."""
+    if strip_embedded_arg_secrets:
+        args = [str(a) for a in t.mcp_args if not contains_embedded_secret(str(a))]
+    else:
+        args = [str(a) for a in t.mcp_args]
+    opt_map = {o.key: bool(o.enabled) for o in t.options}
+    if t.id == "chrome_devtools":
+        if opt_map.get("headless_mode", False) and "--headless" not in args:
+            args.append("--headless")
+        if opt_map.get("isolated_profile", False) and "--isolated" not in args:
+            args.append("--isolated")
+
+    plain_env: dict[str, str] = {}
+    p_val = "" if contains_embedded_secret(t.param_value) else t.param_value.strip()
+    if t.id == "blender_mcp":
+        b_port = int(t.port or (int(p_val) if p_val.isdigit() else 9876))
+        if b_port != 9876:
+            plain_env["BLENDER_PORT"] = str(b_port)
+    elif t.id == "elevenlabs_mcp" and p_val:
+        plain_env["ELEVENLABS_MCP_OUTPUT_PATH"] = p_val
+    elif t.id == "renderdoc_mcp" and p_val:
+        plain_env["RENDERDOC_CAPTURE_DIR"] = p_val
+    else:
+        if p_val and getattr(t, "param_env_var", ""):
+            plain_env[t.param_env_var] = p_val
+        if p_val and getattr(t, "param_arg_flag", ""):
+            if t.param_arg_flag == "__POSITIONAL__":
+                if p_val not in args:
+                    args.append(p_val)
+            elif t.param_arg_flag not in args:
+                args.extend([t.param_arg_flag, p_val])
+    return args, plain_env
+
+
 def write_bridge_specs_manifest(
     tools: list[ToolSpec],
     vault: WindowsDpapiVault,
@@ -1128,33 +1280,7 @@ def write_bridge_specs_manifest(
                 continue
 
             _migrate_inline_tool_secret(t, vault)
-            args = [str(a) for a in t.mcp_args if not contains_embedded_secret(str(a))]
-            opt_map = {o.key: bool(o.enabled) for o in t.options}
-            if t.id == "chrome_devtools":
-                if opt_map.get("headless_mode", False) and "--headless" not in args:
-                    args.append("--headless")
-                if opt_map.get("isolated_profile", False) and "--isolated" not in args:
-                    args.append("--isolated")
-
-            plain_env: dict[str, str] = {}
-            p_val = "" if contains_embedded_secret(t.param_value) else t.param_value.strip()
-            if t.id == "blender_mcp":
-                b_port = int(t.port or (int(p_val) if p_val.isdigit() else 9876))
-                if b_port != 9876:
-                    plain_env["BLENDER_PORT"] = str(b_port)
-            elif t.id == "elevenlabs_mcp" and p_val:
-                plain_env["ELEVENLABS_MCP_OUTPUT_PATH"] = p_val
-            elif t.id == "renderdoc_mcp" and p_val:
-                plain_env["RENDERDOC_CAPTURE_DIR"] = p_val
-            else:
-                if p_val and getattr(t, "param_env_var", ""):
-                    plain_env[t.param_env_var] = p_val
-                if p_val and getattr(t, "param_arg_flag", ""):
-                    if t.param_arg_flag == "__POSITIONAL__":
-                        if p_val not in args:
-                            args.append(p_val)
-                    elif t.param_arg_flag not in args:
-                        args.extend([t.param_arg_flag, p_val])
+            args, plain_env = _resolve_tool_plain_args_and_env(t, strip_embedded_arg_secrets=True)
 
             use_oauth_cli = bool(is_oauth and ospec is not None and ospec.kind == "cli_login" and ospec.token_args)
             sec_flag = ""
@@ -1221,15 +1347,7 @@ def build_effective_stdio_spec(
     if not is_oauth and t.vault_key_required and override_secret is not None and not override_secret:
         return None
 
-    args = list(t.mcp_args)
-    opt_map = {o.key: bool(o.enabled) for o in t.options}
-    if t.id == "chrome_devtools":
-        if opt_map.get("headless_mode", False) and "--headless" not in args:
-            args.append("--headless")
-        if opt_map.get("isolated_profile", False) and "--isolated" not in args:
-            args.append("--isolated")
-
-    env: dict[str, str] = {}
+    args, env = _resolve_tool_plain_args_and_env(t, strip_embedded_arg_secrets=False)
     if is_oauth and ospec is not None and ospec.kind == "cli_login":
         if not defer_cli_oauth and ospec.token_args and t.vault_key_name:
             cli_tok = resolve_cli_oauth_token(t.id)
@@ -1258,37 +1376,17 @@ def build_effective_stdio_spec(
             else:
                 env[t.vault_key_name] = secret
 
-    p_val = "" if contains_embedded_secret(t.param_value) else t.param_value.strip()
-    if t.id == "blender_mcp":
-        b_port = int(t.port or (int(p_val) if p_val.isdigit() else 9876))
-        if b_port != 9876:
-            env["BLENDER_PORT"] = str(b_port)
-    elif t.id == "elevenlabs_mcp" and p_val:
-        env["ELEVENLABS_MCP_OUTPUT_PATH"] = p_val
-    elif t.id == "renderdoc_mcp" and p_val:
-        env["RENDERDOC_CAPTURE_DIR"] = p_val
-    else:
-        if p_val and getattr(t, "param_env_var", ""):
-            env[t.param_env_var] = p_val
-        if p_val and getattr(t, "param_arg_flag", ""):
-            if t.param_arg_flag == "__POSITIONAL__":
-                if p_val not in args:
-                    args.append(p_val)
-            elif t.param_arg_flag not in args:
-                args.extend([t.param_arg_flag, p_val])
-
     cmd = t.mcp_command
+    raw_sys_path = os.environ.get("PATH", "")
     if wrap_windows_npx and os.name == "nt" and cmd.lower() == "npx":
         cmd = "cmd"
         args = ["/c", "npx", *args]
-    elif os.name == "nt" and cmd.lower() == "uvx" and not shutil.which("uvx"):
-        from .security import resolve_executable_no_cwd
-
+    elif os.name == "nt" and cmd.lower() == "uvx" and not resolve_executable_no_cwd("uvx", path_env=raw_sys_path):
         uvx_abs = resolve_executable_no_cwd("uvx")
         if uvx_abs:
             cmd = uvx_abs
     elif cmd.lower() == "dart":
-        dart_path = shutil.which("dart") or ""
+        dart_path = resolve_executable_no_cwd("dart", path_env=raw_sys_path)
         if not dart_path:
             from .plugins import resolve_dart_executable
 

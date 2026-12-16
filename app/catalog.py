@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import pathlib
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from .i18n import tr
-from .library_catalog import _TR_LIBRARY_TEXT, build_library_catalog
+from .library_catalog import _TR_LIBRARY_TEXT, build_library_catalog, load_catalog_document
 
 BLENDER_SKILLS_94: list[str] = [
     "analog-found-footage-horror", "animation", "anime-style", "apocalypse-worlds", "archviz", "asset-optimization",
@@ -107,10 +108,6 @@ SCOPED_APP_TAG_IDS: tuple[str, ...] = (
     "notion:automation",
     "jupyter:coding_lsp",
 )
-
-DOMAIN_TAG_IDS: tuple[str, ...] = GENERAL_TAG_IDS + ("unity",)
-
-BASE_TAG_IDS: tuple[str, ...] = BENEFIT_TAG_IDS + DOMAIN_TAG_IDS
 
 ALL_TAG_IDS: tuple[str, ...] = BENEFIT_TAG_IDS + GENERAL_TAG_IDS + SCOPED_APP_TAG_IDS
 
@@ -299,31 +296,59 @@ def tool_kind_label(kind: str, lang: str = "en") -> str:
     return tr(lang, f"kind_{code}")
 
 
+_UNITY_PROJ_DETECT_CACHE: tuple[tuple[str, int], float, pathlib.Path | None] | None = None
+
+
 def _detect_local_unity_project() -> pathlib.Path | None:
+    global _UNITY_PROJ_DETECT_CACHE
+    home = pathlib.Path.home()
+    discover_fn: Any = None
     try:
         from .environment import discover_unity_hub_projects
 
-        hub_projs = discover_unity_hub_projects()
-        if hub_projs:
-            return hub_projs[0]
+        discover_fn = discover_unity_hub_projects
     except Exception:
-        pass
-    for base_dir in [
-        pathlib.Path.home() / "Desktop",
-        pathlib.Path.home() / "Documents",
-        pathlib.Path.home() / "Projects",
-        pathlib.Path.home() / "Unity",
-    ]:
-        if base_dir.is_dir():
-            for child in base_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                nested = child / child.name
-                if (nested / "Packages" / "manifest.json").is_file():
-                    return nested
-                if (child / "Packages" / "manifest.json").is_file():
-                    return child
-    return None
+        discover_fn = None
+
+    cache_key = (str(home), id(discover_fn))
+    now = time.monotonic()
+    if _UNITY_PROJ_DETECT_CACHE is not None:
+        prev_key, prev_ts, prev_val = _UNITY_PROJ_DETECT_CACHE
+        if prev_key == cache_key and (now - prev_ts) < 10.0:
+            return prev_val
+
+    found: pathlib.Path | None = None
+    if discover_fn is not None:
+        try:
+            hub_projs = discover_fn()
+            if hub_projs:
+                found = hub_projs[0]
+        except Exception:
+            found = None
+
+    if found is None:
+        for base_dir in [
+            home / "Desktop",
+            home / "Documents",
+            home / "Projects",
+            home / "Unity",
+        ]:
+            if base_dir.is_dir():
+                for child in base_dir.iterdir():
+                    if not child.is_dir():
+                        continue
+                    nested = child / child.name
+                    if (nested / "Packages" / "manifest.json").is_file():
+                        found = nested
+                        break
+                    if (child / "Packages" / "manifest.json").is_file():
+                        found = child
+                        break
+            if found is not None:
+                break
+
+    _UNITY_PROJ_DETECT_CACHE = (cache_key, now, found)
+    return found
 
 
 def _detect_local_trellis_dir() -> str:
@@ -982,7 +1007,11 @@ _TR_TOOL_TEXT: dict[str, dict[str, Any]] = {
 
 
 def _tr_tool_bucket(tool_id: str) -> dict[str, Any]:
-    return _TR_TOOL_TEXT.get(tool_id) or _TR_LIBRARY_TEXT.get(tool_id) or {}
+    if tool_id in _TR_TOOL_TEXT:
+        return _TR_TOOL_TEXT[tool_id]
+    if not _TR_LIBRARY_TEXT:
+        load_catalog_document()
+    return _TR_LIBRARY_TEXT.get(tool_id) or {}
 
 
 def localized_tool_text(tool: ToolSpec, field_name: str, lang: str = "en") -> str:

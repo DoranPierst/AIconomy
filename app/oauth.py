@@ -7,12 +7,13 @@ import os
 import pathlib
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 
 import psutil
 
 from .mcp_bridge import _prepare_windows_batch_invocation
-from .security import build_isolated_child_env, resolve_executable_no_cwd
+from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 MCP_REMOTE_NPX_SPEC = "mcp-remote@0.18.3"
@@ -159,10 +160,22 @@ def _find_cli_bin(binary: str) -> str:
 def _run_cli_oauth_cmd(exe: str, args: tuple[str, ...] | list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
     env = build_isolated_child_env({})
     arg_list = [str(a) for a in args]
-    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        cmd_str = _prepare_windows_batch_invocation(exe, arg_list, env)
+    with without_pyinstaller_dll_dir():
+        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+            cmd_str = _prepare_windows_batch_invocation(exe, arg_list, env)
+            return subprocess.run(
+                cmd_str,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
         return subprocess.run(
-            cmd_str,
+            [exe, *arg_list],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -170,17 +183,8 @@ def _run_cli_oauth_cmd(exe: str, args: tuple[str, ...] | list[str], timeout: flo
             timeout=timeout,
             env=env,
             creationflags=NO_WINDOW,
+            close_fds=True,
         )
-    return subprocess.run(
-        [exe, *arg_list],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-        creationflags=NO_WINDOW,
-    )
 
 
 def _harden_mcp_auth_dir_acl(auth_dir: pathlib.Path) -> None:
@@ -198,21 +202,23 @@ def _harden_mcp_auth_dir_acl(auth_dir: pathlib.Path) -> None:
     if not icacls or not principal:
         return
     try:
-        subprocess.run(
-            [
-                icacls,
-                str(auth_dir),
-                "/inheritance:r",
-                "/grant:r",
-                f"{principal}:(OI)(CI)F",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ],
-            capture_output=True,
-            timeout=3,
-            env=build_isolated_child_env({}),
-            creationflags=NO_WINDOW,
-        )
+        with without_pyinstaller_dll_dir():
+            subprocess.run(
+                [
+                    icacls,
+                    str(auth_dir),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{principal}:(OI)(CI)F",
+                    "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                ],
+                capture_output=True,
+                timeout=3,
+                env=build_isolated_child_env({}),
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
     except Exception:
         pass
 
@@ -287,11 +293,78 @@ def _has_remote_mcp_cached_token(spec: OAuthSupportSpec, home: pathlib.Path) -> 
     return False
 
 
-def check_cli_oauth_ready(tool_id: str, home_dir: pathlib.Path | None = None) -> bool:
+_CLI_OAUTH_CACHE_LOCK = threading.Lock()
+_CLI_OAUTH_STATUS_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
+_CLI_OAUTH_INFLIGHT: dict[tuple[str, str, str], tuple[int, int]] = {}
+_CLI_OAUTH_CACHE_GEN: int = 0
+_CLI_OAUTH_TOOL_GEN: dict[str, int] = {}
+_CLI_OAUTH_TTL_SEC = 30.0
+
+
+def invalidate_cli_oauth_cache(tool_id: str = "") -> None:
+    """Clear cached CLI OAuth status probes (all tools when ``tool_id`` is empty)."""
+    global _CLI_OAUTH_CACHE_GEN
+    with _CLI_OAUTH_CACHE_LOCK:
+        if not tool_id:
+            _CLI_OAUTH_CACHE_GEN += 1
+            _CLI_OAUTH_TOOL_GEN.clear()
+            _CLI_OAUTH_STATUS_CACHE.clear()
+            _CLI_OAUTH_INFLIGHT.clear()
+        else:
+            _CLI_OAUTH_TOOL_GEN[tool_id] = _CLI_OAUTH_TOOL_GEN.get(tool_id, 0) + 1
+            for k in [key for key in _CLI_OAUTH_STATUS_CACHE if key[0] == tool_id]:
+                _CLI_OAUTH_STATUS_CACHE.pop(k, None)
+            for k in [key for key in _CLI_OAUTH_INFLIGHT if key[0] == tool_id]:
+                _CLI_OAUTH_INFLIGHT.pop(k, None)
+
+
+def _fast_cli_oauth_file_hint(cli_binary: str, home: pathlib.Path, *, explicit_home: bool = False) -> bool:
+    """Zero-subprocess heuristic used on cold UI-thread renders while background CLI probe warms up."""
+    appdata = (
+        home / "AppData" / "Roaming"
+        if explicit_home
+        else pathlib.Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    )
+    b = (cli_binary or "").lower()
+    if b == "gh":
+        for p in (appdata / "GitHub CLI" / "hosts.yml", home / ".config" / "gh" / "hosts.yml"):
+            try:
+                if p.is_file() and p.stat().st_size > 10:
+                    return True
+            except OSError:
+                continue
+        return False
+    if b == "az":
+        p = home / ".azure" / "azureProfile.json"
+        try:
+            return p.is_file() and p.stat().st_size > 20
+        except OSError:
+            return False
+    if b == "gcloud":
+        for p in (
+            appdata / "gcloud" / "application_default_credentials.json",
+            home / ".config" / "gcloud" / "application_default_credentials.json",
+        ):
+            try:
+                if p.is_file() and p.stat().st_size > 20:
+                    return True
+            except OSError:
+                continue
+        return False
+    return False
+
+
+def check_cli_oauth_ready(
+    tool_id: str,
+    home_dir: pathlib.Path | None = None,
+    *,
+    ui_nonblocking: bool = False,
+) -> bool:
     """Return True when the tool's OAuth session actually has valid cached/CLI credentials."""
     spec = OAUTH_TOOL_SPECS.get(tool_id)
     if spec is None:
         return False
+    explicit_home = home_dir is not None
     home = home_dir or pathlib.Path.home()
     if spec.kind == "remote_mcp":
         if not _find_cli_bin("npx"):
@@ -306,16 +379,61 @@ def check_cli_oauth_ready(tool_id: str, home_dir: pathlib.Path | None = None) ->
     exe = _find_cli_bin(spec.cli_binary)
     if not exe:
         return False
+
+    cache_key = (tool_id, exe, str(home))
+    now = time.monotonic()
+    with _CLI_OAUTH_CACHE_LOCK:
+        cached = _CLI_OAUTH_STATUS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _CLI_OAUTH_TTL_SEC:
+            return cached[1]
+        spawn_gen = (_CLI_OAUTH_CACHE_GEN, _CLI_OAUTH_TOOL_GEN.get(tool_id, 0))
+        if ui_nonblocking:
+            should_spawn = _CLI_OAUTH_INFLIGHT.get(cache_key) != spawn_gen
+            if should_spawn:
+                _CLI_OAUTH_INFLIGHT[cache_key] = spawn_gen
+
+    if ui_nonblocking:
+        if should_spawn:
+            status_args = spec.status_args
+
+            def _bg_probe() -> None:
+                ok_val = False
+                try:
+                    proc = _run_cli_oauth_cmd(exe, status_args, timeout=4.0)
+                    ok_val = proc.returncode == 0
+                except Exception:
+                    ok_val = False
+                finally:
+                    with _CLI_OAUTH_CACHE_LOCK:
+                        cur_gen = (_CLI_OAUTH_CACHE_GEN, _CLI_OAUTH_TOOL_GEN.get(tool_id, 0))
+                        if cur_gen == spawn_gen:
+                            _CLI_OAUTH_STATUS_CACHE[cache_key] = (time.monotonic(), ok_val)
+                        if _CLI_OAUTH_INFLIGHT.get(cache_key) == spawn_gen:
+                            _CLI_OAUTH_INFLIGHT.pop(cache_key, None)
+
+            threading.Thread(target=_bg_probe, daemon=True).start()
+        return (
+            cached[1]
+            if cached is not None
+            else _fast_cli_oauth_file_hint(spec.cli_binary, home, explicit_home=explicit_home)
+        )
+
     try:
         proc = _run_cli_oauth_cmd(exe, spec.status_args, timeout=4.0)
-        return proc.returncode == 0
+        ok = proc.returncode == 0
     except Exception:
-        return False
+        ok = False
+    with _CLI_OAUTH_CACHE_LOCK:
+        cur_gen = (_CLI_OAUTH_CACHE_GEN, _CLI_OAUTH_TOOL_GEN.get(tool_id, 0))
+        if cur_gen == spawn_gen:
+            _CLI_OAUTH_STATUS_CACHE[cache_key] = (time.monotonic(), ok)
+    return ok
 
 
 def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str]:
     """Trigger the non-blocking browser OAuth consent flow for a supported tool."""
     is_tr = lang == "tr"
+    invalidate_cli_oauth_cache(tool_id)
     spec = OAUTH_TOOL_SPECS.get(tool_id)
     if spec is None:
         return (
@@ -336,25 +454,30 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
             _harden_mcp_auth_dir_acl(auth_dir)
             child_env = build_isolated_child_env({})
             mr_args = ["-y", MCP_REMOTE_NPX_SPEC, spec.remote_mcp_url]
-            if os.name == "nt" and npx_bin.lower().endswith((".cmd", ".bat")):
-                cmd_str = _prepare_windows_batch_invocation(npx_bin, mr_args, child_env)
-                proc = subprocess.Popen(
-                    cmd_str,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=child_env,
-                    creationflags=NO_WINDOW,
-                )
-            else:
-                proc = subprocess.Popen(
-                    [npx_bin, *mr_args],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=child_env,
-                    creationflags=NO_WINDOW,
-                )
+            from .host_apps import without_pyinstaller_dll_dir
+
+            with without_pyinstaller_dll_dir():
+                if os.name == "nt" and npx_bin.lower().endswith((".cmd", ".bat")):
+                    cmd_str = _prepare_windows_batch_invocation(npx_bin, mr_args, child_env)
+                    proc = subprocess.Popen(
+                        cmd_str,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=child_env,
+                        creationflags=NO_WINDOW,
+                        close_fds=True,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        [npx_bin, *mr_args],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=child_env,
+                        creationflags=NO_WINDOW,
+                        close_fds=True,
+                    )
 
             def _reap_oauth_helper(p: subprocess.Popen[bytes]) -> None:
                 try:
@@ -398,12 +521,15 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
 
     try:
         # Open an interactive terminal/browser login for CLI OAuth (`gh auth login --web`, `az login`, etc.)
+        from .host_apps import without_pyinstaller_dll_dir
+
         child_env = build_isolated_child_env({})
-        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-            cmd_str = _prepare_windows_batch_invocation(exe, list(spec.login_args), child_env)
-            subprocess.Popen(cmd_str, env=child_env)
-        else:
-            subprocess.Popen([exe, *spec.login_args], env=child_env)
+        with without_pyinstaller_dll_dir():
+            if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+                cmd_str = _prepare_windows_batch_invocation(exe, list(spec.login_args), child_env)
+                subprocess.Popen(cmd_str, env=child_env, close_fds=True)
+            else:
+                subprocess.Popen([exe, *spec.login_args], env=child_env, close_fds=True)
         msg = (
             f"{spec.provider_label} giriş penceresi açıldı."
             if is_tr

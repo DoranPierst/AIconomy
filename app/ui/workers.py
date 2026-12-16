@@ -26,6 +26,7 @@ class WorkerBridge(QObject):
     conn_test_cfg = Signal(int, bool, str)  # (gen, parse_ok, cfg_banner_msg)
     conn_test_done = Signal(int, bool)  # (gen, was_dry_run)
     vram_done = Signal(str, int, int)
+    vram_free_done = Signal(bool, str)
     dcc_done = Signal(object)
     port_kill_done = Signal(int, bool, str)
     app_dl_progress = Signal(int, int)

@@ -26,9 +26,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.ai_advisor import build_logs_ai_prompt
 from app.auto_heal import classify_log_for_auto_heal, detect_background_heal_plans
-from app.catalog import CheckOption, ToolSpec, build_default_catalog
-from app.diagnostics import _run_stdio_handshake, inspect_client_config_file, test_tool_for_client_e2e
-from app.host_apps import _natural_version_key, clean_desktop_launch_env, is_unity_project_dir
+from app.catalog import BLENDER_SKILL_INDEX_TOKENS, ToolSpec, build_default_catalog
+from app.diagnostics import _run_stdio_handshake, inspect_client_config_file
+from app.environment import natural_version_key as _natural_version_key
+from app.host_apps import clean_desktop_launch_env, is_unity_project_dir
 from app.i18n import TRANSLATIONS, tr
 from app.library_catalog import build_library_catalog, load_catalog_document, verify_catalog_bytes
 from app.mcp_bridge import (
@@ -843,7 +844,9 @@ class AuditRegressionTests(unittest.TestCase):
                 win._on_health_results([(t0.id, True, "ok", "Overwritten", 10, "", "")], {}, silent=True, epoch=4)
                 self.assertEqual(t0.last_ping, "CustomSentinel")
 
-                # State export + import clears _plugin_card_cache cleanly
+                # Lazy plugin cards: 0 QFrames built on Tab 0 cold-start; populated on Tab 1 activation; cleared/rebuilt on state import
+                self.assertEqual(len(getattr(win, "_plugin_card_cache", {})), 0)
+                win.tabs.setCurrentIndex(1)
                 exp_path = pathlib.Path(td) / "exported.json"
                 win.export_to_file(exp_path)
                 self.assertGreater(len(getattr(win, "_plugin_card_cache", {})), 0)
@@ -851,6 +854,7 @@ class AuditRegressionTests(unittest.TestCase):
                 cached_cards = getattr(win, "_plugin_card_cache", {})
                 live_tool_objs = {id(t) for t in win.tools}
                 self.assertTrue(len(live_tool_objs) > 0 and isinstance(cached_cards, dict))
+                win.tabs.setCurrentIndex(0)
 
                 # TokenBreakdownDialog must NOT start live schema measurement while runtime is stopped
                 win.runtime_started = False
@@ -1476,7 +1480,9 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertFalse(win.empty_workspace_card.isHidden())
                 self.assertTrue(win.table.isHidden())
 
-                # TRELLIS library card must show Install / Choose Model button
+                # Lazy Tab 1: 0 plugin cards materialized until Tab 1 is opened; TRELLIS card must show Install / Choose Model button
+                self.assertEqual(len(win._plugin_card_cache), 0)
+                win.tabs.setCurrentIndex(1)
                 tr_card = win._plugin_card_cache.get("trellis")
                 self.assertIsNotNone(tr_card)
                 tr_btns = [b.text() for b in tr_card[1].findChildren(QPushButton)]
@@ -1484,6 +1490,7 @@ class AuditRegressionTests(unittest.TestCase):
                     any("Model" in txt for txt in tr_btns),
                     f"Expected Model tier installer button on TRELLIS card, got {tr_btns}",
                 )
+                win.tabs.setCurrentIndex(0)
 
                 # ProfileWizardDialog on empty workspace auto-enables library pool and NEVER auto-checks TRELLIS
                 wiz = ProfileWizardDialog(win)
@@ -2254,7 +2261,6 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertNotIn("_MEI999", passed_env.get("PATH", ""))
 
         # 5. MainWindow startup event-loop MUST initialize tick_timer and transition probing -> stopped (Start Tools enabled!)
-        from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QApplication
         from app.ui.main_window import MainWindow
 
@@ -2431,20 +2437,18 @@ class AuditRegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(c7.health_state, "ok")
 
-                # 3. HealthController.auto_heal_tool_async MUST emit 4-arg health_done (with epoch_snap)
+                # 3. HealthController.run_health_scan MUST emit 4-arg health_done (with epoch_snap)
                 captured_health: list[tuple] = []
                 conn = win.bridge.health_done.connect(lambda *args: captured_health.append(args))
                 try:
                     with (
-                        mock.patch("app.ui.controllers.health_controller.enforce_tool_runtime_state", return_value="restarted"),
-                        mock.patch("app.ui.controllers.health_controller.time.sleep", return_value=None),
                         mock.patch("app.ui.controllers.health_controller.scan_live_process_locations", return_value={}),
                         mock.patch(
                             "app.ui.controllers.health_controller.probe_tool_health",
                             return_value=(True, "ok", "12ms", 12, "ok", "loc"),
                         ),
                     ):
-                        win.health_ctrl.auto_heal_tool_async(c7)
+                        win.health_ctrl.run_health_scan(silent=True)
                         dl = _t.monotonic() + 3.0
                         while _t.monotonic() < dl and not captured_health:
                             app.processEvents()
@@ -3125,7 +3129,7 @@ class AuditRegressionTests(unittest.TestCase):
                 dart_tool = next(t for t in build_library_catalog() if t.id == "flutter_dart_mcp")
                 vault = WindowsDpapiVault(pathlib.Path(td) / "vault.json")
                 with (
-                    mock.patch("app.mcp_config.shutil.which", return_value=str(dart_bat)),
+                    mock.patch("app.mcp_config.resolve_executable_no_cwd", return_value=str(dart_bat)),
                 ):
                     cmd, args, _env = build_effective_stdio_spec(dart_tool, vault, wrap_windows_npx=True)
                     self.assertEqual(cmd, "cmd")
@@ -3349,14 +3353,22 @@ class AuditRegressionTests(unittest.TestCase):
             sp.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
             sp.disabled_subskills = ["systematic-debugging", "writing-plans"]
 
-            # Selective sync mirrors ONLY test-driven-development into AGY and ~/.agents/skills while keeping git repo clean in skills_disabled/
+            # Selective sync with AGY+CDX active mirrors ONLY test-driven-development into ~/.agents/skills (no 2x AGY copy!)
             sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
-            self.assertTrue((agy_root / "superpowers__test-driven-development" / "SKILL.md").is_file())
+            self.assertFalse((agy_root / "superpowers__test-driven-development").exists())
             self.assertFalse((agy_root / "superpowers__writing-plans").exists())
             self.assertFalse((agy_root / "superpowers__systematic-debugging").exists())
             self.assertTrue((agents_root / "skills" / "superpowers__test-driven-development" / "SKILL.md").is_file())
             self.assertFalse((agents_root / "skills" / "superpowers__writing-plans").exists())
             self.assertTrue((agents_root / "skills_disabled" / "superpowers").is_dir())
+
+            # AGY-only mode mirrors ONLY test-driven-development into ~/.gemini/config/skills
+            sp.clients = {"AGY": True, "CDX": False, "CLD": False, "CUR": False}
+            sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
+            self.assertTrue((agy_root / "superpowers__test-driven-development" / "SKILL.md").is_file())
+            self.assertFalse((agents_root / "skills" / "superpowers__test-driven-development").exists())
+            sp.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+            sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
 
             # Token budget scales proportionally (1/3 of 675 = 225)
             tb = compute_token_breakdown([sp], 0, {}, installed_clients={"AGY"}, home_dir=home)
@@ -3383,6 +3395,646 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertEqual(dlg.saved_disabled, ["writing-plans"])
             finally:
                 dlg.close()
+
+    def test_audit_faz2_dynamic_coverage_2x_agy_dedupe_and_bridge_env_parity(self) -> None:
+        """Verify Faz 2 dynamic coverage across all 111+custom tools, 2x AGY deduplication, bridge_host.cs env parity, and Category 1b conflicts."""
+        import re as _re
+        from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
+        from app.duplicate_detector import (
+            claude_cache_plugin_cli_guidance,
+            disable_native_plugin_to_backup,
+            is_claude_cache_plugin_dir,
+            scan_duplicate_configs_and_bloat,
+        )
+        from app.mcp_config import (
+            discover_custom_skill_pack_items,
+            sync_blender_skills_on_disk,
+            sync_custom_skill_tools_on_disk,
+        )
+        from app.plugins import detect_installed_local_version, uninstall_library_tool
+        from app.security import (
+            _HIJACK_ENV_EXACT,
+            _SENSITIVE_ENV_EXACT,
+            _SENSITIVE_ENV_SUFFIXES,
+            build_isolated_child_env,
+        )
+        from app.ui.dialogs.add_repo import AddRepoDialog
+        from app.ui.dialogs.diagnostics import DiagnosticsDialog
+        from app.ui.main_window import MainWindow
+
+        # 1. security.py <-> bridge_host.cs 100% env list parity + PyInstaller _MEI*/_PYI_* scrubbing
+        cs_text = (REPO_ROOT / "app" / "bridge_host.cs").read_text(encoding="utf-8")
+
+        def _extract_cs_set(field_name: str) -> set[str]:
+            m = _re.search(rf"{field_name}\s*=\s*new\s+[^\{{]+\{{([^\}}]+)\}}", cs_text, flags=_re.DOTALL)
+            self.assertIsNotNone(m, f"Missing {field_name} in bridge_host.cs")
+            return set(_re.findall(r'"([^"]+)"', m.group(1)))
+
+        self.assertEqual(set(_SENSITIVE_ENV_EXACT), _extract_cs_set("SensitiveEnvExact"))
+        self.assertEqual(set(_HIJACK_ENV_EXACT), _extract_cs_set("HijackEnvExact"))
+        self.assertEqual(set(_SENSITIVE_ENV_SUFFIXES), _extract_cs_set("SensitiveEnvSuffixes"))
+
+        fake_base_env = {
+            "PATH": os.pathsep.join([r"C:\Temp\_MEI99999", r"C:\Windows\System32"]),
+            "_MEIPASS": r"C:\Temp\_MEI99999",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI99999",
+            "QT_PLUGIN_PATH": r"C:\Temp\_MEI99999\PySide6\plugins",
+            "OPENAI_API_KEY": "sk-secret1234567890123456",
+            "NODE_OPTIONS": "--require evil.js",
+        }
+        cleaned_env = build_isolated_child_env({}, base_env=fake_base_env)
+        for leak_key in ("_MEIPASS", "_PYI_APPLICATION_HOME_DIR", "QT_PLUGIN_PATH", "OPENAI_API_KEY", "NODE_OPTIONS"):
+            self.assertNotIn(leak_key, cleaned_env)
+        self.assertNotIn("_MEI99999", cleaned_env.get("PATH", ""))
+        self.assertIn(r"C:\Windows\System32", cleaned_env.get("PATH", ""))
+
+        # 2. 2x AGY deduplication for blender_skills + template exclusion + orphan <id>__* cleanup + cloned version read
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            home = pathlib.Path(td) / "home"
+            bs_root = home / ".gemini" / "config" / "plugins" / "blender-skills"
+            for sk in ("animation", "lighting"):
+                d = bs_root / "skills" / sk
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(f"---\nname: {sk}\ndescription: {sk}\n---\n", encoding="utf-8")
+
+            # AGY + CDX active globally -> skills live ONLY in ~/.agents/skills/blender-skills__* (0 in ~/.gemini/.../skills)
+            ok_bs, _ = sync_blender_skills_on_disk(
+                {"animation"},
+                True,
+                clients={"AGY": True, "CDX": True, "CLD": False, "CUR": False},
+                home_dir=home,
+            )
+            self.assertTrue(ok_bs)
+            self.assertTrue((home / ".agents" / "skills" / "blender-skills__animation" / "SKILL.md").is_file())
+            self.assertFalse((bs_root / "skills" / "animation" / "SKILL.md").exists())
+            self.assertTrue((bs_root / "skills_disabled" / "animation" / "SKILL.md").is_file())
+
+            # AGY-only active globally -> skills move back to ~/.gemini/.../skills and ~/.agents/skills/blender-skills__* is cleaned
+            ok_bs2, _ = sync_blender_skills_on_disk(
+                {"animation"},
+                True,
+                clients={"AGY": True, "CDX": False, "CLD": False, "CUR": False},
+                home_dir=home,
+            )
+            self.assertTrue(ok_bs2)
+            self.assertTrue((bs_root / "skills" / "animation" / "SKILL.md").is_file())
+            self.assertFalse((home / ".agents" / "skills" / "blender-skills__animation").exists())
+
+            # Custom skill pack: template/ excluded, cloned version read from .claude-plugin/plugin.json, and orphan <id>__* cleaned
+            agents_root = home / ".agents"
+            agy_skills_root = home / ".gemini" / "config" / "skills"
+            pack_repo = agents_root / "skills" / "anthropic_skills"
+            (pack_repo / ".claude-plugin").mkdir(parents=True)
+            (pack_repo / ".claude-plugin" / "plugin.json").write_text('{"version": "2.4.1"}', encoding="utf-8")
+            for sub in ("frontend-design", "webapp-testing", "template"):
+                sd = pack_repo / ("template" if sub == "template" else f"skills/{sub}")
+                sd.mkdir(parents=True)
+                (sd / "SKILL.md").write_text(f"---\nname: {sub}\ndescription: {sub} desc\n---\n", encoding="utf-8")
+
+            disc = discover_custom_skill_pack_items("anthropic_skills", agents_root=agents_root)
+            self.assertEqual([it["id"] for it in disc], ["frontend-design", "webapp-testing"])
+
+            cat = build_default_catalog()
+            by_id = {t.id: t for t in cat}
+            anth = by_id["anthropic_skills"]
+            self.assertEqual(detect_installed_local_version(anth, home_dir=home), "2.4.1")
+            anth.in_workspace = True
+            anth.installed = True
+            anth.enabled = True
+            anth.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+            anth.disabled_subskills = ["webapp-testing"]
+
+            sync_custom_skill_tools_on_disk([anth], agents_root=agents_root, agy_skills_root=agy_skills_root, runtime_active=True)
+            self.assertTrue((agents_root / "skills" / "anthropic_skills__frontend-design" / "SKILL.md").is_file())
+            self.assertFalse((agents_root / "skills" / "anthropic_skills__template").exists())
+            self.assertFalse((agy_skills_root / "anthropic_skills__frontend-design").exists())
+
+            # Uninstalling / removing repo cleans orphan <id>__* mirrors in ~/.agents/skills
+            with mock.patch("pathlib.Path.home", return_value=home):
+                ok_un, *_ = uninstall_library_tool(anth, lang="tr")
+            self.assertTrue(ok_un)
+            self.assertFalse((agents_root / "skills" / "anthropic_skills__frontend-design").exists())
+            self.assertFalse((agents_root / "skills_disabled" / "anthropic_skills").exists())
+
+            # 3. duplicate_detector: Category 1b external MCP <-> active AIconomy tool, agy-node + server.json, Claude cache CLI guidance
+            cur_cfg = home / ".cursor" / "mcp.json"
+            cur_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cur_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "my-manual-context7": {
+                                "command": r"C:\App\Antigravity\bin\agy-npx.cmd",
+                                "args": ["-y", "@upstash/context7-mcp@2.1.1"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cld_cache_plugin = home / ".claude" / "plugins" / "cache" / "claude-plugins-official" / "context7" / "1.0.0"
+            cld_cache_plugin.mkdir(parents=True, exist_ok=True)
+            (cld_cache_plugin / "server.json").write_text(
+                json.dumps({"packages": [{"registryType": "npm", "identifier": "@upstash/context7-mcp"}]}),
+                encoding="utf-8",
+            )
+            self.assertTrue(is_claude_cache_plugin_dir(cld_cache_plugin))
+            ok_dis_cache, msg_cache, _ = disable_native_plugin_to_backup(cld_cache_plugin, lang="tr")
+            self.assertFalse(ok_dis_cache)
+            self.assertIn("claude plugin disable context7", msg_cache)
+
+            c7 = by_id["context7"]
+            c7.in_workspace = True
+            c7.installed = True
+            c7.enabled = True
+            c7.clients = {"AGY": True, "CDX": False, "CLD": True, "CUR": True}
+
+            rep = scan_duplicate_configs_and_bloat(cat, home_dir=home, lang="tr")
+            self.assertIn("context7", [i.aiconomy_tool_id for i in rep.direct_conflicts])
+            self.assertIn("context7", [i.aiconomy_tool_id for i in rep.aiconomy_conflicts])
+            # Uninstalled catalog skill packs (e.g., vercel_agent_skills) must NOT be treated as active AIconomy skills
+            self.assertFalse(any(i.aiconomy_tool_id == "vercel_agent_skills" for i in rep.issues))
+
+            # 4. Dynamic library catalog gear rules + AddRepoDialog dynamic skill_count tokens + DiagnosticsDialog Claude cache warning
+            for t in cat:
+                if t.id in OAUTH_TOOL_SPECS:
+                    self.assertTrue(t.has_gear, f"OAuth tool {t.id} must dynamically get has_gear=True")
+                if t.kind == "skill_pack" and not t.mcp_server_key:
+                    self.assertTrue(t.has_gear, f"Skill pack {t.id} must dynamically get has_gear=True")
+                    self.assertEqual(t.gear_kind, "skills94" if t.id == "blender_skills" else "skill_pack")
+
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(data_dir=pathlib.Path(td) / "data", sync_live_environment=False)
+            try:
+                win.lang = "tr"
+                captured_actions: list[str] = []
+
+                class _NonModalMenu(QMenu):
+                    def exec(self, *_args: object) -> None:  # type: ignore[override]
+                        captured_actions.extend(a.text() for a in self.actions())
+                        return None
+
+                with mock.patch("app.ui.main_window.QMenu", _NonModalMenu):
+                    win._show_more_menu()
+                self.assertIn(tr("tr", "menu_copy_report"), captured_actions)
+
+                add_dlg = AddRepoDialog(win)
+                try:
+                    add_dlg.detected_candidate = {
+                        "id": "gh_test_custom_skills",
+                        "name": "custom-skills (test)",
+                        "version": "v1.2.0",
+                        "description": "Custom multi-skill repo",
+                        "stars": 42,
+                        "kind": "skill_pack",
+                        "install_cmd": "git clone https://github.com/test/custom-skills.git",
+                        "mcp_command": "",
+                        "mcp_args": [],
+                        "skill_count": 8,
+                        "needs_api_key": False,
+                        "vault_key_name": "",
+                        "repo_url": "https://github.com/test/custom-skills",
+                    }
+                    add_dlg._add_repo()
+                    added = add_dlg.added_tool
+                    self.assertIsNotNone(added)
+                    assert added is not None
+                    self.assertEqual(added.schema_tokens, 8 * BLENDER_SKILL_INDEX_TOKENS)
+                    self.assertTrue(added.has_gear)
+                    self.assertEqual(added.gear_kind, "skill_pack")
+                finally:
+                    add_dlg.close()
+
+                diag_dlg = DiagnosticsDialog(win, initial_tab=DiagnosticsDialog.TAB_DUPLICATES)
+                try:
+                    with mock.patch.object(QMessageBox, "warning") as warn_mock:
+                        diag_dlg._prompt_native_plugin_action(
+                            [{"plugin_dir": str(cld_cache_plugin), "plugin_id": "context7", "editor": "Claude"}]
+                        )
+                        warn_mock.assert_called_once()
+                        self.assertIn("claude plugin disable context7", warn_mock.call_args[0][2])
+                finally:
+                    diag_dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
+    def test_audit_faz3_faz4_vault_cache_lazy_cards_spec_and_slim_mainwindow(self) -> None:
+        """Verify Faz 3 DPAPI/disk/OAuth/icon caches, WA_Hover table, lazy Tab 1 cards, Faz 4 <920-line MainWindow & AIconomy.spec."""
+        import time as _t
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.mcp_config import discover_custom_skill_pack_items
+        from app.oauth import invalidate_cli_oauth_cache
+        from app.ui.icons import make_icon, make_status_dot_pixmap
+        from app.ui.main_window import MainWindow
+
+        # 1. WindowsDpapiVault stat-signature cache avoids redundant disk reads + CryptUnprotectData & invalidates on write/lock/delete
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            vfile = pathlib.Path(td) / VAULT_FILENAME
+            vault = WindowsDpapiVault(vfile)
+            vault.set_secret("OPENAI_API_KEY", "sk-cache-alpha-123456")
+            self.assertEqual(vault.get_secret("OPENAI_API_KEY"), "sk-cache-alpha-123456")
+
+            with (
+                mock.patch.object(pathlib.Path, "read_text", side_effect=AssertionError("read_text must hit cache")),
+                mock.patch.object(WindowsDpapiVault, "_unprotect", side_effect=AssertionError("_unprotect must hit cache")),
+            ):
+                self.assertTrue(vault.has_secret("OPENAI_API_KEY"))
+                self.assertEqual(vault.get_secret("OPENAI_API_KEY"), "sk-cache-alpha-123456")
+                self.assertFalse(vault.has_secret("MISSING_KEY"))
+
+            # Overwrite and empty-delete MUST immediately invalidate cache even within same millisecond
+            vault.set_secret("OPENAI_API_KEY", "sk-cache-beta-789012")
+            self.assertEqual(vault.get_secret("OPENAI_API_KEY"), "sk-cache-beta-789012")
+            vault.set_secret("OPENAI_API_KEY", "")
+            self.assertFalse(vault.has_secret("OPENAI_API_KEY"))
+            self.assertEqual(vault.get_secret("OPENAI_API_KEY"), "")
+
+            # 2. discover_custom_skill_pack_items mtime cache invalidates immediately when a new SKILL.md folder is added
+            agents_root = pathlib.Path(td) / "home" / ".agents"
+            sp_dir = agents_root / "skills" / "superpowers" / "skills"
+            (sp_dir / "brainstorming").mkdir(parents=True)
+            (sp_dir / "brainstorming" / "SKILL.md").write_text("---\nname: brainstorming\n---\n", encoding="utf-8")
+            self.assertEqual([x["id"] for x in discover_custom_skill_pack_items("superpowers", agents_root=agents_root)], ["brainstorming"])
+            _t.sleep(0.01)
+            (sp_dir / "writing-plans").mkdir(parents=True)
+            (sp_dir / "writing-plans" / "SKILL.md").write_text("---\nname: writing-plans\n---\n", encoding="utf-8")
+            self.assertEqual(
+                [x["id"] for x in discover_custom_skill_pack_items("superpowers", agents_root=agents_root)],
+                ["brainstorming", "writing-plans"],
+            )
+
+            # 3. UI-nonblocking check_cli_oauth_ready returns immediately without blocking UI thread
+            invalidate_cli_oauth_cache()
+            fake_home = pathlib.Path(td) / "oauth_home"
+            gh_hosts = fake_home / ".config" / "gh" / "hosts.yml"
+            gh_hosts.parent.mkdir(parents=True)
+            gh_hosts.write_text("github.com:\n    user: octocat\n", encoding="utf-8")
+
+            def _slow_cli(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+                _t.sleep(0.35)
+                return subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="ok\n", stderr="")
+
+            with (
+                mock.patch("app.oauth._find_cli_bin", return_value=r"C:\fake\gh.exe"),
+                mock.patch("app.oauth._run_cli_oauth_cmd", side_effect=_slow_cli),
+                mock.patch.dict(os.environ, {"APPDATA": str(fake_home / "AppData")}, clear=False),
+            ):
+                t0 = _t.monotonic()
+                ready_hint = check_cli_oauth_ready("github_mcp", home_dir=fake_home, ui_nonblocking=True)
+                elapsed = _t.monotonic() - t0
+                self.assertTrue(ready_hint)
+                self.assertLess(elapsed, 0.15, f"ui_nonblocking check blocked for {elapsed:.3f}s!")
+                _t.sleep(0.45)
+            invalidate_cli_oauth_cache()
+
+            # 4. Icon/dot cache, WA_Hover table, parented WorkerBridge, lazy Tab 1 cards, and <920-line MainWindow
+            app = QApplication.instance() or QApplication([])
+            self.assertIs(make_icon("gear", "#e2e8f0", 15), make_icon("gear", "#e2e8f0", 15))
+            self.assertIs(make_status_dot_pixmap("#22c55e", 8), make_status_dot_pixmap("#22c55e", 8))
+
+            win = MainWindow(data_dir=pathlib.Path(td) / "mw_data", sync_live_environment=False)
+            try:
+                self.assertIs(win.bridge.parent(), win)
+                self.assertTrue(win.table.testAttribute(Qt.WidgetAttribute.WA_Hover))
+                self.assertEqual(len(win._plugin_card_cache), 0)
+                win.tabs.setCurrentIndex(1)
+                self.assertEqual(len(win._plugin_card_cache), len(win.tools))
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
+        mw_line_cnt = len((REPO_ROOT / "app" / "ui" / "main_window.py").read_text(encoding="utf-8").splitlines())
+        self.assertLess(mw_line_cnt, 920, f"Expected MainWindow < 920 lines, got {mw_line_cnt}")
+
+        # 5. Single-source AIconomy.spec contract: preserves PySide6.QtNetwork while stripping 125 bloat binaries/translations/assets
+        spec_txt = (REPO_ROOT / "AIconomy.spec").read_text(encoding="utf-8")
+        self.assertNotIn('"PySide6.QtNetwork"', spec_txt)
+        self.assertNotIn("'PySide6.QtNetwork'", spec_txt)
+        self.assertIn("opengl32sw.dll", spec_txt)
+        self.assertIn("qt6quick.dll", spec_txt)
+        self.assertNotIn("screenshot_dark.png", [line for line in spec_txt.splitlines() if "assets/" in line])
+        bat_txt = (REPO_ROOT / "build_exe.bat").read_text(encoding="utf-8")
+        yml_txt = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("AIconomy.spec", bat_txt)
+        self.assertIn("AIconomy.spec", yml_txt)
+
+    def test_audit_reviewer_cache_coherence_zero_subskills_and_i18n_callsites(self) -> None:
+        """Lock reviewer fixes: zero missing tr() keys, deep npm/uv/skill cache coherence, 0-subskill heal stability, and lazy Tab 0->1 theme/lang purge."""
+        import ast
+        import shutil
+        from PySide6.QtWidgets import QApplication
+        from app.mcp_config import discover_custom_skill_pack_items, sync_custom_skill_tools_on_disk
+        from app.oauth import invalidate_cli_oauth_cache
+        from app.tokens import _is_mcp_pkg_cached_on_disk
+        from app.trellis_installer import GpuHardwareInfo
+        from app.ui.dialogs.trellis_install import TrellisInstallerDialog
+        from app.ui.main_window import MainWindow
+
+        # 1. Every literal tr(..., "key") across main.py + app/ + tests/ MUST exist in TRANSLATIONS["en"] and ["tr"]
+        en_keys = set(TRANSLATIONS["en"])
+        tr_keys = set(TRANSLATIONS["tr"])
+        self.assertEqual(en_keys, tr_keys)
+        py_files = [REPO_ROOT / "main.py", *sorted((REPO_ROOT / "app").rglob("*.py")), *sorted((REPO_ROOT / "tests").rglob("*.py"))]
+        for pf in py_files:
+            if pf.name == "i18n.py":
+                continue
+            tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tr":
+                    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                        k = node.args[1].value
+                        self.assertIn(k, en_keys, f"Missing i18n key {k!r} at {pf}:{node.lineno}")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            base = pathlib.Path(td)
+
+            # 2. Deep grandchild package cache coherence (uv wheels-v*/pypi/<pkg>, npm @scope/<pkg>, _npx/<hash>/node_modules/<pkg>)
+            h_pkg = base / "pkg_home"
+            pypi_dir = h_pkg / "AppData" / "Local" / "uv" / "cache" / "wheels-v5" / "pypi"
+            pypi_dir.mkdir(parents=True)
+            uv_t = ToolSpec(
+                id="t_uv_deep", name="UV Deep", category="coding_dev", kind="stdio",
+                version="v1.0.0", repo_url="", schema_tokens=100, summary="", details="", when_to_use="",
+                mcp_command="uvx", mcp_args=["mcp-server-git"],
+            )
+            self.assertFalse(_is_mcp_pkg_cached_on_disk(uv_t, h_pkg, explicit_home=True))
+            (pypi_dir / "mcp-server-git").mkdir()
+            self.assertTrue(_is_mcp_pkg_cached_on_disk(uv_t, h_pkg, explicit_home=True))
+
+            scope_dir = h_pkg / "AppData" / "Roaming" / "npm" / "node_modules" / "@modelcontextprotocol"
+            (scope_dir / "server-memory").mkdir(parents=True)
+            npm_t = ToolSpec(
+                id="t_npm_scoped", name="NPM Scoped", category="coding_dev", kind="stdio",
+                version="v1.0.0", repo_url="", schema_tokens=100, summary="", details="", when_to_use="",
+                mcp_command="npx", mcp_args=["-y", "@modelcontextprotocol/server-filesystem"],
+            )
+            self.assertFalse(_is_mcp_pkg_cached_on_disk(npm_t, h_pkg, explicit_home=True))
+            (scope_dir / "server-filesystem").mkdir()
+            self.assertTrue(_is_mcp_pkg_cached_on_disk(npm_t, h_pkg, explicit_home=True))
+
+            npx_nm = h_pkg / "AppData" / "Local" / "npm-cache" / "_npx" / "a1b2c3d4" / "node_modules"
+            npx_nm.mkdir(parents=True)
+            npx_t = ToolSpec(
+                id="t_npx_deep", name="NPX Deep", category="coding_dev", kind="stdio",
+                version="v1.0.0", repo_url="", schema_tokens=100, summary="", details="", when_to_use="",
+                mcp_command="npx", mcp_args=["-y", "some-mcp-pkg"],
+            )
+            self.assertFalse(_is_mcp_pkg_cached_on_disk(npx_t, h_pkg, explicit_home=True))
+            (npx_nm / "some-mcp-pkg").mkdir()
+            self.assertTrue(_is_mcp_pkg_cached_on_disk(npx_t, h_pkg, explicit_home=True))
+            # Tight zero-sleep same-tick NTFS loop: child mkdir/rmdir + new _npx/<hash2> + new uv wheels-v6
+            for idx in range(25):
+                h_race = base / f"race_pkg_{idx}"
+                nm_r = h_race / "AppData" / "Local" / "npm-cache" / "_npx" / "h1" / "node_modules"
+                nm_r.mkdir(parents=True)
+                self.assertFalse(_is_mcp_pkg_cached_on_disk(npx_t, h_race, explicit_home=True))
+                (nm_r / "some-mcp-pkg").mkdir()
+                self.assertTrue(_is_mcp_pkg_cached_on_disk(npx_t, h_race, explicit_home=True))
+                (nm_r / "some-mcp-pkg").rmdir()
+                self.assertFalse(_is_mcp_pkg_cached_on_disk(npx_t, h_race, explicit_home=True))
+                (h_race / "AppData" / "Local" / "npm-cache" / "_npx" / "h2" / "node_modules" / "some-mcp-pkg").mkdir(parents=True)
+                self.assertTrue(_is_mcp_pkg_cached_on_disk(npx_t, h_race, explicit_home=True))
+                uv_r = h_race / "AppData" / "Local" / "uv" / "cache"
+                (uv_r / "wheels-v5" / "pypi").mkdir(parents=True)
+                self.assertFalse(_is_mcp_pkg_cached_on_disk(uv_t, h_race, explicit_home=True))
+                (uv_r / "wheels-v6" / "pypi" / "mcp-server-git").mkdir(parents=True)
+                self.assertTrue(_is_mcp_pkg_cached_on_disk(uv_t, h_race, explicit_home=True))
+
+            # 3. Nested plugins/core/skills/<subskill>/SKILL.md discovery & in-place SKILL.md frontmatter edit coherence
+            ag_nested = base / "nested_agents"
+            nested_skills = ag_nested / "skills" / "nested_pack" / "plugins" / "core" / "skills"
+            (nested_skills / "alpha").mkdir(parents=True)
+            (nested_skills / "alpha" / "SKILL.md").write_text("---\nname: alpha\ndescription: v1\n---\n", encoding="utf-8")
+            d1 = discover_custom_skill_pack_items("nested_pack", agents_root=ag_nested)
+            self.assertEqual([x["id"] for x in d1], ["alpha"])
+            self.assertEqual(d1[0]["description"], "v1")
+            (nested_skills / "beta").mkdir(parents=True)
+            (nested_skills / "beta" / "SKILL.md").write_text("---\nname: beta\ndescription: v1\n---\n", encoding="utf-8")
+            import time as _t
+            _t.sleep(0.01)
+            (nested_skills / "alpha" / "SKILL.md").write_text("---\nname: alpha\ndescription: v2\n---\n", encoding="utf-8")
+            d2 = discover_custom_skill_pack_items("nested_pack", agents_root=ag_nested)
+            self.assertEqual([x["id"] for x in d2], ["alpha", "beta"])
+            self.assertEqual(d2[0]["description"], "v2")
+            # Zero-sleep equal-byte-length in-place SKILL.md edits (both multi-skill and single-skill root)
+            (nested_skills / "alpha" / "SKILL.md").write_text("---\nname: alpha\ndescription: v3\n---\n", encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("nested_pack", agents_root=ag_nested)[0]["description"], "v3")
+            single_root = ag_nested / "skills" / "single_pack"
+            single_root.mkdir(parents=True)
+            (single_root / "SKILL.md").write_text("---\nname: sp\ndescription: s1\n---\n", encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "s1")
+            (single_root / "SKILL.md").write_text("---\nname: sp\ndescription: s2\n---\n", encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "s2")
+            # Backdated-mtime copy2/replace, >8KB UTF-8 (<2500 chars) frontmatter, transient OSError non-poisoning, and skills<->skills_disabled toggle
+            old_ns = _t.time_ns() - 5_000_000_000
+            bak_s1 = base / "bak_s1.md"
+            bak_s2 = base / "bak_s2.md"
+            bak_s1.write_text("---\nname: sp\ndescription: c1\n---\n", encoding="utf-8")
+            bak_s2.write_text("---\nname: sp\ndescription: c2\n---\n", encoding="utf-8")
+            os.utime(bak_s1, ns=(old_ns, old_ns))
+            os.utime(bak_s2, ns=(old_ns, old_ns))
+            shutil.copy2(bak_s1, single_root / "SKILL.md")
+            os.utime(single_root, ns=(old_ns, old_ns))
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "c1")
+            shutil.copy2(bak_s2, single_root / "SKILL.md")
+            os.utime(single_root, ns=(old_ns, old_ns))
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "c2")
+            with mock.patch("builtins.open", side_effect=PermissionError("transient lock")):
+                _ = discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "c2")
+            pad_utf8 = "\U0001f680" * 2100
+            (single_root / "SKILL.md").write_text(f'---\ncomment: "{pad_utf8}"\nname: sp\ndescription: u1\n---\n', encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "u1")
+            (single_root / "SKILL.md").write_text(f'---\ncomment: "{pad_utf8}"\nname: sp\ndescription: u2\n---\n', encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "u2")
+            (ag_nested / "skills_disabled").mkdir(parents=True, exist_ok=True)
+            shutil.move(str(single_root), str(ag_nested / "skills_disabled" / "single_pack"))
+            (ag_nested / "skills_disabled" / "single_pack" / "SKILL.md").write_text("---\nname: sp\ndescription: mv1\n---\n", encoding="utf-8")
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "mv1")
+            (ag_nested / "skills_disabled" / "single_pack" / "SKILL.md").write_text("---\nname: sp\ndescription: mv2\n---\n", encoding="utf-8")
+            shutil.move(str(ag_nested / "skills_disabled" / "single_pack"), str(single_root))
+            self.assertEqual(discover_custom_skill_pack_items("single_pack", agents_root=ag_nested)[0]["description"], "mv2")
+            # Transient scandir OSError on settled _npx / uv cache roots MUST NOT poison caches with ()
+            h_scandir = base / "scandir_err_home"
+            npx_sc = h_scandir / "AppData" / "Local" / "npm-cache" / "_npx"
+            (npx_sc / "hs1" / "node_modules" / "some-mcp-pkg").mkdir(parents=True)
+            uv_sc = h_scandir / "AppData" / "Local" / "uv" / "cache"
+            (uv_sc / "wheels-v5" / "pypi" / "mcp-server-git").mkdir(parents=True)
+            os.utime(npx_sc, ns=(old_ns, old_ns))
+            os.utime(uv_sc, ns=(old_ns, old_ns))
+            _t.sleep(0.12)
+            with mock.patch("app.tokens.os.scandir", side_effect=PermissionError("transient scandir lock")):
+                self.assertFalse(_is_mcp_pkg_cached_on_disk(npx_t, h_scandir, explicit_home=True))
+                self.assertFalse(_is_mcp_pkg_cached_on_disk(uv_t, h_scandir, explicit_home=True))
+            self.assertTrue(_is_mcp_pkg_cached_on_disk(npx_t, h_scandir, explicit_home=True))
+            self.assertTrue(_is_mcp_pkg_cached_on_disk(uv_t, h_scandir, explicit_home=True))
+
+            # 4. Disabling all subskills in a multi-skill pack MUST NOT trigger infinite auto-heal drift
+            h_zero = base / "zero_home"
+            s_zero = h_zero / ".agents" / "skills" / "pack_all_off" / "skills"
+            for sid in ("s1", "s2"):
+                (s_zero / sid).mkdir(parents=True)
+                (s_zero / sid / "SKILL.md").write_text(f"---\nname: {sid}\n---\n", encoding="utf-8")
+            t_zero = ToolSpec(
+                id="pack_all_off", name="Pack All Off", category="coding_dev", kind="skill_pack",
+                version="v1.0.0", repo_url="", schema_tokens=200, summary="", details="", when_to_use="",
+                in_workspace=True, installed=True, enabled=True,
+                clients={"AGY": True, "CDX": True, "CLD": False, "CUR": False},
+                disabled_subskills=["s1", "s2"],
+            )
+            sync_custom_skill_tools_on_disk(
+                [t_zero], runtime_active=True,
+                agents_root=h_zero / ".agents",
+                agy_skills_root=h_zero / ".gemini" / "config" / "skills",
+            )
+            with mock.patch("pathlib.Path.home", return_value=h_zero):
+                h_res = probe_tool_health(t_zero, 0, {}, {}, runtime_active=True)
+                self.assertTrue(h_res[0])
+                self.assertEqual(h_res[1], "ok")
+                plans = detect_background_heal_plans([t_zero], {}, [(t_zero.id, *h_res)], runtime_running=True, home_dir=h_zero)
+                self.assertEqual(plans, [])
+
+            # 5. Vault rapid passphrase -> lock -> unlock -> set_secret coherence + home_dir-isolated OAuth hint
+            vault = WindowsDpapiVault(base / "rapid_vault.dpapi.json")
+            vault.set_secret("RAPID_KEY", "val-initial-123456")
+            self.assertTrue(vault.set_passphrase("MasterPass#2026!"))
+            vault.lock()
+            self.assertTrue(vault.is_locked())
+            self.assertEqual(vault.get_secret("RAPID_KEY"), "")
+            self.assertTrue(vault.unlock("MasterPass#2026!"))
+            self.assertEqual(vault.get_secret("RAPID_KEY"), "val-initial-123456")
+            vault.set_secret("RAPID_KEY", "val-updated-654321")
+            self.assertEqual(vault.get_secret("RAPID_KEY"), "val-updated-654321")
+            self.assertEqual(vault.all_unlocked_values(), ["val-updated-654321"])
+            # Dual-instance + external in-place equal-size vault write coherence in same NTFS tick
+            v_shared = base / "shared_vault.dpapi.json"
+            v_writer = WindowsDpapiVault(v_shared)
+            v_reader = WindowsDpapiVault(v_shared)
+            v_writer.set_secret("SHARED_K", "same-len-11111")
+            snap_1 = v_shared.read_text(encoding="utf-8")
+            self.assertEqual(v_reader.get_secret("SHARED_K"), "same-len-11111")
+            v_writer.set_secret("SHARED_K", "same-len-22222")
+            snap_2 = v_shared.read_text(encoding="utf-8")
+            self.assertEqual(v_reader.get_secret("SHARED_K"), "same-len-22222")
+            self.assertEqual(v_reader.all_unlocked_values(), ["same-len-22222"])
+            v_shared.write_text(snap_1, encoding="utf-8")
+            self.assertEqual(v_writer.get_secret("SHARED_K"), "same-len-11111")
+            v_shared.write_text(snap_2, encoding="utf-8")
+            self.assertEqual(v_writer.get_secret("SHARED_K"), "same-len-22222")
+            # Backdated-mtime shutil.copy2 vault backup restore + bridge hash copy2 tamper coherence (same-tick & post-settle)
+            from app.mcp_bridge import _hash_file_sha256_cached
+
+            vb_a = base / "vb_a.json"
+            vb_b = base / "vb_b.json"
+            vb_a.write_text(snap_1, encoding="utf-8")
+            vb_b.write_text(snap_2, encoding="utf-8")
+            os.utime(vb_a, ns=(old_ns, old_ns))
+            os.utime(vb_b, ns=(old_ns, old_ns))
+            shutil.copy2(vb_a, v_shared)
+            self.assertEqual(v_reader.get_secret("SHARED_K"), "same-len-11111")
+            _t.sleep(0.12)
+            self.assertEqual(v_reader.get_secret("SHARED_K"), "same-len-11111")
+            shutil.copy2(vb_b, v_shared)
+            self.assertEqual(v_reader.get_secret("SHARED_K"), "same-len-22222")
+
+            br_good = base / "br_good.exe"
+            br_bad = base / "br_bad.exe"
+            br_dst = base / "br_dst.exe"
+            br_good.write_bytes(b"MZ_BRIDGE_AUTH_0001")
+            br_bad.write_bytes(b"MZ_BRIDGE_TAMP_0001")
+            os.utime(br_good, ns=(old_ns, old_ns))
+            os.utime(br_bad, ns=(old_ns, old_ns))
+            shutil.copy2(br_good, br_dst)
+            h_good = _hash_file_sha256_cached(br_dst)
+            shutil.copy2(br_bad, br_dst)
+            h_bad = _hash_file_sha256_cached(br_dst)
+            self.assertNotEqual(h_good, h_bad)
+            _t.sleep(0.12)
+            self.assertEqual(_hash_file_sha256_cached(br_dst), h_bad)
+            shutil.copy2(br_good, br_dst)
+            self.assertEqual(_hash_file_sha256_cached(br_dst), h_good)
+
+            invalidate_cli_oauth_cache()
+            empty_home = base / "empty_oauth_home"
+            empty_home.mkdir()
+            with (
+                mock.patch("app.oauth._find_cli_bin", return_value=r"C:\fake\gh.exe"),
+                mock.patch("app.oauth._run_cli_oauth_cmd", return_value=subprocess.CompletedProcess(["gh"], 1, "", "")),
+            ):
+                self.assertFalse(check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=True))
+            # Sync & async OAuth probes in-flight across invalidate_cli_oauth_cache MUST NOT poison cache or block re-probe
+            invalidate_cli_oauth_cache()
+            ev_s1 = threading.Event()
+            ev_go1 = threading.Event()
+            oauth_calls = [0]
+
+            def _staged_oauth_cli(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+                oauth_calls[0] += 1
+                if oauth_calls[0] == 1:
+                    ev_s1.set()
+                    ev_go1.wait(2.0)
+                    return subprocess.CompletedProcess(["gh"], 1, "", "")
+                return subprocess.CompletedProcess(["gh"], 0, "ok", "")
+
+            with (
+                mock.patch("app.oauth._find_cli_bin", return_value=r"C:\fake\gh.exe"),
+                mock.patch("app.oauth._run_cli_oauth_cmd", side_effect=_staged_oauth_cli),
+            ):
+                th_sync = threading.Thread(
+                    target=lambda: check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=False)
+                )
+                th_sync.start()
+                ev_s1.wait(1.0)
+                invalidate_cli_oauth_cache("github_mcp")
+                ev_go1.set()
+                th_sync.join(2.0)
+                self.assertTrue(check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=False))
+
+                invalidate_cli_oauth_cache()
+                ev_s1.clear()
+                ev_go1.clear()
+                oauth_calls[0] = 0
+                check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=True)
+                ev_s1.wait(1.0)
+                invalidate_cli_oauth_cache("github_mcp")
+                check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=True)
+                ev_go1.set()
+                _t.sleep(0.15)
+                self.assertTrue(check_cli_oauth_ready("github_mcp", home_dir=empty_home, ui_nonblocking=True))
+            invalidate_cli_oauth_cache()
+
+            # 6. Lazy Tab 0 -> theme/lang switch detaches layout items immediately & TrellisInstallerDialog btn_browse is localized
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(data_dir=base / "ui_data", sync_live_environment=False)
+            try:
+                win.tabs.setCurrentIndex(1)
+                self.assertGreater(win.plugins_lay.count(), 0)
+                win.tabs.setCurrentIndex(0)
+                win.set_theme("light")
+                self.assertEqual(win.plugins_lay.count(), 0)
+                self.assertEqual(len(win._plugin_card_cache), 0)
+                win.set_language("tr")
+                self.assertEqual(win.plugins_lay.count(), 0)
+                win.tabs.setCurrentIndex(1)
+                self.assertEqual(len(win._plugin_card_cache), len(win.tools))
+
+                tr_tool = next(t for t in win.tools if t.id == "trellis")
+                with mock.patch("app.ui.dialogs.trellis_install.detect_gpu_hardware") as m_gpu:
+                    m_gpu.return_value = GpuHardwareInfo("nvidia", "RTX 4070", 12288, "8.9", "cuda", "q8")
+                    tdlg = TrellisInstallerDialog(win, tr_tool)
+                    try:
+                        self.assertEqual(tdlg.btn_browse.text(), tr("tr", "btn_browse"))
+                        self.assertNotEqual(tdlg.btn_browse.text(), "btn_browse")
+                    finally:
+                        tdlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
 
 
 if __name__ == "__main__":

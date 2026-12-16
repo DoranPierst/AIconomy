@@ -123,23 +123,6 @@ def parse_semver(ver_str: str) -> tuple[Any, ...]:
     return (*core_parts, 0, tuple(pre_tokens))
 
 
-def parse_github_owner_repo(repo_input: str, lang: str = "en") -> tuple[str, str]:
-    s = repo_input.strip().removesuffix(".git").strip("/")
-    m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", s)
-    if m:
-        return m.group(1), m.group(2)
-    if "/" in s and " " not in s and not s.startswith("http"):
-        parts = s.split("/")
-        if len(parts) == 2 and parts[0] and parts[1]:
-            return parts[0], parts[1]
-    msg = (
-        "Geçerli bir GitHub repo adresi girin (örn: https://github.com/DoranPierst/AIconomy)."
-        if lang == "tr"
-        else "Enter a valid GitHub repository URL (e.g. https://github.com/DoranPierst/AIconomy)."
-    )
-    raise ValueError(msg)
-
-
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         return None
@@ -451,22 +434,6 @@ def check_for_app_updates(repo_input: str = "", github_token: str = "", lang: st
     )
 
 
-def verify_file_sha256(file_path: pathlib.Path, expected_sha256: str) -> tuple[bool, str]:
-    """Compute SHA-256 of ``file_path`` and verify exact match against ``expected_sha256``."""
-    norm_exp = _normalize_sha256_digest(expected_sha256)
-    if not norm_exp:
-        return False, ""
-    h = hashlib.sha256()
-    with open(file_path, "rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    actual = h.hexdigest().lower()
-    return actual == norm_exp, actual
-
-
 def check_directory_writable(target_dir: pathlib.Path) -> tuple[bool, str]:
     """Verify write/rename permissions in ``target_dir`` before downloading an update binary."""
     probe = target_dir / f".aiconomy_write_check_{os.getpid()}.tmp"
@@ -766,20 +733,22 @@ def apply_self_update(
     git_dir = src_root if (src_root / ".git").is_dir() else (src_root.parent if (src_root.parent / ".git").is_dir() else None)
     if git_dir is not None:
         try:
-            from .security import build_isolated_child_env, resolve_executable_no_cwd
+            from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 
             git_exe = resolve_executable_no_cwd("git") or "git"
             cmd = [git_exe, "-C", str(git_dir), "pull", "--ff-only"]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45,
-                env=build_isolated_child_env({}),
-                creationflags=NO_WINDOW,
-            )
+            with without_pyinstaller_dll_dir():
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                    env=build_isolated_child_env({}),
+                    creationflags=NO_WINDOW,
+                    close_fds=True,
+                )
             if proc.returncode != 0:
                 raw = f"Command: {' '.join(cmd)}\nExit code: {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
                 err_txt = proc.stderr.strip() or proc.stdout.strip()

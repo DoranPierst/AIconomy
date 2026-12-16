@@ -113,7 +113,7 @@ class PluginsTabMixin:
         self.btn_plugins_update_all = QPushButton(tr(self.lang, "plug_upd_avail", n=0))
         self.btn_plugins_update_all.setObjectName("successBtn")
         self.btn_plugins_update_all.setEnabled(False)
-        self.btn_plugins_update_all.clicked.connect(self._handle_start_available_updates)
+        self.btn_plugins_update_all.clicked.connect(self.update_ctrl.handle_start_available_updates)
         b_lay.addWidget(self.btn_plugins_update_all)
 
         self.btn_add_github = QPushButton(tr(self.lang, "plug_add_github"))
@@ -139,8 +139,15 @@ class PluginsTabMixin:
         self.plugins_scroll.setWidget(self.plugins_host)
         lay.addWidget(self.plugins_scroll, stretch=1)
 
+        self._plugin_card_cache: dict[str, tuple[tuple[Any, ...], QFrame]] = {}
+        self._plugins_cards_dirty: bool = True
         self._rebuild_plugin_filter_combos()
         self.tabs.addTab(tab, tr(self.lang, "tab_plugins_cnt", n=len(self.tools)))
+        self.tabs.currentChanged.connect(self._on_main_tab_changed_for_plugins)
+
+    def _on_main_tab_changed_for_plugins(self, idx: int) -> None:
+        if idx == 1 and getattr(self, "_plugins_cards_dirty", True):
+            self._refresh_plugins_tab(force_cards=True)
 
     def _rebuild_plugin_filter_combos(self) -> None:
         if not hasattr(self, "plug_cat_cmb"):
@@ -295,7 +302,7 @@ class PluginsTabMixin:
                 self._rebuild_plugin_filter_combos()
                 self._update_tab_titles()
                 self._refresh_plugins_tab()
-                self._run_library_install([new_tool], enable_after=False)
+                self.update_ctrl.run_library_install([new_tool], enable_after=False)
                 self.set_status(tr(self.lang, "msg_repo_added", name=new_tool.name))
                 return
             self.tools.append(new_tool)
@@ -571,7 +578,9 @@ class PluginsTabMixin:
                     un_btn.setEnabled(not is_uninst and not self.updating_busy)
                     un_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                     un_btn.setToolTip(tr(self.lang, "plug_btn_uninstall_pc_tip"))
-                    un_btn.clicked.connect(lambda _=False, tool_obj=t: self.prompt_uninstall_library_tool(tool_obj))
+                    un_btn.clicked.connect(
+                        lambda _=False, tool_obj=t: self.update_ctrl.prompt_uninstall_library_tool(tool_obj)
+                    )
                     row.addWidget(un_btn)
         else:
             ws_lbl = QLabel(tr(self.lang, "plug_badge_in_ws"))
@@ -591,7 +600,7 @@ class PluginsTabMixin:
                 upd_one.setEnabled(not is_uninst and not is_upd and not self.updating_busy)
                 upd_one.setCursor(Qt.CursorShape.PointingHandCursor)
                 upd_one.clicked.connect(
-                    lambda _=False, tool_obj=t: self._run_batch_update([tool_obj], install_if_missing=True)
+                    lambda _=False, tool_obj=t: self.update_ctrl.run_batch_update([tool_obj], install_if_missing=True)
                 )
                 row.addWidget(upd_one)
 
@@ -600,7 +609,9 @@ class PluginsTabMixin:
             rem_btn.setEnabled(not is_uninst and not is_upd)
             rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rem_btn.setToolTip(tr(self.lang, "plug_btn_remove_ws_tip"))
-            rem_btn.clicked.connect(lambda _=False, tool_obj=t: self.prompt_remove_or_uninstall_tool(tool_obj))
+            rem_btn.clicked.connect(
+                lambda _=False, tool_obj=t: self.update_ctrl.prompt_remove_or_uninstall_tool(tool_obj)
+            )
             row.addWidget(rem_btn)
 
         return card
@@ -621,20 +632,27 @@ class PluginsTabMixin:
             old_w.hide()
             old_w.deleteLater()
         cache.clear()
+        self._plugins_cards_dirty = True
 
-    def _refresh_plugins_tab(self) -> None:
+    def _refresh_plugins_tab(self, *_args: Any, lazy: bool = False, force_cards: bool = False) -> None:
         if not hasattr(self, "plugins_lay"):
+            return
+        should_build = bool(force_cards or not lazy or (hasattr(self, "tabs") and self.tabs.currentIndex() == 1))
+        if not should_build:
+            self._plugins_cards_dirty = True
+            self._refresh_plugins_tab_inner(build_cards=False)
             return
         host_w = getattr(self, "plugins_host", None)
         if host_w is not None:
             host_w.setUpdatesEnabled(False)
         try:
-            self._refresh_plugins_tab_inner()
+            self._plugins_cards_dirty = False
+            self._refresh_plugins_tab_inner(build_cards=True)
         finally:
             if host_w is not None:
                 host_w.setUpdatesEnabled(True)
 
-    def _refresh_plugins_tab_inner(self) -> None:
+    def _refresh_plugins_tab_inner(self, *, build_cards: bool = True) -> None:
 
         # Keep multi-select status checkbox counts fresh without re-triggering signal recursion
         ws_cnt, _hidden_cnt, lib_cnt = self._update_plugin_status_menu_labels()
@@ -649,19 +667,15 @@ class PluginsTabMixin:
         tag_f = str(self.plug_tag_cmb.currentData() or "ALL")
         self.plug_tag_cmb.setStyleSheet(active_tag_combo_qss(tag_f, is_light=is_light))
 
-        cache: dict[str, tuple[tuple[Any, ...], QFrame]] = getattr(self, "_plugin_card_cache", None) or {}
-        self._plugin_card_cache = cache
-        cached_widgets = {w for _sig, w in cache.values()}
-
-        while self.plugins_lay.count():
-            item = self.plugins_lay.takeAt(0)
-            w = item.widget()
-            if w is not None and w not in cached_widgets:
-                w.hide()
-                w.deleteLater()
+        cache: dict[str, tuple[tuple[Any, ...], QFrame]] = getattr(self, "_plugin_card_cache", None)
+        if cache is None:
+            cache = {}
+            self._plugin_card_cache = cache
 
         cur_lang_theme = (self.lang, is_light)
         if getattr(self, "_plugin_cache_lang_theme", None) != cur_lang_theme:
+            while self.plugins_lay.count():
+                self.plugins_lay.takeAt(0)
             for _sig, old_w in list(cache.values()):
                 old_w.hide()
                 old_w.deleteLater()
@@ -671,13 +685,9 @@ class PluginsTabMixin:
         valid_ids = {t.id for t in self.tools}
         for stale_id in [tid for tid in cache if tid not in valid_ids]:
             _sig, stale_w = cache.pop(stale_id)
+            self.plugins_lay.removeWidget(stale_w)
             stale_w.hide()
             stale_w.deleteLater()
-
-        filtered_ids = {t.id for t in filtered}
-        for tid, (_sig, cw) in cache.items():
-            if tid not in filtered_ids:
-                cw.hide()
 
         if not self.checking_plugins_busy:
             base_txt = tr(
@@ -695,6 +705,23 @@ class PluginsTabMixin:
             else:
                 self.plugins_banner_lbl.setText(base_txt)
                 self.plugins_banner_lbl.setStyleSheet(f"color: {muted_col}; font-weight: 600;")
+
+        if not build_cards:
+            return
+
+        cached_widgets = {w for _sig, w in cache.values()}
+
+        while self.plugins_lay.count():
+            item = self.plugins_lay.takeAt(0)
+            w = item.widget()
+            if w is not None and w not in cached_widgets:
+                w.hide()
+                w.deleteLater()
+
+        filtered_ids = {t.id for t in filtered}
+        for tid, (_sig, cw) in cache.items():
+            if tid not in filtered_ids:
+                cw.hide()
 
         cat_pill_style = (
             "background-color: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"

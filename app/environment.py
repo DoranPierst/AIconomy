@@ -19,7 +19,7 @@ import webbrowser
 import zipfile
 from typing import Any
 
-from .security import build_isolated_child_env, resolve_executable_no_cwd
+from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 from .updater import _SafeCrossOriginRedirectHandler, get_current_app_version
 
 if os.name == "nt":
@@ -100,7 +100,7 @@ class UnityReadiness:
     server_installed: bool
     server_exe: str
     auto_start_enabled: bool
-    discovered_projects: tuple[str, ...]
+    discovered_projects: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,7 +110,7 @@ class BlenderReadiness:
     version_hint: str
     addon_installed: bool
     addon_paths: tuple[str, ...]
-    uvx_ready: bool
+    uvx_ready: bool = False
     addon_version: str = ""
     addon_protocol: int = 0
     expected_protocol: int = 0
@@ -128,10 +128,6 @@ class EnvironmentSnapshot:
     @property
     def installed_client_codes(self) -> set[str]:
         return {c.code for c in self.clients if c.state in ("ready", "installed_unopened")}
-
-    @property
-    def ready_client_codes(self) -> set[str]:
-        return {c.code for c in self.clients if c.state == "ready"}
 
     @property
     def unopened_client_codes(self) -> set[str]:
@@ -443,16 +439,18 @@ def _quick_cmd_version(exe: str, args: list[str]) -> str:
     if not exe or not os.path.isfile(exe):
         return ""
     try:
-        proc = subprocess.run(
-            [exe, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3.5,
-            creationflags=NO_WINDOW,
-            env=build_isolated_child_env({}),
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.run(
+                [exe, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.5,
+                creationflags=NO_WINDOW,
+                env=build_isolated_child_env({}),
+                close_fds=True,
+            )
         out = (proc.stdout or proc.stderr or "").strip()
         if not out:
             return ""
@@ -616,16 +614,18 @@ def install_winget_package(
         "--disable-interactivity",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-            creationflags=NO_WINDOW,
-            env=build_isolated_child_env({}),
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                creationflags=NO_WINDOW,
+                env=build_isolated_child_env({}),
+                close_fds=True,
+            )
     except subprocess.TimeoutExpired:
         return False, (
             f"{display_name} kurulumu zaman aşımına uğradı."
@@ -845,7 +845,7 @@ def initialize_ai_client_config(
 
 def launch_ai_client_app(code: str, lang: str = "en") -> tuple[bool, str]:
     """Launch an installed GUI AI coding client (Antigravity / Cursor)."""
-    from .host_apps import clean_desktop_launch_env
+    from .host_apps import clean_desktop_launch_env, without_pyinstaller_dll_dir
 
     is_tr = lang == "tr"
     clients = {c.code: c for c in inspect_ai_clients()}
@@ -857,7 +857,8 @@ def launch_ai_client_app(code: str, lang: str = "en") -> tuple[bool, str]:
             else f"{code} executable was not found on this machine."
         )
     try:
-        subprocess.Popen([c.exe_path], env=clean_desktop_launch_env())
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen([c.exe_path], env=clean_desktop_launch_env(), close_fds=True)
         return True, (
             f"{c.name} başlatıldı." if is_tr else f"Launched {c.name}."
         )
@@ -872,9 +873,12 @@ def launch_ai_client_app(code: str, lang: str = "en") -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _natural_ver_key(val: str) -> tuple[Any, ...]:
+def natural_version_key(val: Any) -> tuple[Any, ...]:
     parts = re.split(r"(\d+)", str(val))
     return tuple(int(p) if p.isdigit() else p.lower() for p in parts)
+
+
+_natural_ver_key = natural_version_key
 
 
 def find_unity_hub_exe() -> pathlib.Path | None:
@@ -1093,16 +1097,18 @@ def install_unity_mcp_server(lang: str = "en", port: int = 8080) -> tuple[bool, 
         return False, ("uv bulunamadı." if is_tr else "uv executable not found.")
 
     try:
-        proc = subprocess.run(
-            [uv_exe, "tool", "install", "--python", "3.12", "--upgrade", "mcpforunityserver"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            creationflags=NO_WINDOW,
-            env=build_isolated_child_env({}),
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.run(
+                [uv_exe, "tool", "install", "--python", "3.12", "--upgrade", "mcpforunityserver"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                creationflags=NO_WINDOW,
+                env=build_isolated_child_env({}),
+                close_fds=True,
+            )
     except Exception as exc:
         return False, (f"Unity MCP sunucu kurulum hatası: {exc}" if is_tr else f"Unity MCP server install error: {exc}")
 
@@ -1191,32 +1197,6 @@ def find_blender_installations() -> list[pathlib.Path]:
 
     found.sort(key=lambda p: _natural_ver_key(p.parent.name), reverse=True)
     return found
-
-
-def inspect_unity_mcp_package_version(project_path: pathlib.Path | str) -> str:
-    """Read the installed `com.coplaydev.unity-mcp` UPM package version from a Unity project, if present."""
-    if not project_path:
-        return ""
-    proj = pathlib.Path(project_path)
-    candidates: list[pathlib.Path] = [proj / "Packages" / UNITY_MCP_UPM_KEY / "package.json"]
-    pkg_cache = proj / "Library" / "PackageCache"
-    if pkg_cache.is_dir():
-        try:
-            for item in pkg_cache.iterdir():
-                if item.is_dir() and item.name.startswith(f"{UNITY_MCP_UPM_KEY}@"):
-                    candidates.append(item / "package.json")
-        except OSError:
-            pass
-    for cand in candidates:
-        if cand.is_file():
-            try:
-                data = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
-                ver = str(data.get("version") or "").strip().lstrip("vV")
-                if ver:
-                    return ver
-            except Exception:
-                continue
-    return ""
 
 
 def inspect_blender_mcp_addon(*, appdata_dir: pathlib.Path | None = None) -> tuple[bool, list[pathlib.Path]]:
@@ -1349,16 +1329,18 @@ def install_and_enable_blender_addon(
 
     eff_spec = (package_spec or "").strip() or "mcp-for-blender"
     try:
-        proc = subprocess.run(
-            [uvx_exe, "--refresh", eff_spec, "install-addon"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            creationflags=NO_WINDOW,
-            env=build_isolated_child_env({}),
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.run(
+                [uvx_exe, "--refresh", eff_spec, "install-addon"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=NO_WINDOW,
+                env=build_isolated_child_env({}),
+                close_fds=True,
+            )
     except Exception as exc:
         return False, (
             f"Blender eklentisi kurulamadı: {exc}" if is_tr else f"Could not install Blender addon: {exc}"
@@ -1381,16 +1363,18 @@ def install_and_enable_blender_addon(
     )
     enabled_ok = False
     try:
-        en_proc = subprocess.run(
-            [str(b_exe), "--background", "--python-expr", enable_expr],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=45,
-            creationflags=NO_WINDOW,
-            env=clean_desktop_launch_env(),
-        )
+        with without_pyinstaller_dll_dir():
+            en_proc = subprocess.run(
+                [str(b_exe), "--background", "--python-expr", enable_expr],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                creationflags=NO_WINDOW,
+                env=clean_desktop_launch_env(),
+                close_fds=True,
+            )
         enabled_ok = en_proc.returncode == 0 and "AICONOMY_BLENDER_ADDON_ENABLED" in (en_proc.stdout or "")
     except Exception:
         enabled_ok = False

@@ -54,7 +54,7 @@ class UpdateController:
 
         ws_tools = [t for t in win.tools if getattr(t, "in_workspace", True)]
         if not ws_tools:
-            win._refresh_plugins_tab()
+            win._refresh_plugins_tab(lazy=True)
             return
 
         if not manual:
@@ -73,7 +73,7 @@ class UpdateController:
                             t.release_notes_url = notes
                 win._update_tab_titles()
                 win._refresh_table()
-                win._refresh_plugins_tab()
+                win._refresh_plugins_tab(lazy=True)
                 return
 
         win.checking_plugins_busy = True
@@ -141,7 +141,7 @@ class UpdateController:
 
         win._update_tab_titles()
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
 
     def handle_start_available_updates(self) -> None:
         win = self._win
@@ -162,7 +162,7 @@ class UpdateController:
         win._updated_tool_ids = set()
         win.btn_plugins_check.setEnabled(False)
         win.btn_plugins_update_all.setEnabled(False)
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
 
         total = len(target_tools)
         win.update_prog.setMaximum(total)
@@ -250,7 +250,7 @@ class UpdateController:
         if updated_ids and getattr(win, "sync_live_environment", True):
             updated_objs = [t for t in win.tools if t.id in updated_ids]
             need_restart = any(t.id in ("serena", "unity_mcp") and t.enabled for t in updated_objs)
-            win._sync_live_environment_async(target_tools=updated_objs, restart_running=need_restart)
+            win.runtime_ctrl.sync_live_environment_async(target_tools=updated_objs, restart_running=need_restart)
 
     # --- LIBRARY INSTALL / UNINSTALL / WORKSPACE ORCHESTRATION ---
     def install_and_add_tool(self, tool: ToolSpec) -> None:
@@ -327,11 +327,11 @@ class UpdateController:
         win._rebuild_tag_filter_combo()
         win._rebuild_plugin_filter_combos()
         win._update_tab_titles()
-        win._update_setup_button_label()
+        win.host_ctrl.update_setup_button_label()
         win._apply_runtime_button_visuals()
         win._rebuild_tray_menu()
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         if win._tool_needs_vault_key(tool):
             msg = tr(win.lang, "msg_ws_added_key", name=tool.name, key=tool.vault_key_name)
         else:
@@ -351,23 +351,23 @@ class UpdateController:
         tool.health_state = "off"
         tool.last_ping = tr(win.lang, "st_disabled")
         if win._runtime_state == "running" and not any(t.enabled for t in win.workspace_tools()):
-            win._set_runtime_ui_state("stopped")
+            win.runtime_ctrl.set_runtime_ui_state("stopped")
         win._save_state()
         win._rebuild_kind_filter_combo()
         win._rebuild_tag_filter_combo()
         win._rebuild_plugin_filter_combos()
         win._update_tab_titles()
-        win._update_setup_button_label()
+        win.host_ctrl.update_setup_button_label()
         win._apply_runtime_button_visuals()
         win._rebuild_tray_menu()
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         win._update_vram_visibility()
         msg = tr(win.lang, "msg_ws_removed", name=tool.name)
         win.logs.add("INFO", tool.name, msg)
         if was_enabled:
             win._set_config_status(msg)
-            win._sync_live_environment_async(target_tools=[tool])
+            win.runtime_ctrl.sync_live_environment_async(target_tools=[tool])
         else:
             win.set_status(msg)
         win._refresh_logs_tab()
@@ -429,9 +429,9 @@ class UpdateController:
         tool.enabled = False
         win._uninstalling_tool_ids.add(tool.id)
         win.set_status(tr(win.lang, "msg_tool_uninstalling", name=tool.name))
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         if was_enabled:
-            win._sync_live_environment_async(target_tools=[tool])
+            win.runtime_ctrl.sync_live_environment_async(target_tools=[tool])
 
         snap = copy.deepcopy(tool)
         lang_snap = win.lang
@@ -453,17 +453,17 @@ class UpdateController:
         tool_obj.health_state = "off"
         tool_obj.last_ping = tr(win.lang, "st_disabled")
         if win._runtime_state == "running" and not any(t.enabled for t in win.workspace_tools()):
-            win._set_runtime_ui_state("stopped")
+            win.runtime_ctrl.set_runtime_ui_state("stopped")
         win._save_state()
         win._rebuild_kind_filter_combo()
         win._rebuild_tag_filter_combo()
         win._rebuild_plugin_filter_combos()
         win._update_tab_titles()
-        win._update_setup_button_label()
+        win.host_ctrl.update_setup_button_label()
         win._apply_runtime_button_visuals()
         win._rebuild_tray_menu()
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         win._update_vram_visibility()
 
     def on_lib_uninstall_done(self, tool_id: str, ok: bool, msg: str, raw_log: str) -> None:
@@ -480,7 +480,7 @@ class UpdateController:
             err_msg = tr(win.lang, "msg_tool_uninstall_err", name=t_name, msg=msg)
             win.logs.add("ERR", t_name, err_msg, raw_log or msg)
             win.set_status(err_msg)
-            win._refresh_plugins_tab()
+            win._refresh_plugins_tab(lazy=True)
             if win.isVisible() and tool_obj is not None:
                 box = QMessageBox(win)
                 box.setIcon(QMessageBox.Icon.Warning)
@@ -511,7 +511,7 @@ class UpdateController:
                         t.clients["AGY"] = True
             win._save_state()
             win._refresh_table()
-            win._refresh_plugins_tab()
+            win._refresh_plugins_tab(lazy=True)
             return
 
         if win.updating_busy:
@@ -530,7 +530,7 @@ class UpdateController:
         win.update_prog.setFormat(tr(win.lang, "plug_prog_dl_init", tot=total))
         win.update_prog.show()
         win.set_status(tr(win.lang, "msg_lib_installing", n=total))
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
 
         wanted_skills = set(win.active_skills)
         items = copy.deepcopy(target_tools)
@@ -605,9 +605,9 @@ class UpdateController:
                 else:
                     tool_obj.health_state = "ok"
                     tool_obj.last_ping = tr(win.lang, "st_ready")
-                win._sync_live_environment_async(target_tools=[tool_obj])
+                win.runtime_ctrl.sync_live_environment_async(target_tools=[tool_obj])
             elif tool_obj.id in ("caveman", "blender_skills") or tool_obj.kind in ("skill_pack", "rule"):
-                win._sync_live_environment_async(target_tools=[tool_obj])
+                win.runtime_ctrl.sync_live_environment_async(target_tools=[tool_obj])
             win.logs.add(
                 "INFO",
                 t_name,
@@ -654,7 +654,7 @@ class UpdateController:
             fn = lambda: install_winget_package(WINGET_IDS["node"], "Node.js", "https://nodejs.org/en/download", lang=lang_snap)
         else:
             fn = lambda: install_winget_package(WINGET_IDS["git"], "Git", "https://git-scm.com/download/win", lang=lang_snap)
-        win._run_inline_setup_action(
+        win.host_ctrl.run_inline_setup_action(
             f"install_{rt_id}_retry",
             tr(win.lang, "setup_installing", name=rt_lbl),
             fn,
@@ -686,9 +686,9 @@ class UpdateController:
         win._apply_runtime_button_visuals()
         win._rebuild_tray_menu()
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         win._refresh_logs_tab()
-        win._refresh_host_dep_banner()
+        win.host_ctrl.refresh_host_dep_banner()
         win._update_vram_visibility()
         win.run_health_scan()
 
@@ -753,7 +753,7 @@ class UpdateController:
             win._rebuild_plugin_filter_combos()
             win._update_tab_titles()
             win._refresh_table()
-            win._refresh_plugins_tab()
+            win._refresh_plugins_tab(lazy=True)
 
     # --- APP SELF-UPDATER (OFFICIAL REPO + SHA-256 + ATOMIC EXE SWAP) ---
     def apply_app_update_visual_state(self, res: UpdateCheckResult) -> None:

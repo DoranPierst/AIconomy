@@ -74,7 +74,6 @@ class TrellisInstallerDialog(QDialog):
         self.result_dest_dir: str = ""
         self.result_version: str = ""
         self.result_tier: str = ""
-        self.result_backend: str = ""
 
         self.setWindowTitle(tr(self.lang, "trellis_inst_title"))
         self.setMinimumSize(680, 590)
@@ -404,7 +403,6 @@ class TrellisInstallerDialog(QDialog):
         self.result_dest_dir = folder
         self.result_version = str(meta.get("version") or self.tool.version)
         self.result_tier = str(meta.get("tier") or "")
-        self.result_backend = str(meta.get("backend") or "")
         self.accept()
 
     def _set_controls_enabled(self, enabled: bool) -> None:
@@ -485,7 +483,6 @@ class TrellisInstallerDialog(QDialog):
             self.result_dest_dir = self.dest_inp.text().strip()
             self.result_version = ver_tag
             self.result_tier = self.selected_tier_id()
-            self.result_backend = self.selected_backend_id()
             QMessageBox.information(self, tr(self.lang, "trellis_inst_title"), msg)
             self.accept()
             return

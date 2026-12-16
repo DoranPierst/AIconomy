@@ -179,12 +179,12 @@ class ProfilesMixin:
         self.logs.add("INFO", tr(self.lang, "log_src_profile"), msg)
         self._set_config_status(msg)
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._refresh_logs_tab()
-        self._sync_live_environment_async(target_tools=list(self.tools))
+        self.runtime_ctrl.sync_live_environment_async(target_tools=list(self.tools))
         if need_download:
             self.tabs.setCurrentIndex(1)
-            self._run_library_install(need_download, enable_after=True)
+            self.update_ctrl.run_library_install(need_download, enable_after=True)
 
     def _save_custom_preset(self) -> bool:
         cur_active = str(self.meta.get("active_profile", "") or "")
@@ -337,12 +337,12 @@ class ProfilesMixin:
             if t.id in ("serena", "unity_mcp")
         )
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._refresh_logs_tab()
-        self._sync_live_environment_async(target_tools=list(self.tools), restart_running=need_srv_restart)
+        self.runtime_ctrl.sync_live_environment_async(target_tools=list(self.tools), restart_running=need_srv_restart)
         if need_download:
             self.tabs.setCurrentIndex(1)
-            self._run_library_install(need_download, enable_after=True)
+            self.update_ctrl.run_library_install(need_download, enable_after=True)
 
     def open_profile_wizard(self) -> None:
         dlg = ProfileWizardDialog(self)
@@ -446,9 +446,9 @@ class ProfilesMixin:
         self.logs.add("INFO", tr(self.lang, "log_src_profile"), msg)
         self._set_config_status(msg)
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._refresh_logs_tab()
-        self._sync_live_environment_async(target_tools=list(self.tools))
+        self.runtime_ctrl.sync_live_environment_async(target_tools=list(self.tools))
         if need_download:
             self.tabs.setCurrentIndex(1)
-            self._run_library_install(need_download, enable_after=True)
+            self.update_ctrl.run_library_install(need_download, enable_after=True)

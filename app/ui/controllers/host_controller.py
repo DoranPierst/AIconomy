@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pathlib
-import subprocess
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -26,10 +25,10 @@ from ...environment import (
     required_runtimes_for_tools,
 )
 from ...host_apps import (
-    clean_desktop_launch_env,
     get_missing_host_dependencies,
     is_unity_project_dir,
     launch_host_app_for_tool,
+    open_unity_hub,
 )
 from ...i18n import tr
 from ...mcp_config import unique_project_key
@@ -70,7 +69,7 @@ class HostController:
             tool.live_location_detail = resolve_disk_location(tool, win.projects_map, win._latest_live_map, lang=win.lang)
             win._save_state()
             win._refresh_table()
-            win._refresh_plugins_tab()
+            win._refresh_plugins_tab(lazy=True)
         self.update_vram_visibility()
         return True
 
@@ -166,12 +165,12 @@ class HostController:
         win._refresh_logs_tab()
         self.run_env_readiness_scan()
         if ok and win.sync_live_environment:
-            win._sync_live_environment_async(target_tools=list(win.workspace_tools()))
+            win.runtime_ctrl.sync_live_environment_async(target_tools=list(win.workspace_tools()))
             QTimer.singleShot(1200, win, win.run_health_scan)
             if retry_tid:
                 retry_tool = next((t for t in win.tools if t.id == retry_tid), None)
                 if retry_tool is not None:
-                    QTimer.singleShot(400, win, lambda t=retry_tool: win._run_library_install([t], enable_after=False))
+                    QTimer.singleShot(400, win, lambda t=retry_tool: win.update_ctrl.run_library_install([t], enable_after=False))
 
     def update_vram_bar(self) -> None:
         win = self._win
@@ -193,16 +192,6 @@ class HostController:
         trellis_on = any(t.id == "trellis" and getattr(t, "in_workspace", True) and t.enabled for t in win.tools)
         trellis_running = bool(win.last_detected_apps.get("trellis_server")) or ("trellis" in win._latest_live_map)
         return bool(trellis_running or (win._has_nvidia_gpu and trellis_on))
-
-    def has_trellis_installed_or_active(self) -> bool:
-        win = self._win
-        if self.should_show_trellis_controls():
-            return True
-        tr_tool = next((t for t in win.tools if t.id == "trellis"), None)
-        if tr_tool is None or not tr_tool.param_value:
-            return False
-        rt_dir = pathlib.Path(tr_tool.param_value) / "runtime"
-        return (rt_dir / "trellis-server.exe").is_file() or (rt_dir / "trellis-cli.exe").is_file()
 
     def update_vram_visibility(self) -> None:
         win = self._win
@@ -237,7 +226,24 @@ class HostController:
 
     def handle_free_vram(self) -> None:
         win = self._win
-        ok, msg = free_trellis_vram(lang=win.lang)
+        if getattr(win, "_vram_free_busy", False):
+            return
+        win._vram_free_busy = True
+        if hasattr(win, "btn_vram_free"):
+            win.btn_vram_free.setEnabled(False)
+        lang_snap = win.lang
+
+        def worker() -> None:
+            ok, msg = free_trellis_vram(lang=lang_snap)
+            safe_emit(win.bridge.vram_free_done, ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_free_vram_done(self, ok: bool, msg: str) -> None:
+        win = self._win
+        win._vram_free_busy = False
+        if hasattr(win, "btn_vram_free"):
+            win.btn_vram_free.setEnabled(True)
         win.logs.add("INFO" if ok else "WARN", "TRELLIS", msg)
         self.update_vram_bar()
         win._refresh_logs_tab()
@@ -422,12 +428,8 @@ class HostController:
             )
             return
         if action == "open_unity_hub":
-            hub_exe = find_unity_hub_exe()
-            if hub_exe is not None:
-                subprocess.Popen([str(hub_exe)], env=clean_desktop_launch_env())
+            if open_unity_hub(find_unity_hub_exe()):
                 win.set_status(tr(win.lang, "setup_hub_launched"))
-            else:
-                open_official_download("unity")
             return
         if action == "install_unity_server":
             um_t = next((t for t in win.tools if t.id == "unity_mcp"), None)

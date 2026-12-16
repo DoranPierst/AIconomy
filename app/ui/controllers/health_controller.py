@@ -11,12 +11,10 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from ...auto_heal import HealPlan, detect_background_heal_plans, execute_background_heal_plan
-from ...catalog import ToolSpec
 from ...duplicate_detector import DuplicateScanReport, scan_duplicate_configs_and_bloat
 from ...i18n import tr
 from ...oauth import supports_oauth
 from ...processes import (
-    enforce_tool_runtime_state,
     find_port_owner,
     kill_zombie_port_process,
     probe_tool_health,
@@ -47,7 +45,7 @@ class HealthController:
         if not win.isVisible():
             win._tray_sleep_ticks += 1
             if win._tray_sleep_ticks % 10 == 0:
-                win._check_idle_http_autostop()
+                win.runtime_ctrl.check_idle_http_autostop()
             if win._tray_sleep_ticks >= 60:
                 win._tray_sleep_ticks = 0
                 self.run_silent_live_watch()
@@ -62,12 +60,12 @@ class HealthController:
 
         if win.seconds_left % 10 == 0:
             ws_ids = {t.id for t in win.workspace_tools()}
-            if "trellis" in ws_ids or win._should_show_trellis_controls():
-                win._update_vram_bar()
-            win._check_idle_http_autostop()
+            if "trellis" in ws_ids or win.host_ctrl.should_show_trellis_controls():
+                win.host_ctrl.update_vram_bar()
+            win.runtime_ctrl.check_idle_http_autostop()
             has_dcc_tools = bool(ws_ids & {"unity_mcp", "unity_pipeline", "blender_mcp", "trellis"})
             if win.meta.get("auto_detect_apps", True) and (has_dcc_tools or win.last_detected_apps.get("trellis_server")):
-                win._check_dcc_auto_switch()
+                win.host_ctrl.check_dcc_auto_switch()
 
     def run_silent_live_watch(self) -> None:
         win = self._win
@@ -219,6 +217,9 @@ class HealthController:
                         )
 
         if win.sync_live_environment:
+            if getattr(win, "_dup_rescan_pending", False):
+                win._dup_rescan_pending = False
+                self.run_duplicate_scan_async(manual=False)
             bg_plans = detect_background_heal_plans(
                 win.tools,
                 win._latest_live_map,
@@ -235,20 +236,20 @@ class HealthController:
                     self.run_log_auto_heal(plan, auto_triggered=True)
 
         win._update_vram_visibility()
-        win._schedule_unity_reconnect_poll_if_needed()
+        win.runtime_ctrl.schedule_unity_reconnect_poll_if_needed()
         has_open_popup = QApplication.activePopupWidget() is not None
         if silent:
             if not has_open_popup:
-                win._refresh_host_dep_banner()
+                win.host_ctrl.refresh_host_dep_banner()
                 if state_changed:
                     win._refresh_table()
             return
 
         if not has_open_popup:
             win._refresh_table()
-            win._refresh_host_dep_banner()
+            win.host_ctrl.refresh_host_dep_banner()
         win._refresh_logs_tab()
-        win._update_vram_bar()
+        win.host_ctrl.update_vram_bar()
         win.set_status(tr(win.lang, "msg_scan_done"))
 
     def run_log_auto_heal(self, plan: HealPlan, auto_triggered: bool = False) -> None:
@@ -311,56 +312,9 @@ class HealthController:
         )
         win.set_status(status_msg)
         win._refresh_table()
-        win._refresh_plugins_tab()
+        win._refresh_plugins_tab(lazy=True)
         win._refresh_logs_tab()
         QTimer.singleShot(1200, win, self.run_health_scan)
-
-    def auto_heal_tool_async(self, tool: ToolSpec) -> None:
-        win = self._win
-        tool_snap = copy.deepcopy(tool)
-        proj_snap = dict(win.projects_map)
-        sk_cnt = len(win.active_skills)
-        lang_snap = win.lang
-        epoch_snap = win._runtime_epoch
-        missing_keys = win._missing_required_vault_keys()
-        locked_keys = win._locked_vault_keys()
-
-        def worker() -> None:
-            with win._sync_lock:
-                if win._runtime_epoch != epoch_snap:
-                    return
-                rt_active = bool(win.runtime_started and win._runtime_state == "running")
-                if not rt_active:
-                    return
-                note = enforce_tool_runtime_state(
-                    tool_snap, proj_snap, allow_stop=False, allow_start=True, lang=lang_snap
-                )
-            if note:
-                win.logs.add("INFO", tool_snap.name, tr(lang_snap, "log_auto_heal", note=note))
-                time.sleep(1.5)
-                if win._runtime_epoch != epoch_snap:
-                    return
-                live_map = scan_live_process_locations(lang=lang_snap)
-                ok, h_state, ping_str, ms, detail, loc_detail = probe_tool_health(
-                    tool_snap,
-                    sk_cnt,
-                    proj_snap,
-                    live_map,
-                    lang=lang_snap,
-                    missing_required_keys=missing_keys,
-                    runtime_active=True,
-                    locked_vault_keys=locked_keys,
-                )
-                if win._runtime_epoch == epoch_snap:
-                    safe_emit(
-                        win.bridge.health_done,
-                        [(tool_snap.id, ok, h_state, ping_str, ms, detail, loc_detail)],
-                        live_map,
-                        True,
-                        epoch_snap,
-                    )
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def handle_kill_zombie_port(self, port: int, parent_widget: QWidget | None = None) -> None:
         win = self._win

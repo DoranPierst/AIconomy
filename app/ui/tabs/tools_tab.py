@@ -5,7 +5,7 @@ import datetime as dt
 import pathlib
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,9 +27,11 @@ from ...catalog import (
     AI_CLIENTS,
     ALL_TAG_IDS,
     BLENDER_SKILLS_94,
+    DEFAULT_ACTIVE_BLENDER_SKILLS,
     PROFILES,
     TOOL_KINDS,
     ToolSpec,
+    get_default_tool_spec,
     localized_tool_modes,
     localized_tool_text,
     normalize_tool_kind,
@@ -59,27 +61,32 @@ class ToolsTabMixin:
         lay.setSpacing(8)
 
         # Clean single-line filter bar
+        self._tools_search_debounce = QTimer(self)
+        self._tools_search_debounce.setSingleShot(True)
+        self._tools_search_debounce.setInterval(120)
+        self._tools_search_debounce.timeout.connect(lambda: self._refresh_table(recompute_tokens=False))
+
         flt = QHBoxLayout()
         flt.setSpacing(8)
         self.search_inp = QLineEdit()
         self.search_inp.setPlaceholderText(tr(self.lang, "search_ph"))
         self.search_inp.setMinimumWidth(260)
-        self.search_inp.textChanged.connect(self._refresh_table)
+        self.search_inp.textChanged.connect(lambda _txt: self._tools_search_debounce.start())
         flt.addWidget(self.search_inp, stretch=1)
 
         self.kind_cmb = QComboBox()
         self.kind_cmb.setMinimumWidth(115)
-        self.kind_cmb.currentIndexChanged.connect(self._refresh_table)
+        self.kind_cmb.currentIndexChanged.connect(lambda _idx: self._refresh_table(recompute_tokens=False))
         flt.addWidget(self.kind_cmb)
 
         self.tag_cmb = QComboBox()
         self.tag_cmb.setMinimumWidth(155)
-        self.tag_cmb.currentIndexChanged.connect(self._refresh_table)
+        self.tag_cmb.currentIndexChanged.connect(lambda _idx: self._refresh_table(recompute_tokens=False))
         flt.addWidget(self.tag_cmb)
 
         self.proj_filter_cmb = QComboBox()
         self.proj_filter_cmb.setMinimumWidth(140)
-        self.proj_filter_cmb.currentIndexChanged.connect(self._refresh_table)
+        self.proj_filter_cmb.currentIndexChanged.connect(lambda _idx: self._refresh_table(recompute_tokens=False))
         flt.addWidget(self.proj_filter_cmb)
         lay.addLayout(flt)
 
@@ -353,7 +360,8 @@ class ToolsTabMixin:
             schema_token_cache=tok_cache if isinstance(tok_cache, dict) else None,
             locked_vault_keys=self._locked_vault_keys(),
         )
-        return bd.active_tokens, bd.saved_tokens
+        self._cached_token_economy = (bd.active_tokens, bd.saved_tokens)
+        return self._cached_token_economy
 
     def _format_scope_short(self, t: ToolSpec) -> str:
         if not t.scope_selectable:
@@ -379,7 +387,7 @@ class ToolsTabMixin:
         self.btn_empty_open_wizard.setText(tr(self.lang, "empty_ws_btn_wizard"))
         self.btn_empty_open_setup.setText(tr(self.lang, "empty_ws_btn_setup"))
 
-    def _refresh_table(self) -> None:
+    def _refresh_table(self, *, recompute_tokens: bool = True) -> None:
         ws_total = len(self.workspace_tools())
         if hasattr(self, "empty_workspace_card"):
             if ws_total == 0:
@@ -498,7 +506,7 @@ class ToolsTabMixin:
                 upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 upd_btn.setToolTip(tr(self.lang, "row_update_tip", cur=cur_v, lat=lat_v))
                 upd_btn.clicked.connect(
-                    lambda _=False, tool_obj=t: self._run_batch_update([tool_obj], install_if_missing=True)
+                    lambda _=False, tool_obj=t: self.update_ctrl.run_batch_update([tool_obj], install_if_missing=True)
                 )
                 nm_l.addWidget(upd_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
             else:
@@ -665,9 +673,11 @@ class ToolsTabMixin:
             act_l.addWidget(sw)
             self.table.setCellWidget(r_idx, 4, act_w)
 
-        active_tok, saved_tok = self._calculate_token_economy()
+        if recompute_tokens or not hasattr(self, "_cached_token_economy"):
+            self._cached_token_economy = self._calculate_token_economy()
+        active_tok, saved_tok = self._cached_token_economy
         tok_key = "token_summary" if self.runtime_started else "token_summary_stopped"
-        self.token_summary_lbl.setText(
+        self.token_summary_btn.setText(
             tr(self.lang, tok_key, act=fmt_tokens(active_tok), sav=fmt_tokens(saved_tok))
         )
         self.table.resizeColumnToContents(1)
@@ -716,14 +726,14 @@ class ToolsTabMixin:
         menu.addAction(act_reset)
 
         act_remove_ws = QAction(tr(self.lang, "row_ctx_remove_ws"), self)
-        act_remove_ws.triggered.connect(lambda: self.prompt_remove_or_uninstall_tool(t))
+        act_remove_ws.triggered.connect(lambda: self.update_ctrl.prompt_remove_or_uninstall_tool(t))
         menu.addAction(act_remove_ws)
 
         if t.has_update and t.latest_version:
             menu.addSeparator()
             lat_v = t.latest_version.strip().lstrip("vV")
             act_upd = QAction(tr(self.lang, "row_ctx_update", ver=lat_v), self)
-            act_upd.triggered.connect(lambda: self._run_batch_update([t], install_if_missing=True))
+            act_upd.triggered.connect(lambda: self.update_ctrl.run_batch_update([t], install_if_missing=True))
             menu.addAction(act_upd)
 
         menu.exec(self.table.viewport().mapToGlobal(pos))
@@ -740,7 +750,7 @@ class ToolsTabMixin:
         en_cnt = sum(1 for t in target_tools if t.enabled)
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         gpu_suffix = ""
-        if hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls():
+        if hasattr(self, "host_ctrl") and self.host_ctrl.should_show_trellis_controls():
             gpu_txt = self.vram_lbl.text().strip() if hasattr(self, "vram_lbl") else ""
             if not gpu_txt:
                 g_name, g_used, g_tot = query_gpu_vram()
@@ -817,8 +827,6 @@ class ToolsTabMixin:
                 tool.param_value = proj_dir
         elif new_scope == "GLOBAL" and tool.id in dir_param_tools:
             if tool.param_value in set(self.projects_map.values()):
-                from ...catalog import get_default_tool_spec
-
                 def_spec = get_default_tool_spec(tool.id, data_dir=getattr(self, "data_dir", None))
                 if def_spec is not None and def_spec.param_value:
                     tool.param_value = def_spec.param_value
@@ -847,7 +855,144 @@ class ToolsTabMixin:
         self._set_config_status(tr(self.lang, "msg_scope_changed", name=tool.name, scope=scope_disp))
         self._refresh_table()
         self._refresh_logs_tab()
-        self._sync_live_environment_async(
+        self.runtime_ctrl.sync_live_environment_async(
             target_tools=[tool],
             restart_running=(is_rt_running and tool.id in ("serena", "unity_mcp") and tool.enabled),
+        )
+
+    def _toggle_client(self, tool: ToolSpec, client_code: str, checked: bool) -> None:
+        tool.clients[client_code] = checked
+        self.meta["active_profile"] = ""
+        self._rebuild_profile_combo()
+        self._save_state()
+        state_word = tr(self.lang, "client_on" if checked else "client_off").lower()
+        self._set_config_status(tr(self.lang, "msg_client_toggled", name=tool.name, code=client_code, state=state_word))
+        self._refresh_table()
+        fkeys = {tool.mcp_server_key} if (not checked and tool.mcp_server_key) else None
+        self.runtime_ctrl.sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
+
+    def _update_bulk_client_buttons(self) -> None:
+        ws_tools = self.workspace_tools()
+        total = len(ws_tools)
+        is_light = self.meta.get("theme", "dark") == "light"
+        for code, full_lbl in AI_CLIENTS:
+            btn = self.bulk_client_btns.get(code)
+            if not btn:
+                continue
+            on_cnt = sum(1 for t in ws_tools if t.clients.get(code, False))
+            is_installed = code in self.installed_clients
+            btn.setText(code)
+            if total > 0 and on_cnt == total:
+                btn.setStyleSheet(
+                    "background-color: #2563eb; color: #ffffff; border: 1px solid #60a5fa; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
+                )
+            elif on_cnt > 0:
+                btn.setStyleSheet(
+                    "background-color: #dbeafe; color: #1d4ed8; border: 1px dashed #2563eb; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
+                    if is_light
+                    else "background-color: #172554; color: #bfdbfe; border: 1px dashed #3b82f6; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
+                )
+            elif not is_installed:
+                btn.setStyleSheet(
+                    "background-color: #f8fafc; color: #94a3b8; border: 1px dashed #cbd5e1; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
+                    if is_light
+                    else "background-color: #090d13; color: #475569; border: 1px dashed #1e293b; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
+                )
+            else:
+                btn.setStyleSheet(
+                    "background-color: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
+                    if is_light
+                    else "background-color: #0c1117; color: #64748b; border: 1px solid #263549; "
+                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
+                )
+            tip_lbl = full_lbl if is_installed else f"{full_lbl} ({tr(self.lang, 'client_not_detected')})"
+            btn.setToolTip(
+                tr(self.lang, "bulk_client_tip", full=tip_lbl, code=code, on=on_cnt, tot=total)
+            )
+
+    def _toggle_client_all(self, client_code: str, mode: str = "auto") -> None:
+        ws_tools = self.workspace_tools()
+        if mode == "auto":
+            any_on = any(t.clients.get(client_code, False) for t in ws_tools)
+            target_state = not any_on
+            for t in ws_tools:
+                t.clients[client_code] = target_state
+        elif mode == "all_on":
+            for t in ws_tools:
+                t.clients[client_code] = True
+        elif mode == "active_only":
+            for t in ws_tools:
+                t.clients[client_code] = bool(t.enabled)
+        else:
+            for t in ws_tools:
+                t.clients[client_code] = False
+
+        self.meta["active_profile"] = ""
+        self._rebuild_profile_combo()
+        self._save_state()
+        msg = tr(self.lang, "msg_bulk_client", code=client_code)
+        self.logs.add("INFO", tr(self.lang, "log_src_clients", code=client_code), msg)
+        self._set_config_status(msg)
+        self._refresh_table()
+        self._refresh_logs_tab()
+        fkeys = {t.mcp_server_key for t in ws_tools if t.mcp_server_key and not t.clients.get(client_code, False)}
+        self.runtime_ctrl.sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
+
+    def _show_bulk_client_menu(self, client_code: str, btn: QPushButton, pos: Any) -> None:
+        menu = QMenu(self)
+        act_all_on = QAction(tr(self.lang, "bulk_all_on", code=client_code), self)
+        act_act_on = QAction(tr(self.lang, "bulk_active_only", code=client_code), self)
+        act_all_off = QAction(tr(self.lang, "bulk_all_off", code=client_code), self)
+        act_all_on.triggered.connect(lambda: self._toggle_client_all(client_code, "all_on"))
+        act_act_on.triggered.connect(lambda: self._toggle_client_all(client_code, "active_only"))
+        act_all_off.triggered.connect(lambda: self._toggle_client_all(client_code, "all_off"))
+        menu.addAction(act_all_on)
+        menu.addAction(act_act_on)
+        menu.addAction(act_all_off)
+        menu.exec(btn.mapToGlobal(pos))
+
+    def reset_tool_to_defaults(self, tool: ToolSpec) -> None:
+        """Reset a single tool's mode, parameters, options, scope, and client bindings to factory defaults."""
+        default_spec = get_default_tool_spec(tool.id, data_dir=getattr(self, "data_dir", None))
+        if tool.id == "blender_skills":
+            self.active_skills = set(DEFAULT_ACTIVE_BLENDER_SKILLS)
+            self.meta["checked_blender_skills"] = []
+
+        if default_spec is not None:
+            tool.clients = dict(default_spec.clients)
+            if tool.scope_selectable:
+                tool.project_scope = default_spec.project_scope
+            tool.auth_mode = default_spec.auth_mode
+            tool.mode_index = default_spec.mode_index
+            tool.param_value = default_spec.param_value
+            tool.port = default_spec.port
+            def_opts = {o.key: o.enabled for o in default_spec.options}
+            for o in tool.options:
+                o.enabled = def_opts.get(o.key, False)
+        else:
+            tool.clients = self._default_active_clients_map()
+            if tool.scope_selectable:
+                tool.project_scope = "GLOBAL"
+            tool.auth_mode = "key"
+            tool.mode_index = 0
+            tool.param_value = ""
+            for o in tool.options:
+                o.enabled = False
+
+        self.meta["active_profile"] = ""
+        self._rebuild_profile_combo()
+        self._save_state()
+        self.logs.add("INFO", tool.name, tr(self.lang, "log_tool_reset"))
+        self._set_config_status(tr(self.lang, "msg_tool_reset", name=tool.name))
+        self._refresh_table()
+        self._refresh_logs_tab()
+        self.runtime_ctrl.sync_live_environment_async(
+            target_tools=[tool],
+            restart_running=(tool.id in ("serena", "unity_mcp") and tool.enabled),
         )

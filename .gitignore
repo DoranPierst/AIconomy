@@ -1,7 +1,9 @@
 # Local user state, encrypted DPAPI vault, and SQLite logs (never commit)
+.serena/
 data/
 dist/data/
 logs/
+temp/
 *.dpapi.json
 *.db
 *.db-journal
@@ -19,6 +21,7 @@ build/
 dist/
 dist_*/
 *.spec
+!/AIconomy.spec
 _apply_update.bat
 _apply_update.ps1
 *.exe.new

@@ -89,7 +89,9 @@ class TrayUpdaterMixin:
 
         menu.addSeparator()
         act_app_upd = QAction(tr(self.lang, "tray_check_app"), self)
-        act_app_upd.triggered.connect(lambda: (self._restore_from_tray(), self._handle_quick_check_app_update()))
+        act_app_upd.triggered.connect(
+            lambda: (self._restore_from_tray(), self.update_ctrl.handle_quick_check_app_update())
+        )
         menu.addAction(act_app_upd)
 
         act_upd_all = QAction(tr(self.lang, "tray_check_plugins"), self)
@@ -97,9 +99,9 @@ class TrayUpdaterMixin:
         act_upd_all.triggered.connect(lambda: self.run_plugin_update_check(manual=True))
         menu.addAction(act_upd_all)
 
-        if hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls():
+        if hasattr(self, "host_ctrl") and self.host_ctrl.should_show_trellis_controls():
             act_vram = QAction(tr(self.lang, "tray_free_vram"), self)
-            act_vram.triggered.connect(self._handle_free_vram)
+            act_vram.triggered.connect(self.host_ctrl.handle_free_vram)
             menu.addAction(act_vram)
 
         menu.addSeparator()
@@ -119,12 +121,12 @@ class TrayUpdaterMixin:
             # Instant refresh when waking from adaptive tray sleep
             self._tray_sleep_ticks = 0
             self.run_health_scan()
-            self._update_vram_bar()
+            self.host_ctrl.update_vram_bar()
 
     def _quit_app(self) -> None:
         self.force_quit = True
         self._save_state()
-        self._shutdown_managed_runtime_sync()
+        self.runtime_ctrl.shutdown_managed_runtime_sync()
         if self.tray:
             self.tray.hide()
         QApplication.quit()
@@ -144,9 +146,7 @@ class TrayUpdaterMixin:
                 )
                 self.tray_notified = True
             return
-        self._shutdown_managed_runtime_sync()
-        self.table.detach_filter()
-        self.log_table.detach_filter()
+        self.runtime_ctrl.shutdown_managed_runtime_sync()
         super().closeEvent(event)
 
     # --- CONFIG SYNC & IMPORT / EXPORT ---
@@ -298,7 +298,7 @@ class TrayUpdaterMixin:
                 t.health_state = "off"
 
         if self.sync_live_environment:
-            self._sync_live_environment_async(target_tools=list(self.tools), restart_running=True)
+            self.runtime_ctrl.sync_live_environment_async(target_tools=list(self.tools), restart_running=True)
 
         self._retranslate_ui()
         self._rebuild_kind_filter_combo()
@@ -309,5 +309,5 @@ class TrayUpdaterMixin:
         self._rebuild_tray_menu()
         self._refresh_first_run_banner()
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self.run_health_scan()

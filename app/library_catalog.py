@@ -20,6 +20,8 @@ REMOTE_SHA_FILENAME = "catalog-remote.sha256"
 
 _TR_LIBRARY_TEXT: dict[str, dict[str, Any]] = {}
 _CACHED_DOCS: dict[str, dict[str, Any]] = {}
+_CACHED_TR_BY_DOC: list[tuple[dict[str, Any], dict[str, dict[str, Any]]]] = []
+_ACTIVE_TR_DOC: dict[str, Any] | None = None
 
 
 def _bundled_assets_dir() -> pathlib.Path:
@@ -101,14 +103,34 @@ def _read_verified_catalog(json_path: pathlib.Path, sha_path: pathlib.Path) -> d
         return None
 
 
+def _apply_cached_tr_for_doc(doc: dict[str, Any]) -> None:
+    global _ACTIVE_TR_DOC
+    if _ACTIVE_TR_DOC is doc and _TR_LIBRARY_TEXT:
+        return
+    norm_tr: dict[str, dict[str, Any]] | None = None
+    for cached_doc, cached_norm in _CACHED_TR_BY_DOC:
+        if cached_doc is doc:
+            norm_tr = cached_norm
+            break
+    if norm_tr is None:
+        norm_tr = _normalize_tr_dict(doc.get("tr_text") or {})
+        live_docs = list(_CACHED_DOCS.values())
+        _CACHED_TR_BY_DOC[:] = [
+            pair for pair in _CACHED_TR_BY_DOC if any(pair[0] is ld for ld in live_docs)
+        ]
+        _CACHED_TR_BY_DOC.append((doc, norm_tr))
+    _TR_LIBRARY_TEXT.clear()
+    _TR_LIBRARY_TEXT.update(norm_tr)
+    _ACTIVE_TR_DOC = doc
+
+
 def load_catalog_document(force_reload: bool = False, data_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """Load bundled ``assets/catalog.json`` (or a newer SHA-256 verified remote catalog in ``data_dir``)."""
     ddir = data_dir or _default_user_data_dir()
     cache_key = str(ddir.resolve())
     if not force_reload and cache_key in _CACHED_DOCS:
         cached = _CACHED_DOCS[cache_key]
-        _TR_LIBRARY_TEXT.clear()
-        _TR_LIBRARY_TEXT.update(_normalize_tr_dict(cached.get("tr_text") or {}))
+        _apply_cached_tr_for_doc(cached)
         return cached
 
     assets_dir = _bundled_assets_dir()
@@ -125,8 +147,7 @@ def load_catalog_document(force_reload: bool = False, data_dir: pathlib.Path | N
         if rem_rev > bundled_rev:
             chosen = remote_doc
 
-    _TR_LIBRARY_TEXT.clear()
-    _TR_LIBRARY_TEXT.update(_normalize_tr_dict(chosen.get("tr_text") or {}))
+    _apply_cached_tr_for_doc(chosen)
     _CACHED_DOCS[cache_key] = chosen
     return chosen
 
@@ -206,6 +227,7 @@ def refresh_remote_catalog(data_dir: pathlib.Path | None = None, lang: str = "en
 def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpec"]:
     """Instantiate the curated Windows-compatible library ToolSpec items from ``catalog.json``."""
     from .catalog import CheckOption, ToolSpec
+    from .oauth import supports_oauth
 
     doc = load_catalog_document(data_dir=data_dir)
     docs_dir = str(pathlib.Path.home() / "Documents")
@@ -231,17 +253,23 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
             for o in item.get("options", [])
             if isinstance(o, dict)
         ]
+        tid = str(item["id"])
+        kind_val = str(item.get("kind", "stdio"))
+        mcp_srv_key = str(item.get("mcp_server_key", ""))
         param_lbl = str(item.get("param_label", "") or "")
         vk_name = str(item.get("vault_key_name", "") or "")
+        is_skill_pack = kind_val == "skill_pack" and tid != "blender_skills" and not mcp_srv_key
+        has_gear = bool(item.get("has_gear", bool(param_lbl or vk_name))) or supports_oauth(tid) or is_skill_pack
+        gear_kind = "skill_pack" if is_skill_pack else str(item.get("gear_kind", "standard"))
         out.append(
             ToolSpec(
-                id=str(item["id"]),
+                id=tid,
                 name=str(item["name"]),
                 category=str(item.get("category", "coding_dev")),
                 in_workspace=False,
                 installed=False,
                 enabled=False,
-                kind=str(item.get("kind", "stdio")),
+                kind=kind_val,
                 version=str(item.get("version", "v1.0.0")),
                 repo_url=str(item.get("repo_url", "")),
                 schema_tokens=int(item.get("schema_tokens", 1800)),
@@ -255,8 +283,8 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
                 modes=list(item.get("modes") or []),
                 mode_index=int(item.get("mode_index", 0)),
                 auth_mode=str(item.get("auth_mode", "key") or "key"),
-                has_gear=bool(item.get("has_gear", bool(param_lbl or vk_name))),
-                gear_kind=str(item.get("gear_kind", "standard")),
+                has_gear=has_gear,
+                gear_kind=gear_kind,
                 port=item.get("port"),
                 health_url=str(item.get("health_url") or ""),
                 param_label=param_lbl,
@@ -268,7 +296,7 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
                 vault_key_required=bool(item.get("vault_key_required", False)),
                 vault_key_desc=str(item.get("vault_key_desc", "")),
                 install_cmd=str(item.get("install_cmd", "")),
-                mcp_server_key=str(item.get("mcp_server_key", "")),
+                mcp_server_key=mcp_srv_key,
                 mcp_command=str(item.get("mcp_command", "")),
                 mcp_args=list(item.get("mcp_args") or []),
                 tags=list(item.get("tags") or []),
@@ -276,7 +304,3 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
             )
         )
     return out
-
-
-# Preload _TR_LIBRARY_TEXT at import time so localized_tool_text works immediately
-load_catalog_document()

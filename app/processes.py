@@ -8,7 +8,6 @@ import io
 import json
 import os
 import pathlib
-import shutil
 import socket
 import subprocess
 import time
@@ -17,10 +16,10 @@ import urllib.request
 
 import psutil
 
-from .catalog import ToolSpec, localized_tool_modes
-from .host_apps import NO_WINDOW, _find_blender_exe, clean_desktop_launch_env, without_pyinstaller_dll_dir
+from .catalog import ToolSpec, build_default_catalog, localized_tool_modes
+from .host_apps import NO_WINDOW, _find_blender_exe, without_pyinstaller_dll_dir
 from .i18n import tr
-from .security import resolve_executable_no_cwd
+from .security import build_isolated_child_env, resolve_executable_no_cwd
 from .storage import _atomic_write_text
 
 PROTECTED_EXES = {
@@ -329,9 +328,11 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
     pids_by_img: dict[str, list[int]] = {}
     is_tr = lang == "tr"
 
-    for proc in psutil.process_iter():
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
-            nm = (proc.name() or "").lower()
+            p_info = getattr(proc, "info", None)
+            raw_nm = p_info.get("name") if isinstance(p_info, dict) else proc.name()
+            nm = (raw_nm or "").lower()
             if nm not in (
                 "serena.exe",
                 "python.exe",
@@ -346,7 +347,7 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                 continue
             exe = proc.exe() or ""
             cmdline = proc.cmdline() or []
-            pid = proc.pid
+            pid = int(p_info["pid"]) if (isinstance(p_info, dict) and p_info.get("pid")) else proc.pid
             cmd_joined = " ".join(cmdline)
 
             if nm == "serena.exe" or (
@@ -470,21 +471,33 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
     return live
 
 
-def find_port_owner(port: int) -> tuple[int | None, str]:
-    """Return (pid, process_name) for the TCP listener bound to ``port``, or (None, '')."""
+def _find_listening_port_pids(ports: set[int]) -> dict[int, int]:
+    """Return {port: pid} for all requested TCP LISTEN ports in a single OS socket table pass."""
+    out: dict[int, int] = {}
+    if not ports:
+        return out
     try:
         for conn in psutil.net_connections(kind="tcp"):
-            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN:
-                pid = conn.pid
-                if pid:
-                    try:
-                        p = psutil.Process(pid)
-                        return pid, p.name()
-                    except Exception:
-                        return pid, "unknown"
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in ports and conn.pid:
+                out.setdefault(conn.laddr.port, int(conn.pid))
     except Exception:
         pass
+    return out
+
+
+def find_port_owner(port: int) -> tuple[int | None, str]:
+    """Return (pid, process_name) for the TCP listener bound to ``port``, or (None, '')."""
+    pid = _find_listening_port_pids({port}).get(port)
+    if pid:
+        try:
+            p = psutil.Process(pid)
+            return pid, p.name()
+        except Exception:
+            return pid, "unknown"
     return None, ""
+
+
+_ORIG_FIND_PORT_OWNER = find_port_owner
 
 
 def _is_safe_managed_port_process(proc: psutil.Process, port: int, blender_port: int = 9876) -> bool:
@@ -584,15 +597,21 @@ def _find_managed_processes(
     exe_names: set[str],
     host_keywords: tuple[str, ...] = (),
     require_all: tuple[str, ...] = (),
+    *,
+    _snapshot: list[psutil.Process] | None = None,
 ) -> list[psutil.Process]:
     """Find only processes explicitly managed by AIconomy (never matches by port ownership)."""
     out: list[psutil.Process] = []
     self_pid = os.getpid()
-    for p in psutil.process_iter(["pid", "name"]):
+    proc_source = _snapshot if _snapshot is not None else psutil.process_iter(["pid", "name"])
+    for p in proc_source:
         try:
-            if p.info.get("pid") == self_pid:
+            p_info = getattr(p, "info", None)
+            pid_val = p_info.get("pid") if isinstance(p_info, dict) else p.pid
+            if pid_val == self_pid:
                 continue
-            nm = (p.info.get("name") or "").lower()
+            raw_nm = p_info.get("name") if isinstance(p_info, dict) else p.name()
+            nm = (raw_nm or "").lower()
             if nm in exe_names:
                 out.append(p)
                 continue
@@ -675,29 +694,6 @@ def wait_for_started_ports(ports: list[int], timeout: float = 2.5) -> None:
             time.sleep(0.2)
 
 
-def has_running_managed_services(tools: list[ToolSpec], live_map: dict[str, str]) -> bool:
-    """Return True when at least one AIconomy-managed background service is actively running."""
-    managed = _find_managed_processes(
-        {"serena.exe", "serena-agent.exe", "mcp-for-unity.exe", "unity-mcp.exe", "blender-mcp.exe", "mcp-for-blender.exe", "trellis-server.exe"},
-        host_keywords=("serena", "mcp-for-unity", "mcpforunityserver", "unity-mcp", "blender-mcp", "mcp-for-blender"),
-    )
-    if managed:
-        return True
-    by_id = {t.id: t for t in tools}
-    tr_tool = by_id.get("trellis")
-    if tr_tool and tr_tool.enabled and "trellis" in live_map:
-        return True
-    bm_tool = by_id.get("blender_mcp")
-    if bm_tool and bm_tool.enabled and live_map.get("blender_open") == "1":
-        port = int(bm_tool.port or 9876)
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.35):
-                return True
-        except OSError:
-            pass
-    return False
-
-
 def stop_all_managed_services(
     tools: list[ToolSpec],
     lang: str = "en",
@@ -725,25 +721,31 @@ def stop_all_managed_services(
         except Exception:
             keep_unity_bridge = False
 
+    proc_snapshot = list(psutil.process_iter(["pid", "name"]))
     groups: list[tuple[list[psutil.Process], str]] = [
         (
             _find_managed_processes(
                 {"serena.exe", "serena-agent.exe"},
                 host_keywords=("serena",),
                 require_all=("start-mcp-server",),
+                _snapshot=proc_snapshot,
             ),
             "Serena",
         ),
         (
-            _find_managed_processes({"blender-mcp.exe", "mcp-for-blender.exe"}, host_keywords=("blender-mcp", "mcp-for-blender")),
+            _find_managed_processes(
+                {"blender-mcp.exe", "mcp-for-blender.exe"},
+                host_keywords=("blender-mcp", "mcp-for-blender"),
+                _snapshot=proc_snapshot,
+            ),
             "mcp-for-blender",
         ),
         (
-            _find_managed_processes({"trellis-server.exe"}),
+            _find_managed_processes({"trellis-server.exe"}, _snapshot=proc_snapshot),
             "TRELLIS",
         ),
         (
-            _find_managed_processes(set(), host_keywords=("--mcp-exec",)),
+            _find_managed_processes(set(), host_keywords=("--mcp-exec",), _snapshot=proc_snapshot),
             "MCP Bridge",
         ),
     ]
@@ -754,6 +756,7 @@ def stop_all_managed_services(
                 _find_managed_processes(
                     {"mcp-for-unity.exe", "unity-mcp.exe"},
                     host_keywords=("mcp-for-unity", "mcpforunityserver", "unity-mcp"),
+                    _snapshot=proc_snapshot,
                 ),
                 "Unity MCP",
             ),
@@ -763,11 +766,14 @@ def stop_all_managed_services(
     # Also find frozen AIconomy.exe --mcp-exec / aiconomy-bridge.exe child bridge processes (never self)
     self_pid = os.getpid()
     bridge_exes: list[psutil.Process] = []
-    for p in psutil.process_iter(["pid", "name"]):
+    for p in proc_snapshot:
         try:
-            if p.info.get("pid") == self_pid:
+            p_info = getattr(p, "info", None)
+            pid_val = p_info.get("pid") if isinstance(p_info, dict) else p.pid
+            if pid_val == self_pid:
                 continue
-            nm = (p.info.get("name") or "").lower()
+            raw_nm = p_info.get("name") if isinstance(p_info, dict) else p.name()
+            nm = (raw_nm or "").lower()
             if nm == "aiconomy-bridge.exe":
                 bridge_exes.append(p)
             elif nm == "aiconomy.exe":
@@ -839,15 +845,20 @@ def stop_all_managed_services(
 
     # Confirm OS TCP ports previously held by terminated PIDs are completely released (dynamic across configured tool ports)
     if stopped_pids:
-        ports_to_check = {int(t.port) for t in tools if t.port} | {8080, 9121, 8790, b_port}
+        default_ports = {int(t.port) for t in build_default_catalog() if t.port}
+        ports_to_check = {int(t.port) for t in tools if t.port} | default_ports | {b_port}
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            still_bound = False
-            for p_num in ports_to_check:
-                cur_pid, _ = find_port_owner(p_num)
-                if cur_pid and cur_pid in stopped_pids:
-                    still_bound = True
-                    break
+            if find_port_owner is _ORIG_FIND_PORT_OWNER:
+                active_map = _find_listening_port_pids(ports_to_check)
+                still_bound = any(pid in stopped_pids for pid in active_map.values())
+            else:
+                still_bound = False
+                for p_num in ports_to_check:
+                    cur_pid, _ = find_port_owner(p_num)
+                    if cur_pid and cur_pid in stopped_pids:
+                        still_bound = True
+                        break
             if not still_bound:
                 break
             time.sleep(0.15)
@@ -996,7 +1007,7 @@ def enforce_tool_runtime_state(
             if cmd:
                 try:
                     with without_pyinstaller_dll_dir():
-                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env(), close_fds=True)
+                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=build_isolated_child_env({}), close_fds=True)
                     _UNITY_SERVER_STARTED_AT[port] = time.monotonic()
                     return f" (Unity MCP :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
@@ -1076,7 +1087,7 @@ def enforce_tool_runtime_state(
                     )
                 try:
                     with without_pyinstaller_dll_dir():
-                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=clean_desktop_launch_env(), close_fds=True)
+                        subprocess.Popen(cmd, creationflags=NO_WINDOW, env=build_isolated_child_env({}), close_fds=True)
                     return f" (Serena :{port} {'başlatıldı' if is_tr else 'started'})"
                 except Exception:
                     return ""
@@ -1402,7 +1413,8 @@ def probe_tool_health(
         label = f"{tr(lang, 'st_ready')} ({mode_short})" if mode_short else tr(lang, "st_ready")
         want_agy = bool(tool.clients.get("AGY", False))
         want_agents = bool(tool.clients.get("CDX", False) or tool.clients.get("CLD", False) or tool.clients.get("CUR", False))
-        if (want_agy and agy_md.is_file() and (not want_agents or active_md.is_file())) or (
+        agy_satisfied = agy_md.is_file() or (not is_proj_scope and want_agents and active_md.is_file())
+        if (want_agy and agy_satisfied and (not want_agents or active_md.is_file())) or (
             want_agents and not want_agy and active_md.is_file()
         ):
             src_str = str(agy_md if (want_agy and agy_md.is_file()) else active_md)
@@ -1605,17 +1617,35 @@ def probe_tool_health(
             )
             target_ref = str(p_agy_root if want_agy else p_ag_root)
         else:
+            agents_skills_dir = home / ".agents" / "skills"
             agy_root = home / ".gemini" / "config" / "skills"
             has_agy = (agy_root / tool.id).is_dir() or (
                 agy_root.is_dir() and any(c.name.startswith(f"{tool.id}__") for c in agy_root.iterdir() if c.is_dir())
             )
-            has_agents = act_dir.is_dir()
-            target_ref = str(agy_root if want_agy else act_dir)
+            has_agents = act_dir.is_dir() or (
+                agents_skills_dir.is_dir()
+                and any(c.name.startswith(f"{tool.id}__") for c in agents_skills_dir.iterdir() if c.is_dir())
+            )
+            agents_covers_agy = want_agents and has_agents and (
+                bool(getattr(tool, "disabled_subskills", None))
+                or (act_dir / "SKILL.md").is_file()
+                or (dis_dir / "SKILL.md").is_file()
+            )
+            has_agy = has_agy or agents_covers_agy
+            target_ref = str(agy_root if (want_agy and not agents_covers_agy) else (act_dir if act_dir.is_dir() else agents_skills_dir))
 
         if (want_agy and has_agy and (not want_agents or has_agents)) or (
             want_agents and not want_agy and has_agents
         ):
             return True, "ok", tr(lang, "st_ready"), 1, target_ref, loc_detail
+        raw_dis_sub = getattr(tool, "disabled_subskills", None) or []
+        dis_sub_set = {str(s).strip() for s in raw_dis_sub if str(s).strip()}
+        if dis_sub_set and (want_agy or want_agents) and dis_dir.is_dir() and not act_dir.is_dir() and not has_agy and not has_agents:
+            from .mcp_config import discover_custom_skill_pack_items
+
+            disc_items = discover_custom_skill_pack_items(tool.id, agents_root=home / ".agents")
+            if disc_items and all(it["id"] in dis_sub_set for it in disc_items):
+                return True, "ok", tr(lang, "st_active_count", on=0), 1, str(dis_dir), loc_detail
         if act_dir.is_dir() or dis_dir.is_dir():
             return True, "idle", tr(lang, "st_ready"), 1, str(act_dir if act_dir.is_dir() else dis_dir), loc_detail
         return False, "warn", tr(lang, "st_not_installed"), -1, str(act_dir), loc_detail

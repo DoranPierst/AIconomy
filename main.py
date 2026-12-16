@@ -28,15 +28,13 @@ import pathlib
 import shutil
 
 import psutil
+from typing import TYPE_CHECKING
 from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
-from app.main_window import MainWindow, create_app_icon
-from app.mcp_bridge import BRIDGE_EXE_NAME, verify_bridge_binary_hash
-from app.mcp_config import build_effective_stdio_spec
-from app.oauth import OAUTH_TOOL_SPECS, get_tool_auth_mode
-from app.security import contains_embedded_secret, resolve_executable_no_cwd
+if TYPE_CHECKING:
+    from app.ui.main_window import MainWindow
 
 APP_USER_MODEL_ID = "DoranPierst.AIconomy.App"
 _SESSION_SUFFIX = (os.environ.get("USERNAME") or "user").replace(" ", "_")
@@ -164,6 +162,8 @@ def _is_trusted_bridge_peer(conn: QLocalSocket, data_dir: pathlib.Path) -> bool:
         if pid == os.getpid():
             return True
 
+        from app.mcp_bridge import BRIDGE_EXE_NAME, verify_bridge_binary_hash
+
         peer = psutil.Process(pid)
         peer_exe = pathlib.Path(peer.exe()).resolve()
         self_exe = pathlib.Path(sys.executable).resolve()
@@ -189,6 +189,9 @@ def _is_trusted_bridge_peer(conn: QLocalSocket, data_dir: pathlib.Path) -> bool:
 
 
 def _tool_requires_vault_unlock(t_obj: object) -> bool:
+    from app.oauth import get_tool_auth_mode
+    from app.security import contains_embedded_secret
+
     if get_tool_auth_mode(t_obj) == "oauth":  # type: ignore[arg-type]
         return False
     vk = str(getattr(t_obj, "vault_key_name", "") or "").strip()
@@ -254,6 +257,10 @@ def handle_ipc_message(
         return b"DENIED\n", False
 
     if clean.startswith(b"resolve_launch:"):
+        from app.mcp_config import build_effective_stdio_spec
+        from app.oauth import OAUTH_TOOL_SPECS, get_tool_auth_mode
+        from app.security import resolve_executable_no_cwd
+
         raw_arg = clean.split(b":", 1)[1].decode("ascii", errors="ignore").strip()
         status, t_obj = _authorize_bridge_tool_request(conn, raw_arg, win, data_dir, require_dir_binding=True)
         if status != "OK" or t_obj is None:
@@ -310,7 +317,6 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("AIconomy")
-    app.setWindowIcon(create_app_icon())
 
     kernel32 = _win32_kernel32()
     mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
@@ -341,11 +347,16 @@ def main() -> int:
 
     from app.i18n import tr
     from app.ui.splash import StartupSplashScreen, read_startup_prefs
+    from app.ui.theme import create_app_icon
 
+    app.setWindowIcon(create_app_icon())
     init_lang, init_theme = read_startup_prefs(data_dir)
     splash = StartupSplashScreen(lang=init_lang, theme=init_theme)
     splash.show()
+    app.processEvents()
     splash.set_progress(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
+
+    from app.ui.main_window import MainWindow
 
     startup_shown = False
     win_holder: list[MainWindow] = []

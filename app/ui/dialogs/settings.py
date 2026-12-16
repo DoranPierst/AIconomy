@@ -42,9 +42,7 @@ if TYPE_CHECKING:
 class SettingsDialog(QDialog):
     """Application settings hosting General, API Keys, Projects, and Backup/Config controls."""
 
-    TAB_GENERAL = 0
     TAB_KEYS = 1
-    TAB_PROJECTS = 2
     TAB_BACKUP = 3
 
     def __init__(self, parent: "MainWindow", initial_tab: int = 0, focus_key: str = "") -> None:
@@ -115,7 +113,9 @@ class SettingsDialog(QDialog):
         ver_row.addWidget(ver_lbl)
         ver_row.addStretch()
         btn_upd = QPushButton(tr(self.lang, "set_check_updates"))
-        btn_upd.clicked.connect(lambda: self.main_win._open_app_update_dialog(self.main_win.latest_app_check))
+        btn_upd.clicked.connect(
+            lambda: self.main_win.update_ctrl.open_app_update_dialog(self.main_win.latest_app_check)
+        )
         ver_row.addWidget(btn_upd)
         fl.addRow(tr(self.lang, "set_updates_lbl"), ver_row)
 
@@ -438,9 +438,9 @@ class SettingsDialog(QDialog):
         self.main_win._refresh_logs_tab()
         self._refresh_pin_and_key_rows()
         self.main_win._refresh_table()
-        self.main_win._refresh_plugins_tab()
+        self.main_win._refresh_plugins_tab(lazy=True)
         self.main_win.run_health_scan()
-        self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+        self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.tools))
         return True
 
     def _prompt_set_or_change_pin(self) -> None:
@@ -475,9 +475,9 @@ class SettingsDialog(QDialog):
             self.main_win._refresh_logs_tab()
             self._refresh_pin_and_key_rows()
             self.main_win._refresh_table()
-            self.main_win._refresh_plugins_tab()
+            self.main_win._refresh_plugins_tab(lazy=True)
             self.main_win.run_health_scan()
-            self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+            self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.tools))
 
     def _lock_vault_now(self) -> None:
         self.main_win.vault.lock()
@@ -487,9 +487,9 @@ class SettingsDialog(QDialog):
         self.main_win._refresh_logs_tab()
         self._refresh_pin_and_key_rows()
         self.main_win._refresh_table()
-        self.main_win._refresh_plugins_tab()
+        self.main_win._refresh_plugins_tab(lazy=True)
         self.main_win.run_health_scan()
-        self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+        self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.tools))
 
     def _prompt_remove_pin(self) -> None:
         if self.main_win.vault.is_locked() and not self._prompt_unlock_pin():
@@ -501,9 +501,9 @@ class SettingsDialog(QDialog):
             self.main_win._refresh_logs_tab()
             self._refresh_pin_and_key_rows()
             self.main_win._refresh_table()
-            self.main_win._refresh_plugins_tab()
+            self.main_win._refresh_plugins_tab(lazy=True)
             self.main_win.run_health_scan()
-            self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+            self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.tools))
 
     def _save_key(self, key_name: str) -> None:
         if self.main_win.vault.is_locked():
@@ -519,9 +519,9 @@ class SettingsDialog(QDialog):
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
         self.main_win._refresh_table()
-        self.main_win._refresh_plugins_tab()
+        self.main_win._refresh_plugins_tab(lazy=True)
         self.main_win.run_health_scan()
-        self.main_win._sync_live_environment_async(target_tools=list(self.main_win.tools))
+        self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.tools))
         btn = self.vault_save_btns[key_name]
         btn.setText(tr(self.lang, "set_key_saved"))
         btn.setObjectName("successBtn")
@@ -636,7 +636,7 @@ class SettingsDialog(QDialog):
             self.main_win._save_state()
             self.main_win._rebuild_project_filter_combo()
             self.main_win._refresh_table()
-            self.main_win._sync_live_environment_async(
+            self.main_win.runtime_ctrl.sync_live_environment_async(
                 target_tools=list(self.main_win.tools),
                 restart_running=need_restart,
             )
@@ -682,7 +682,7 @@ class SettingsDialog(QDialog):
                 args=(pathlib.Path(removed_dir_str), tools_snap, lang_snap),
                 daemon=True,
             ).start()
-        self.main_win._sync_live_environment_async(
+        self.main_win.runtime_ctrl.sync_live_environment_async(
             target_tools=list(self.main_win.tools),
             restart_running=need_restart,
         )

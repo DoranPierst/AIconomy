@@ -1,83 +1,21 @@
 """Host desktop application discovery and launching (emoji-free, EN & TR)."""
 from __future__ import annotations
 
-import contextlib
 import os
 import pathlib
 import re
-import shutil
 import subprocess
-import sys
-import threading
-from typing import Any, Iterator
+from typing import Any
 
 from .catalog import ToolSpec
-from .security import resolve_executable_no_cwd
+from .security import resolve_executable_no_cwd, strip_pyinstaller_env, without_pyinstaller_dll_dir
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-_DLL_DIR_LOCK = threading.Lock()
-
-
-@contextlib.contextmanager
-def without_pyinstaller_dll_dir() -> Iterator[None]:
-    """Temporarily clear Windows SetDllDirectoryW so child processes never inherit PyInstaller _MEI DLL locks.
-
-    PyInstaller's --onefile bootloader sets the process DLL search directory to ``sys._MEIPASS``.
-    Windows inherits that PEB setting across ``CreateProcessW``, causing spawned desktop apps
-    (Unity, Blender, PowerShell updater, HTTP servers) to load ``VCRUNTIME140.dll`` from ``_MEI*``
-    and preventing PyInstaller from removing its temp folder on exit/self-update.
-    """
-    if os.name != "nt" or not getattr(sys, "frozen", False):
-        yield
-        return
-    import ctypes
-
-    k32 = ctypes.windll.kernel32
-    buf = ctypes.create_unicode_buffer(32768)
-    with _DLL_DIR_LOCK:
-        n = int(k32.GetDllDirectoryW(len(buf), buf) or 0)
-        prev = buf.value if n > 0 else None
-        if prev:
-            k32.SetDllDirectoryW(None)
-        try:
-            yield
-        finally:
-            if prev:
-                k32.SetDllDirectoryW(prev)
-
-_PYINSTALLER_LEAK_VARS = (
-    "_MEIPASS",
-    "_MEIPASS2",
-    "QT_PLUGIN_PATH",
-    "QT_QPA_PLATFORM_PLUGIN_PATH",
-    "QML2_IMPORT_PATH",
-    "TCL_LIBRARY",
-    "TK_LIBRARY",
-)
 
 
 def clean_desktop_launch_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return an environment stripped of PyInstaller _MEI temp/Qt paths so child apps never conflict or lock _MEI."""
-    env = dict(os.environ)
-    meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
-    for k in _PYINSTALLER_LEAK_VARS:
-        env.pop(k, None)
-    for k in [key for key in list(env.keys()) if key.upper().startswith(("_PYI_", "_MEI"))]:
-        env.pop(k, None)
-    if meipass:
-        norm_mei = os.path.normcase(os.path.abspath(meipass))
-        raw_path = env.get("PATH", "")
-        kept = [
-            p
-            for p in raw_path.split(os.pathsep)
-            if p and not os.path.normcase(os.path.abspath(p.strip('"'))).startswith(norm_mei)
-        ]
-        env["PATH"] = os.pathsep.join(kept)
-    else:
-        raw_path = env.get("PATH", "")
-        if "_mei" in raw_path.lower():
-            kept = [p for p in raw_path.split(os.pathsep) if p and "_mei" not in p.lower()]
-            env["PATH"] = os.pathsep.join(kept)
+    env = strip_pyinstaller_env(dict(os.environ))
     if os.name == "nt":
         env["NoDefaultCurrentDirectoryInExePath"] = "1"
     if extra:
@@ -85,9 +23,17 @@ def clean_desktop_launch_env(extra: dict[str, str] | None = None) -> dict[str, s
     return env
 
 
-def _natural_version_key(path_obj: pathlib.Path) -> tuple[Any, ...]:
-    parts = re.split(r"(\d+)", str(path_obj))
-    return tuple(int(p) if p.isdigit() else p.lower() for p in parts)
+def open_unity_hub(hub_exe: pathlib.Path | str | None = None) -> bool:
+    """Launch Unity Hub safely without inheriting PyInstaller _MEI DLL locks, or open official download if missing."""
+    from .environment import find_unity_hub_exe, open_official_download
+
+    cand = pathlib.Path(hub_exe) if hub_exe else find_unity_hub_exe()
+    if cand is None or not cand.is_file():
+        open_official_download("unity")
+        return False
+    with without_pyinstaller_dll_dir():
+        subprocess.Popen([str(cand)], env=clean_desktop_launch_env(), close_fds=True)
+    return True
 
 
 def is_unity_project_dir(folder: pathlib.Path | None) -> bool:
@@ -592,8 +538,7 @@ def launch_host_app_for_tool(
             enable_unity_mcp_auto_start(port=int(unity_port or 8080), lang=lang)
             hub_exe = find_unity_hub_exe()
             if not headless and hub_exe is not None:
-                with without_pyinstaller_dll_dir():
-                    subprocess.Popen([str(hub_exe)], env=clean_desktop_launch_env(), close_fds=True)
+                open_unity_hub(hub_exe)
                 return True, (
                     "Kayıtlı Unity projesi bulunamadı; proje seçmek veya oluşturmak için Unity Hub açıldı."
                     if is_tr

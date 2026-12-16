@@ -39,8 +39,10 @@ from ...duplicate_detector import (
     DuplicateScanReport,
     backup_aiconomy_state_file,
     backup_native_plugin_dir,
+    claude_cache_plugin_cli_guidance,
     clean_direct_config_conflict,
     disable_native_plugin_to_backup,
+    is_claude_cache_plugin_dir,
     remove_native_plugin_dir,
     restore_disabled_native_plugin,
     scan_duplicate_configs_and_bloat,
@@ -394,7 +396,16 @@ class DiagnosticsDialog(QDialog):
             ),
         }
 
-        for issue in report.issues:
+        ordered_issues = [
+            *report.direct_conflicts,
+            *report.aiconomy_conflicts,
+            *report.intra_bloat_issues,
+        ]
+        if len(ordered_issues) < len(report.issues):
+            seen_ids = {id(i) for i in ordered_issues}
+            ordered_issues.extend(i for i in report.issues if id(i) not in seen_ids)
+
+        for issue in ordered_issues:
             card = QFrame(self.dup_cards_host)
             card.setObjectName("card")
             c_lay = QVBoxLayout(card)
@@ -596,9 +607,27 @@ class DiagnosticsDialog(QDialog):
 
     def _prompt_native_plugin_action(self, targets: list[dict[str, object]]) -> None:
         """2-step flow: 1) Choose Disable / Remove / Backup Only -> 2) If Remove, ask Backup Yes / No."""
-        valid_tgts = [t for t in targets if str(t.get("plugin_dir") or "")]
-        if not valid_tgts:
+        raw_tgts = [t for t in targets if str(t.get("plugin_dir") or "")]
+        if not raw_tgts:
             return
+        cache_tgts = [t for t in raw_tgts if is_claude_cache_plugin_dir(str(t.get("plugin_dir") or ""))]
+        valid_tgts = [t for t in raw_tgts if not is_claude_cache_plugin_dir(str(t.get("plugin_dir") or ""))]
+        if cache_tgts:
+            guides = [
+                claude_cache_plugin_cli_guidance(
+                    str(t.get("plugin_dir") or ""),
+                    str(t.get("plugin_id") or ""),
+                    lang=self.lang,
+                )
+                for t in cache_tgts
+            ]
+            guide_txt = "\n\n".join(guides)
+            self.main_win.logs.add("WARN", tr(self.lang, "log_src_dup"), guide_txt)
+            self.main_win._refresh_logs_tab()
+            self.summary_lbl.setText(guides[0].splitlines()[0])
+            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), guide_txt)
+            if not valid_tgts:
+                return
         editors = sorted({self._editor_short_label(str(t.get("editor") or "")) for t in valid_tgts})
         ed_lbl = ", ".join(editors) or "Agent"
         is_single = len(valid_tgts) == 1
@@ -656,6 +685,7 @@ class DiagnosticsDialog(QDialog):
     ) -> int:
         ok_cnt = 0
         last_msg = ""
+        fail_msgs: list[str] = []
         for tgt in targets:
             p_dir = str(tgt.get("plugin_dir") or "")
             if action == "disable":
@@ -669,6 +699,8 @@ class DiagnosticsDialog(QDialog):
             last_msg = msg
             if ok:
                 ok_cnt += 1
+            else:
+                fail_msgs.append(msg)
             self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
         self.main_win._refresh_logs_tab()
         summary = (
@@ -678,6 +710,8 @@ class DiagnosticsDialog(QDialog):
         )
         self.main_win.set_status(summary)
         self.summary_lbl.setText(summary)
+        if fail_msgs:
+            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), "\n\n".join(fail_msgs[:4]))
         if action != "backup":
             self.run_duplicate_scan()
         return ok_cnt
@@ -775,25 +809,6 @@ class DiagnosticsDialog(QDialog):
         self.main_win.set_status(summary)
         self.summary_lbl.setText(summary)
         self.run_duplicate_scan()
-
-    def _handle_disable_native_plugin(self, plugin_dir: str) -> None:
-        ok, msg, _dest = disable_native_plugin_to_backup(plugin_dir, lang=self.lang)
-        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
-        self.main_win._refresh_logs_tab()
-        self.main_win.set_status(msg)
-        self.summary_lbl.setText(msg)
-        if not ok and self.isVisible():
-            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
-        self.run_duplicate_scan()
-
-    def _handle_backup_native_plugin(self, plugin_dir: str) -> None:
-        ok, msg, _dest = backup_native_plugin_dir(plugin_dir, lang=self.lang)
-        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "log_src_dup"), msg)
-        self.main_win._refresh_logs_tab()
-        self.main_win.set_status(msg)
-        self.summary_lbl.setText(msg)
-        if not ok and self.isVisible():
-            QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
 
     def _handle_restore_native_plugin(self, backup_dir: str) -> None:
         ok, msg = restore_disabled_native_plugin(backup_dir, lang=self.lang)
@@ -929,44 +944,6 @@ class DiagnosticsDialog(QDialog):
             QMessageBox.warning(self, tr(self.lang, "diag_tab_duplicates"), msg)
         self.run_duplicate_scan()
 
-    def _handle_disable_aiconomy_copy(self, issue: DuplicateIssue) -> None:
-        tool = next((t for t in self.main_win.tools if t.id == issue.aiconomy_tool_id), None)
-        if tool is None:
-            return
-        if tool.enabled:
-            self.main_win._toggle_tool(tool, prompt_missing_key=False)
-        msg = tr(self.lang, "dup_msg_disabled_tool", name=tool.name)
-        self.main_win.logs.add("INFO", tr(self.lang, "log_src_dup"), msg)
-        self.main_win._refresh_logs_tab()
-        self.main_win.set_status(msg)
-        self.summary_lbl.setText(msg)
-        if getattr(self.main_win, "sync_live_environment", False):
-            QTimer.singleShot(650, self, lambda: self.run_duplicate_scan())
-        else:
-            self.run_duplicate_scan()
-
-    def _handle_manage_in_aiconomy_guide(self, issue: DuplicateIssue) -> None:
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle(tr(self.lang, "dup_manage_guide_title"))
-        box.setText(
-            tr(
-                self.lang,
-                "dup_manage_guide_body",
-                tool=issue.aiconomy_tool_name or issue.aiconomy_tool_id,
-                editor=issue.editor,
-                plugin=issue.native_plugin_id,
-                path=issue.native_plugin_dir or "—",
-            )
-        )
-        btn_open = None
-        if issue.native_plugin_dir and pathlib.Path(issue.native_plugin_dir).is_dir():
-            btn_open = box.addButton(tr(self.lang, "dup_btn_open_folder"), QMessageBox.ButtonRole.ActionRole)
-        box.addButton(tr(self.lang, "btn_close"), QMessageBox.ButtonRole.AcceptRole)
-        box.exec()
-        if btn_open is not None and box.clickedButton() == btn_open:
-            self._open_plugin_folder(issue.native_plugin_dir)
-
     def _open_plugin_folder(self, folder_path: str) -> None:
         p = pathlib.Path(folder_path)
         if not p.is_dir():
@@ -1042,7 +1019,9 @@ class DiagnosticsDialog(QDialog):
 
         for port_num, name in port_targets:
             pb = QPushButton(tr(self.lang, "diag_port_btn", port=port_num, name=name))
-            pb.clicked.connect(lambda _=False, p=port_num: self.main_win._handle_kill_zombie_port(p, parent_widget=self))
+            pb.clicked.connect(
+                lambda _=False, p=port_num: self.main_win.health_ctrl.handle_kill_zombie_port(p, parent_widget=self)
+            )
             self.port_btns_lay.addWidget(pb)
         self.port_card.show()
 

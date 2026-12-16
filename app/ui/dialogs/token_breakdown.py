@@ -407,15 +407,18 @@ class TokenBreakdownDialog(QDialog):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_measure_done(self, measured: dict[str, int], count: int) -> None:
+        was_measuring = self._measuring
         self._measuring = False
         if isinstance(measured, dict) and measured:
             cache = self.main_win.meta.setdefault("schema_token_cache", {})
-            if isinstance(cache, dict):
+            needs_sync = isinstance(cache, dict) and any(cache.get(k) != v for k, v in measured.items())
+            if needs_sync:
                 cache.update(measured)
-            self.main_win._save_state()
-            self.main_win._refresh_table()
-            self.main_win.set_status(tr(self.lang, "msg_tok_measured", n=count))
-        else:
+                self.main_win._save_state()
+                self.main_win._refresh_table()
+            if was_measuring:
+                self.main_win.set_status(tr(self.lang, "msg_tok_measured", n=count))
+        elif was_measuring:
             self.main_win.set_status(tr(self.lang, "msg_tok_measure_none"))
         if self.isVisible():
             self.btn_measure.setEnabled(True)

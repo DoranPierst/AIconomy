@@ -10,6 +10,7 @@ from typing import Any
 from .catalog import ToolSpec
 from .host_apps import launch_host_app_for_tool
 from .mcp_config import (
+    discover_custom_skill_pack_items,
     sync_blender_skills_on_disk,
     sync_caveman_on_disk,
     sync_custom_skill_tools_on_disk,
@@ -41,8 +42,6 @@ class HealPlan:
     port: int = 0
     vault_key_name: str = ""
     host_kind: str = ""
-    safe_auto: bool = False
-    is_ui_action: bool = False
 
 
 _DEFAULT_PORT_TOOL_MAP: dict[int, str] = {
@@ -221,7 +220,6 @@ def classify_log_for_auto_heal(
                 if is_tr
                 else "Opens Settings > API Keys to unlock the DPAPI vault."
             ),
-            is_ui_action=True,
         )
 
     # 2. Missing required API key (or OAuth setup)
@@ -253,7 +251,6 @@ def classify_log_for_auto_heal(
                 else f"Opens credential setup ({key_name or 'OAuth'}) for {t_name}."
             ),
             vault_key_name=key_name,
-            is_ui_action=True,
         )
 
     # 3. Skill / Rule / Antigravity mirror missing or out of sync
@@ -287,7 +284,6 @@ def classify_log_for_auto_heal(
                 if is_tr
                 else f"Installs {t_name} if missing and syncs disk + Antigravity skill mirrors."
             ),
-            safe_auto=True,
         )
 
     # 4. Zombie / stuck port process
@@ -312,7 +308,6 @@ def classify_log_for_auto_heal(
                 else f"Releases stuck background process on port :{port} (protects visible editors)."
             ),
             port=port,
-            safe_auto=(port == blender_port and "zombie" in blob),
         )
 
     # 5. Local HTTP MCP server offline / HTTP error (Serena, Unity MCP)
@@ -341,7 +336,6 @@ def classify_log_for_auto_heal(
                 else f"Restarts local HTTP server for {t_name} (:{target_port}) and resyncs configs."
             ),
             port=target_port,
-            safe_auto=True,
         )
 
     # 6. AI client config write/read/sync error
@@ -368,7 +362,6 @@ def classify_log_for_auto_heal(
                 if is_tr
                 else "Atomically resyncs all AI client config files and skill mirrors."
             ),
-            safe_auto=True,
         )
 
     # 7. Plugin update check failure
@@ -383,7 +376,6 @@ def classify_log_for_auto_heal(
                 if is_tr
                 else "Retries the plugin update check."
             ),
-            is_ui_action=True,
         )
 
     # 8. Missing binary / broken npm or uv package / install failure
@@ -510,7 +502,6 @@ def detect_background_heal_plans(
                     label="Sunucuyu Yeniden Başlat" if is_tr else "Restart Server",
                     detail=f"Auto-heal HTTP server {t.name} (:{int(t.port)})",
                     port=int(t.port),
-                    safe_auto=True,
                 )
             )
 
@@ -525,7 +516,6 @@ def detect_background_heal_plans(
                     label=f"Port :{b_port} Temizle" if is_tr else f"Clean Port :{b_port}",
                     detail="Clean windowless stuck blender.exe zombie process",
                     port=b_port,
-                    safe_auto=True,
                 )
             )
 
@@ -540,8 +530,12 @@ def detect_background_heal_plans(
             want_agents = bool(t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
             is_global = t.project_scope == "GLOBAL" or not projs or t.project_scope not in projs
             if is_global:
-                agy_ok = agy_md.is_file() and agy_rule.is_file()
-                agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
+                if want_agents:
+                    agy_ok = active_md.is_file() and agy_rule.is_file() and not agy_md.is_file()
+                    agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
+                else:
+                    agy_ok = agy_md.is_file() and agy_rule.is_file()
+                    agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
                 agents_drift = (want_agents and not active_md.is_file()) or (not want_agents and active_md.is_file())
             else:
                 p_root = pathlib.Path(projs[t.project_scope])
@@ -570,7 +564,6 @@ def detect_background_heal_plans(
                         tool_name=t.name,
                         label="Skill Senkronla" if is_tr else "Sync Skills",
                         detail="Reconcile Caveman rule/skill and per-client isolation",
-                        safe_auto=True,
                     )
                 )
 
@@ -582,8 +575,10 @@ def detect_background_heal_plans(
         ):
             act_dir = home / ".agents" / "skills" / t.id
             dis_dir = home / ".agents" / "skills_disabled" / t.id
+            agents_skills_dir = home / ".agents" / "skills"
             agy_root = home / ".gemini" / "config" / "skills"
             has_global_agy = _has_dir_skill_mirror(agy_root, t.id)
+            has_global_agents = _has_dir_skill_mirror(agents_skills_dir, t.id)
             has_any_copy = act_dir.is_dir() or dis_dir.is_dir()
             want_agy = bool(t.clients.get("AGY", False))
             want_agents = bool(
@@ -595,17 +590,41 @@ def detect_background_heal_plans(
                 or not projs
                 or t.project_scope not in projs
             )
+            raw_dis_sub = getattr(t, "disabled_subskills", None) or []
+            dis_sub_set = {str(s).strip() for s in raw_dis_sub if str(s).strip()}
+            has_disabled_sub = bool(dis_sub_set)
+            all_subskills_off = False
+            if has_any_copy and has_disabled_sub:
+                disc_items = discover_custom_skill_pack_items(t.id, agents_root=home / ".agents")
+                if disc_items and all(it["id"] in dis_sub_set for it in disc_items):
+                    all_subskills_off = True
             if is_global:
-                agy_drift = (want_agy and not has_global_agy) or (not want_agy and has_global_agy)
-                agents_drift = (want_agents and not act_dir.is_dir()) or (not want_agents and act_dir.is_dir())
+                if all_subskills_off:
+                    agy_drift = has_global_agy
+                    agents_drift = act_dir.is_dir() or has_global_agents
+                else:
+                    is_single_root = (act_dir / "SKILL.md").is_file() or (dis_dir / "SKILL.md").is_file()
+                    agents_covers_agy = want_agents and (has_disabled_sub or is_single_root)
+                    if agents_covers_agy:
+                        agy_drift = has_global_agy
+                    else:
+                        agy_drift = (want_agy and not has_global_agy) or (not want_agy and has_global_agy)
+                    if want_agents and has_disabled_sub:
+                        agents_drift = act_dir.is_dir() or not has_global_agents
+                    else:
+                        agents_drift = (want_agents and not act_dir.is_dir()) or (not want_agents and has_global_agents)
             else:
                 p_root = pathlib.Path(projs[t.project_scope])
                 if not p_root.is_dir():
                     continue
                 p_has_agy = _has_dir_skill_mirror(p_root / ".agent" / "skills", t.id)
                 p_has_agents = _has_dir_skill_mirror(p_root / ".agents" / "skills", t.id)
-                agy_drift = has_global_agy or (want_agy and not p_has_agy) or (not want_agy and p_has_agy)
-                agents_drift = act_dir.is_dir() or (want_agents and not p_has_agents) or (not want_agents and p_has_agents)
+                if all_subskills_off:
+                    agy_drift = has_global_agy or p_has_agy
+                    agents_drift = act_dir.is_dir() or has_global_agents or p_has_agents
+                else:
+                    agy_drift = has_global_agy or (want_agy and not p_has_agy) or (not want_agy and p_has_agy)
+                    agents_drift = has_global_agents or (want_agents and not p_has_agents) or (not want_agents and p_has_agents)
             if has_any_copy and (agy_drift or agents_drift):
                 _add(
                     HealPlan(
@@ -614,7 +633,6 @@ def detect_background_heal_plans(
                         tool_name=t.name,
                         label="Skill Senkronla" if is_tr else "Sync Skills",
                         detail=f"Reconcile {t.name} skill and per-client isolation",
-                        safe_auto=True,
                     )
                 )
 

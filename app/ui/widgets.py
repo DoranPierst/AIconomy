@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -160,17 +160,10 @@ class HoverTableWidget(QTableWidget):
         super().__init__(rows, cols)
         self.main_win = main_win
         self.hover_row: int = -1
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.setItemDelegate(FullRowHoverDelegate(self, main_win))
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-
-    def detach_filter(self) -> None:
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
 
     def set_hover_row(self, row: int) -> None:
         if row != self.hover_row:
@@ -191,10 +184,21 @@ class HoverTableWidget(QTableWidget):
         else:
             self.set_hover_row(-1)
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() in (QEvent.Type.MouseMove, QEvent.Type.HoverMove, QEvent.Type.Leave, QEvent.Type.Wheel):
-            self._refresh_hover_from_cursor()
-        return False
+    def event(self, event: QEvent) -> bool:
+        et = event.type()
+        if et in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter):
+            if QApplication.activePopupWidget() is None and hasattr(event, "position"):
+                pos = event.position().toPoint()  # type: ignore[attr-defined]
+                vp = self.viewport()
+                vp_pos = vp.mapFrom(self, pos)
+                self.set_hover_row(self.rowAt(vp_pos.y()) if vp.rect().contains(vp_pos) else -1)
+        elif et == QEvent.Type.HoverLeave:
+            self.set_hover_row(-1)
+        return super().event(event)
+
+    def wheelEvent(self, event: Any) -> None:  # noqa: N802
+        super().wheelEvent(event)
+        self._refresh_hover_from_cursor()
 
     def leaveEvent(self, event: Any) -> None:  # noqa: N802
         self.set_hover_row(-1)

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ...catalog import ToolSpec, normalize_tool_kind, tool_kind_label
+from ...catalog import BLENDER_SKILL_INDEX_TOKENS, ToolSpec, normalize_tool_kind, tool_kind_label
 from ...i18n import tr
 from ...plugins import inspect_github_repo
 from ..workers import WorkerBridge, safe_emit
@@ -34,7 +34,7 @@ class AddRepoDialog(QDialog):
         self.detected_candidate: dict[str, Any] | None = None
         self.added_tool: ToolSpec | None = None
 
-        self._bridge = WorkerBridge()
+        self._bridge = WorkerBridge(self)
         self._bridge.repo_done.connect(self._on_inspected)
 
         self.setWindowTitle(tr(self.lang, "repo_title"))
@@ -152,17 +152,27 @@ class AddRepoDialog(QDialog):
             )
             return
         vk_name = str(info.get("vault_key_name") or "").strip()
-        has_real_gear = bool(info["needs_api_key"] or vk_name)
+        norm_kind = normalize_tool_kind(info["kind"])
+        mcp_srv_key = info["id"] if info["mcp_command"] else ""
+        is_skill_pack = norm_kind == "skill_pack" and not mcp_srv_key
+        skill_cnt = max(0, int(info.get("skill_count") or 0))
+        est_tokens = (
+            max(1, skill_cnt) * BLENDER_SKILL_INDEX_TOKENS
+            if norm_kind in ("skill_pack", "rule") and not mcp_srv_key
+            else 2000
+        )
+        has_real_gear = bool(info["needs_api_key"] or vk_name or is_skill_pack)
+        gear_k = "skill_pack" if is_skill_pack else "standard"
         auto_tags = ["automation"] if info["needs_api_key"] else ["automation", "free_local"]
         self.added_tool = ToolSpec(
             id=info["id"],
             name=info["name"],
             category="coding_dev",
             in_workspace=True,
-            kind=normalize_tool_kind(info["kind"]),
+            kind=norm_kind,
             version=str(info.get("version") or "v1.0.0"),
             repo_url=info["repo_url"],
-            schema_tokens=2000,
+            schema_tokens=est_tokens,
             summary=str(info.get("description") or f"{info['name']} custom tool."),
             details=f"Added from GitHub ({info['repo_url']}).",
             when_to_use="",
@@ -171,11 +181,12 @@ class AddRepoDialog(QDialog):
             scope_selectable=True,
             project_scope="GLOBAL",
             has_gear=has_real_gear,
+            gear_kind=gear_k,
             vault_key_name=vk_name,
             vault_key_required=False,
             vault_key_desc=f"API key for {info['name']}" if vk_name else "",
             install_cmd=info["install_cmd"],
-            mcp_server_key=info["id"] if info["mcp_command"] else "",
+            mcp_server_key=mcp_srv_key,
             mcp_command=info["mcp_command"],
             mcp_args=info["mcp_args"],
             tags=auto_tags,

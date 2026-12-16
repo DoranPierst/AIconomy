@@ -16,7 +16,6 @@ import os
 import pathlib
 import re
 import shutil
-import stat
 import time
 import tomllib
 import urllib.parse
@@ -28,28 +27,20 @@ from .mcp_config import (
     AGY_SCOPED_MCP_PLUGIN_DIR,
     _AGY_SKILL_MARKER,
     _CONFIG_LOCK,
+    _IGNORED_SKILL_SUBDIRS,
     _atomic_write_text,
     _ensure_immutable_orig_backup,
     _entry_looks_aiconomy_managed,
     _load_managed_ledger,
+    _sanitize_skill_folder_name,
 )
 from .oauth import get_oauth_spec, supports_oauth
+from .storage import rmtree_robust as _rmtree_robust
 
 EXCESSIVE_NATIVE_SKILLS_THRESHOLD = 40
 DEFAULT_MCP_ESTIMATED_TOKENS = 2000
 DEFAULT_SKILL_ESTIMATED_TOKENS = 180
 
-_IGNORED_SKILL_SUBDIRS = frozenset(
-    {
-        "skills_disabled",
-        "inactive-skills",
-        "disabled-skills",
-        ".git",
-        "node_modules",
-        "__pycache__",
-        "references",
-    }
-)
 _GENERIC_SKILL_PARENTS = frozenset({"skills", "skill", "rules", "agents", "plugins", ".", ""})
 _PROTECTED_INTERNAL_FILENAMES = frozenset({"config.json", "settings.json"})
 _CLEANABLE_MCP_FILENAMES = frozenset({"mcp_config.json", "config.toml", ".claude.json", "mcp.json", ".mcp.json"})
@@ -86,7 +77,6 @@ class ExternalMcpEntry:
 class DuplicateIssue:
     issue_id: str
     category: str  # "direct_config_conflict" | "aiconomy_native_conflict" | "intra_editor_bloat"
-    severity: str  # "high" | "medium" | "low"
     editor: str
     title: str
     detail: str
@@ -98,19 +88,16 @@ class DuplicateIssue:
     aiconomy_tool_name: str = ""
     native_plugin_id: str = ""
     native_plugin_dir: str = ""
-    duplicate_sources: list[str] = dataclasses.field(default_factory=list)
     occurrence_count: int = 2
     native_plugin_targets: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
 class DuplicateScanReport:
-    scanned_editors: list[str] = dataclasses.field(default_factory=list)
     issues: list[DuplicateIssue] = dataclasses.field(default_factory=list)
     total_wasted_tokens_est: int = 0
     native_plugin_count: int = 0
     native_skill_counts: dict[str, int] = dataclasses.field(default_factory=dict)
-    scanned_at_ts: float = 0.0
     lang: str = "en"
     active_native_plugins: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     disabled_backups: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -258,6 +245,11 @@ def extract_mcp_fingerprint(
             if cmd_base.endswith(ext):
                 cmd_base = cmd_base[: -len(ext)]
                 break
+
+    if cmd_base == "agy-npx":
+        cmd_base = "npx"
+    elif cmd_base == "agy-node":
+        cmd_base = "node"
 
     if cmd_base in ("npx", "npm"):
         # Handle `-p <pkg>` / `--package <pkg>` / `--package=<pkg>` explicitly before positional fallback
@@ -465,7 +457,7 @@ def _extract_plugin_mcp_servers(plugin_dir: pathlib.Path, plugin_meta: dict[str,
                 if isinstance(v, dict):
                     servers[str(k)] = v
 
-    for fname in ("mcp_config.json", ".mcp.json", "mcp.json"):
+    for fname in ("mcp_config.json", ".mcp.json", "mcp.json", "server.json"):
         doc = _read_json_file_ro(plugin_dir / fname)
         if not doc:
             continue
@@ -475,8 +467,30 @@ def _extract_plugin_mcp_servers(plugin_dir: pathlib.Path, plugin_meta: dict[str,
                 for k, v in sub.items():
                     if isinstance(v, dict):
                         servers[str(k)] = v
+        if fname == "server.json":
+            srv_key = str(doc.get("name") or plugin_dir.name).strip() or plugin_dir.name
+            if "/" in srv_key:
+                srv_key = srv_key.rsplit("/", 1)[-1]
+            remotes = doc.get("remotes")
+            if isinstance(remotes, list):
+                for rem in remotes:
+                    if isinstance(rem, dict) and str(rem.get("url") or "").strip():
+                        servers.setdefault(srv_key, {"url": str(rem["url"]).strip()})
+            pkgs = doc.get("packages")
+            if isinstance(pkgs, list):
+                for pkg in pkgs:
+                    if not isinstance(pkg, dict):
+                        continue
+                    reg = str(pkg.get("registryType") or pkg.get("registry_type") or "").strip().lower()
+                    ident = str(pkg.get("identifier") or pkg.get("name") or "").strip()
+                    if not ident:
+                        continue
+                    if reg == "npm":
+                        servers.setdefault(srv_key, {"command": "npx", "args": ["-y", ident]})
+                    elif reg in ("pypi", "python"):
+                        servers.setdefault(srv_key, {"command": "uvx", "args": [ident]})
         # Some Claude plugins put server keys directly at root of `.mcp.json`
-        if "mcpServers" not in doc and "servers" not in doc:
+        elif "mcpServers" not in doc and "servers" not in doc:
             for k, v in doc.items():
                 if isinstance(v, dict) and any(
                     fld in v for fld in ("command", "url", "serverUrl", "httpUrl", "type")
@@ -510,6 +524,7 @@ def _read_plugin_meta_ro(plugin_dir: pathlib.Path) -> dict[str, Any]:
         plugin_dir / "plugin.json",
         plugin_dir / ".claude-plugin" / "plugin.json",
         plugin_dir / "gemini-extension.json",
+        plugin_dir / "server.json",
     ):
         if cand.is_file():
             meta = _read_json_file_ro(cand)
@@ -762,28 +777,43 @@ def _tool_local_skill_names(
     home: pathlib.Path,
     managed_plugins: list[NativePluginEntry] | None = None,
 ) -> set[str]:
-    """Dynamically collect local SKILL.md names owned by an AIconomy skill/rule tool without hardcoded tool IDs."""
+    """Dynamically collect active local SKILL.md names owned by an AIconomy skill/rule tool without hardcoded tool IDs."""
     names: set[str] = set()
     id_variants = {tool.id.lower(), tool.id.lower().replace("_", "-"), tool.id.lower().replace("-", "_")}
     norm_id = normalize_server_name(tool.id)
     repo_slug = extract_github_slug(tool.repo_url)
+    raw_dis = getattr(tool, "disabled_subskills", None) or []
+    disabled_sub = {str(s).strip().lower() for s in raw_dis if str(s).strip()} | {
+        _sanitize_skill_folder_name(str(s)).lower() for s in raw_dis if str(s).strip()
+    }
 
-    # 1. Standard `~/.agents/skills/<tool_id>` or `<slug>` or AIconomy-marked `<slug>__*` mirrors
-    agents_skills = home / ".agents" / "skills"
-    if agents_skills.is_dir():
+    def _add_skills_from_dir(root_dir: pathlib.Path) -> None:
+        for sn, md_path in _collect_plugin_skills(root_dir):
+            parent_id = _sanitize_skill_folder_name(md_path.parent.name).lower()
+            if "__" in parent_id:
+                parent_id = parent_id.split("__", 1)[1]
+            if disabled_sub and (sn.lower() in disabled_sub or parent_id in disabled_sub):
+                continue
+            names.add(sn)
+
+    # 1. `~/.agents/skills/<id>`, `~/.agents/skills_disabled/<id>` (AGY-only master), and AIconomy-marked `<id>__*` mirrors
+    for skills_container in (home / ".agents" / "skills", home / ".agents" / "skills_disabled"):
+        if not skills_container.is_dir():
+            continue
         for variant in id_variants:
-            src_dir = agents_skills / variant
+            src_dir = skills_container / variant
             if src_dir.is_dir():
-                for sn, _p in _collect_plugin_skills(src_dir):
-                    names.add(sn)
+                _add_skills_from_dir(src_dir)
+    for mirror_root in (home / ".agents" / "skills", home / ".gemini" / "config" / "skills"):
+        if not mirror_root.is_dir():
+            continue
         try:
-            for child in agents_skills.iterdir():
+            for child in mirror_root.iterdir():
                 if not child.is_dir():
                     continue
                 low_c = child.name.lower()
                 if any(low_c.startswith(f"{v}__") for v in id_variants) and (child / _AGY_SKILL_MARKER).is_file():
-                    for sn, _p in _collect_plugin_skills(child):
-                        names.add(sn)
+                    _add_skills_from_dir(child)
         except OSError:
             pass
 
@@ -796,7 +826,10 @@ def _tool_local_skill_names(
             or (norm_id and mp_norm == norm_id)
             or (repo_slug and mp.repo_slug and mp.repo_slug == repo_slug)
         ):
-            for sn, _p in mp.skills:
+            for sn, md_path in mp.skills:
+                parent_id = _sanitize_skill_folder_name(md_path.parent.name).lower()
+                if disabled_sub and (sn.lower() in disabled_sub or parent_id in disabled_sub):
+                    continue
                 names.add(sn)
     return names
 
@@ -818,7 +851,10 @@ def scan_duplicate_configs_and_bloat(
 
     aiconomy_skill_tool_ids: set[str] = set()
     for t in tools:
-        if getattr(t, "kind", "") in ("skill_pack", "rule"):
+        is_active_or_installed = bool(
+            getattr(t, "installed", False) or (getattr(t, "in_workspace", False) and t.enabled)
+        )
+        if is_active_or_installed and getattr(t, "kind", "") in ("skill_pack", "rule"):
             tid_low = t.id.lower()
             aiconomy_skill_tool_ids.add(tid_low)
             aiconomy_skill_tool_ids.add(tid_low.replace("_", "-"))
@@ -856,16 +892,12 @@ def scan_duplicate_configs_and_bloat(
     # 2. Read-only scan of external MCP configs
     external_mcps = _scan_external_mcp_configs(home, tools, data_dir)
 
-    scanned_editors_set = {p.editor for p in native_plugins} | {e.editor for e in external_mcps}
-    for ed, gsk in global_skills_by_editor.items():
-        if gsk:
-            scanned_editors_set.add(ed)
-
     issues: list[DuplicateIssue] = []
 
     # ------------------------------------------------------------------
-    # CATEGORY 1: Direct External Config <-> Native Plugin MCP Conflict
+    # CATEGORY 1: Direct External Config <-> Native Plugin OR Active AIconomy Tool Conflict
     # ------------------------------------------------------------------
+    emitted_cat1_ext: set[tuple[str, str]] = set()
     for ext in external_mcps:
         if ext.is_aiconomy_managed:
             continue
@@ -902,7 +934,6 @@ def scan_duplicate_configs_and_bloat(
                 DuplicateIssue(
                     issue_id=f"cat1:{ext.editor}:{ext.server_key}:{plug.plugin_id}",
                     category="direct_config_conflict",
-                    severity="high",
                     editor=ext.editor,
                     title=title,
                     detail=detail,
@@ -915,13 +946,69 @@ def scan_duplicate_configs_and_bloat(
                     occurrence_count=2,
                 )
             )
+            emitted_cat1_ext.add((ext.editor, ext.server_key))
+            break
+
+    active_ws_tools = [t for t in tools if getattr(t, "in_workspace", True) and t.enabled]
+
+    # Category 1b: Unmanaged manual entry in external MCP config duplicating an active AIconomy MCP tool
+    for ext in external_mcps:
+        if ext.is_aiconomy_managed or (ext.editor, ext.server_key) in emitted_cat1_ext:
+            continue
+        for tool in active_ws_tools:
+            if not tool.clients.get(ext.editor, False):
+                continue
+            t_fps = _tool_effective_fingerprints(tool)
+            if not tool.mcp_server_key and not t_fps:
+                continue
+            t_norms = {
+                n for n in (normalize_server_name(tool.mcp_server_key), normalize_server_name(tool.id)) if n
+            }
+            matched = bool(ext.fingerprint and ext.fingerprint in t_fps) or bool(
+                ext.normalized_name and ext.normalized_name in t_norms
+            )
+            if not matched:
+                continue
+            # When AIconomy is running passive/offline and the user's config holds the exact same server_key,
+            # AIconomy's own sync manages that key; flag when key differs OR ledger already tracks AIconomy's separate key.
+            if ext.server_key == tool.mcp_server_key:
+                continue
+            est_tok = max(int(getattr(tool, "schema_tokens", 0) or 0), DEFAULT_MCP_ESTIMATED_TOKENS)
+            title = (
+                f"[{ext.editor}] Doğrudan Config ↔ AIconomy Çakışması: {ext.server_key} ↔ {tool.name}"
+                if is_tr
+                else f"[{ext.editor}] Direct Config ↔ AIconomy Conflict: {ext.server_key} ↔ {tool.name}"
+            )
+            detail = (
+                f"'{ext.config_path.name}' içindeki harici '{ext.server_key}' kaydı, AIconomy'de aktif olan "
+                f"'{tool.name}' aracıyla aynı MCP sunucusunu 2 kez yüklüyor."
+                if is_tr
+                else f"Unmanaged entry '{ext.server_key}' in '{ext.config_path.name}' duplicates active AIconomy tool "
+                f"'{tool.name}', loading the same MCP server twice."
+            )
+            issues.append(
+                DuplicateIssue(
+                    issue_id=f"cat1_aic:{ext.editor}:{ext.server_key}:{tool.id}",
+                    category="direct_config_conflict",
+                    editor=ext.editor,
+                    title=title,
+                    detail=detail,
+                    wasted_tokens_est=est_tok,
+                    config_path=str(ext.config_path),
+                    config_format=ext.config_format,
+                    server_key=ext.server_key,
+                    aiconomy_tool_id=tool.id,
+                    aiconomy_tool_name=tool.name,
+                    occurrence_count=2,
+                )
+            )
+            emitted_cat1_ext.add((ext.editor, ext.server_key))
             break
 
     # ------------------------------------------------------------------
     # CATEGORY 2: Active AIconomy Tool <-> Active Native Plugin Conflict
     # ------------------------------------------------------------------
     seen_cat2: set[tuple[str, str, str]] = set()
-    active_ws_tools = [t for t in tools if getattr(t, "in_workspace", True) and t.enabled]
     for tool in active_ws_tools:
         t_fps = _tool_effective_fingerprints(tool)
         t_norm_keys = {
@@ -997,7 +1084,6 @@ def scan_duplicate_configs_and_bloat(
                 DuplicateIssue(
                     issue_id=f"cat2:{plug.editor}:{tool.id}:{plug.plugin_id}",
                     category="aiconomy_native_conflict",
-                    severity="high",
                     editor=plug.editor,
                     title=title,
                     detail=detail,
@@ -1057,13 +1143,11 @@ def scan_duplicate_configs_and_bloat(
                 DuplicateIssue(
                     issue_id=f"cat3_mcp:{ed}:{key_id}",
                     category="intra_editor_bloat",
-                    severity="high",
                     editor=ed,
                     title=title,
                     detail=detail,
                     wasted_tokens_est=est_tok,
                     native_plugin_dir=ed_plugins_dir_str,
-                    duplicate_sources=list(srcs),
                     occurrence_count=occ,
                     native_plugin_targets=[_plugin_target_dict(ed_plug_by_id[s]) for s in srcs if s in ed_plug_by_id],
                 )
@@ -1129,13 +1213,11 @@ def scan_duplicate_configs_and_bloat(
                 DuplicateIssue(
                     issue_id=issue_id,
                     category="intra_editor_bloat",
-                    severity="medium",
                     editor=ed,
                     title=title,
                     detail=detail,
                     wasted_tokens_est=est_tok,
                     native_plugin_dir=ed_plugins_dir_str,
-                    duplicate_sources=srcs,
                     occurrence_count=occ,
                     native_plugin_targets=[_plugin_target_dict(ed_plug_by_id[s]) for s in srcs if s in ed_plug_by_id],
                 )
@@ -1166,13 +1248,11 @@ def scan_duplicate_configs_and_bloat(
                 DuplicateIssue(
                     issue_id=f"cat3_bloat:{ed}",
                     category="intra_editor_bloat",
-                    severity="medium",
                     editor=ed,
                     title=title,
                     detail=detail,
                     wasted_tokens_est=est_tok,
                     native_plugin_dir=ed_plugins_dir_str,
-                    duplicate_sources=[p.plugin_id for p in heaviest][:10],
                     occurrence_count=total_skills,
                     native_plugin_targets=[_plugin_target_dict(p) for p in heaviest],
                 )
@@ -1189,12 +1269,10 @@ def scan_duplicate_configs_and_bloat(
     ]
     disabled_backups = list_disabled_native_plugins(home_dir=home)
     return DuplicateScanReport(
-        scanned_editors=sorted(scanned_editors_set),
         issues=issues,
         total_wasted_tokens_est=total_wasted,
         native_plugin_count=len(active_native),
         native_skill_counts=native_skill_counts,
-        scanned_at_ts=time.time(),
         lang=lang,
         active_native_plugins=active_native_dicts,
         disabled_backups=disabled_backups,
@@ -1551,6 +1629,57 @@ def _plugin_target_dict(plug: NativePluginEntry) -> dict[str, Any]:
     }
 
 
+def is_claude_cache_plugin_dir(plugin_dir: str | pathlib.Path) -> bool:
+    """Return True if ``plugin_dir`` points inside Claude Code's ``.claude/plugins/cache/...`` tree."""
+    if not plugin_dir:
+        return False
+    parts = [p.lower() for p in pathlib.Path(plugin_dir).parts]
+    for idx in range(len(parts) - 2):
+        if parts[idx] == ".claude" and parts[idx + 1] == "plugins" and parts[idx + 2] == "cache":
+            return True
+    return False
+
+
+def claude_cache_plugin_cli_guidance(
+    plugin_dir: str | pathlib.Path,
+    plugin_id: str = "",
+    *,
+    lang: str = "en",
+) -> str:
+    """Build actionable CLI instructions for managing a Claude Code marketplace cache plugin."""
+    is_tr = lang == "tr"
+    p_obj = pathlib.Path(plugin_dir) if plugin_dir else pathlib.Path()
+    pid = (plugin_id or "").strip()
+    if not pid and p_obj.parts:
+        parts = list(p_obj.parts)
+        low_parts = [p.lower() for p in parts]
+        for idx in range(len(low_parts) - 3):
+            if low_parts[idx] == ".claude" and low_parts[idx + 1] == "plugins" and low_parts[idx + 2] == "cache":
+                if idx + 4 < len(parts):
+                    pid = parts[idx + 4]
+                elif idx + 3 < len(parts):
+                    pid = parts[idx + 3]
+                break
+        if not pid:
+            pid = p_obj.name
+    pid = pid or "plugin-name"
+    if is_tr:
+        return (
+            f"Claude Code 'plugins/cache' eklentisi ('{pid}') doğrudan klasör taşınarak kapatılamaz "
+            f"(Claude önbelleği ve settings.json kaydı bozulabilir).\n\n"
+            f"Terminalde şu resmi Claude CLI komutlarından birini çalıştırın (veya Claude içinde /plugin menüsünü kullanın):\n"
+            f"  claude plugin disable {pid}\n"
+            f"  claude plugin uninstall {pid}"
+        )
+    return (
+        f"Claude Code marketplace cache plugin ('{pid}') cannot be disabled by moving its cache folder "
+        f"(doing so desynchronizes Claude's plugin cache).\n\n"
+        f"Run one of the official Claude CLI commands in your terminal (or use /plugin inside Claude Code):\n"
+        f"  claude plugin disable {pid}\n"
+        f"  claude plugin uninstall {pid}"
+    )
+
+
 def _validate_native_plugin_dir(
     plugin_dir: str | pathlib.Path,
     *,
@@ -1558,17 +1687,22 @@ def _validate_native_plugin_dir(
 ) -> tuple[pathlib.Path | None, str]:
     """Validate that ``plugin_dir`` is a user-installed native plugin directly under a ``plugins`` directory.
 
-    Refuses built-in plugins, protected internal config files, non-plugin paths, and AIconomy-managed bundles.
+    Refuses built-in plugins, Claude cache dirs (returns CLI guidance), protected internal config files,
+    non-plugin paths, and AIconomy-managed bundles.
     """
     is_tr = lang == "tr"
     if not plugin_dir:
         return None, ("Geçersiz eklenti yolu." if is_tr else "Invalid plugin path.")
     raw = pathlib.Path(plugin_dir)
+    if is_claude_cache_plugin_dir(raw):
+        return None, claude_cache_plugin_cli_guidance(raw, lang=lang)
     if not raw.is_dir():
         return None, (
             f"Eklenti klasörü bulunamadı: {raw}" if is_tr else f"Plugin folder not found: {raw}"
         )
     resolved = raw.resolve()
+    if is_claude_cache_plugin_dir(resolved):
+        return None, claude_cache_plugin_cli_guidance(resolved, lang=lang)
     low_parts = {p.lower() for p in resolved.parts}
     if "builtin" in low_parts:
         return None, (
@@ -1637,40 +1771,6 @@ def backup_native_plugin_dir(
         return True, msg, str(dest)
     except Exception as exc:
         return False, (f"Yedekleme hatası: {exc}" if is_tr else f"Backup error: {exc}"), ""
-
-
-def _rmtree_robust(target: pathlib.Path, retries: int = 3) -> None:
-    """Remove a directory tree cleanly on Windows even when read-only files or brief Defender locks exist."""
-    def _clear_ro(func: Any, p: str, _exc: Any) -> None:
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-            func(p)
-        except OSError:
-            pass
-
-    last_err: Exception | None = None
-    for attempt in range(max(1, retries)):
-        if not target.exists():
-            return
-        try:
-            shutil.rmtree(target, onexc=_clear_ro)
-        except TypeError:
-            # Python < 3.12 compatibility fallback
-            shutil.rmtree(target, onerror=_clear_ro)
-        except OSError as exc:
-            last_err = exc
-        if not target.exists():
-            return
-        if attempt < retries - 1:
-            time.sleep(0.18 * (attempt + 1))
-    if target.exists():
-        # Final direct attempt to surface the real OS error if still locked
-        try:
-            shutil.rmtree(target, onexc=_clear_ro)
-        except TypeError:
-            shutil.rmtree(target, onerror=_clear_ro)
-        if target.exists() and last_err is not None:
-            raise last_err
 
 
 def _move_dir_robust(src: pathlib.Path, dest: pathlib.Path, retries: int = 3) -> None:

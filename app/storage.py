@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any
@@ -23,9 +24,12 @@ from .catalog import (
     normalize_tool_kind,
 )
 from .security import (
+    NTFS_RACY_WINDOW_NS,
     auto_vault_key_for_tool,
     contains_embedded_secret,
     derive_vault_entropy,
+    is_racy_stat_ns,
+    ntfs_meta_sig,
     redact_secrets,
     turkish_casefold,
 )
@@ -55,15 +59,21 @@ def migrate_legacy_data_files(data_dir: pathlib.Path) -> None:
 
 
 def _atomic_write_text(path: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text via a temporary sibling file and ``os.replace``."""
+    """Atomically write UTF-8 text via a temporary sibling file and ``os.replace`` (with Windows Defender lock retry)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    prev_mtime = 0
+    with contextlib.suppress(OSError):
+        prev_mtime = path.stat().st_mtime_ns
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
             fh.write(content)
             fh.flush()
             with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            precise_ns = max((time.time_ns() // 100) * 100, prev_mtime + 100)
+            os.utime(tmp_path, ns=(precise_ns, precise_ns))
         last_err: OSError | None = None
         for attempt in range(4):
             try:
@@ -80,6 +90,38 @@ def _atomic_write_text(path: pathlib.Path, content: str) -> None:
                 tmp_path.unlink()
 
 
+def rmtree_robust(target: pathlib.Path, retries: int = 3) -> None:
+    """Remove a directory tree cleanly on Windows even when read-only (.git) files or brief Defender locks exist."""
+    def _clear_ro(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target, onexc=_clear_ro)
+        except TypeError:
+            shutil.rmtree(target, onerror=_clear_ro)
+        except OSError as exc:
+            last_err = exc
+        if not target.exists():
+            return
+        if attempt < retries - 1:
+            time.sleep(0.18 * (attempt + 1))
+    if target.exists():
+        try:
+            shutil.rmtree(target, onexc=_clear_ro)
+        except TypeError:
+            shutil.rmtree(target, onerror=_clear_ro)
+        if target.exists() and last_err is not None:
+            raise last_err
+
+
 class DATA_BLOB(ctypes.Structure):
     _fields_ = [
         ("cbData", wintypes.DWORD),
@@ -92,13 +134,7 @@ class WindowsDpapiVault:
 
     META_KEY = "__vault_meta__"
     VERIFIER_PLAINTEXT = "AICONOMY_VAULT_OK_V1"
-
-    STANDARD_KEYS: list[tuple[str, str]] = [
-        ("MESHY_API_KEY", "set_key_meshy"),
-        ("ELEVENLABS_API_KEY", "set_key_elevenlabs"),
-        ("GITHUB_TOKEN", "set_key_github"),
-        ("CONTEXT7_API_KEY", "set_key_context7"),
-    ]
+    _RACY_WINDOW_NS = NTFS_RACY_WINDOW_NS
 
     def __init__(self, vault_file: pathlib.Path) -> None:
         self.vault_file = vault_file
@@ -107,8 +143,34 @@ class WindowsDpapiVault:
         self._lock = threading.RLock()
         self._cached_protected: bool | None = None
         self._read_failed: bool = False
-        self._unlocked_cache_sig: tuple[int, int, bytes | None] | None = None
+        self._doc_gen: int = 0
+        self._own_write_sig: tuple[int, int, int, int, int, int] | None = None
+        self._raw_cache_sig: tuple[int, int, int, int, int, int] | None = None
+        self._raw_cache_doc: dict[str, Any] = {}
+        self._dec_cache_sig: tuple[int, int, int, int, int, int, int, bytes | None] | None = None
+        self._dec_cache_map: dict[str, str] = {}
+        self._unlocked_cache_sig: tuple[int, int, int, int, int, int, int, bytes | None] | None = None
         self._unlocked_cache_vals: list[str] = []
+
+    def _stat_sig(self, st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        change_ns, usn = ntfs_meta_sig(self.vault_file, include_usn=True)
+        return (
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            change_ns,
+            usn,
+            st.st_size,
+            st.st_ino,
+        )
+
+    def _invalidate_caches(self) -> None:
+        self._doc_gen += 1
+        self._raw_cache_sig = None
+        self._raw_cache_doc = {}
+        self._dec_cache_sig = None
+        self._dec_cache_map = {}
+        self._unlocked_cache_sig = None
+        self._unlocked_cache_vals = []
 
     @staticmethod
     def _free_local_blob(ptr: Any) -> None:
@@ -189,10 +251,30 @@ class WindowsDpapiVault:
 
     def _read_raw_doc(self, *, strict: bool = False) -> dict[str, Any]:
         with self._lock:
-            if not self.vault_file.exists():
+            st = None
+            try:
+                st = self.vault_file.stat()
+            except FileNotFoundError:
+                self._invalidate_caches()
                 self._read_failed = False
                 self._cached_protected = False
                 return {}
+            except OSError:
+                st = None
+
+            if not strict and st is not None and not self._read_failed:
+                cur_sig = self._stat_sig(st)
+                if self._own_write_sig is not None and cur_sig != self._own_write_sig:
+                    self._own_write_sig = None
+                is_trusted = (
+                    cur_sig == self._own_write_sig
+                    or not is_racy_stat_ns(
+                        time.time_ns(), cur_sig[0], cur_sig[1], cur_sig[2], self._RACY_WINDOW_NS
+                    )
+                )
+                if is_trusted and self._raw_cache_sig == cur_sig:
+                    return dict(self._raw_cache_doc)
+
             last_exc: Exception | None = None
             for attempt in range(5):
                 try:
@@ -202,6 +284,30 @@ class WindowsDpapiVault:
                     self._read_failed = False
                     meta = doc.get(self.META_KEY)
                     self._cached_protected = bool(isinstance(meta, dict) and meta.get("protected"))
+                    if doc != self._raw_cache_doc:
+                        self._doc_gen += 1
+                        self._dec_cache_sig = None
+                        self._dec_cache_map = {}
+                        self._unlocked_cache_sig = None
+                        self._unlocked_cache_vals = []
+                    try:
+                        st_after = self.vault_file.stat()
+                        sig_after = self._stat_sig(st_after)
+                        if self._own_write_sig is not None and sig_after != self._own_write_sig:
+                            self._own_write_sig = None
+                        if (
+                            sig_after == self._own_write_sig
+                            or not is_racy_stat_ns(
+                                time.time_ns(), sig_after[0], sig_after[1], sig_after[2], self._RACY_WINDOW_NS
+                            )
+                        ):
+                            self._raw_cache_sig = sig_after
+                        else:
+                            self._raw_cache_sig = None
+                        self._raw_cache_doc = dict(doc)
+                    except OSError:
+                        self._raw_cache_sig = None
+                        self._raw_cache_doc = {}
                     return doc
                 except OSError as exc:
                     last_exc = exc
@@ -211,6 +317,7 @@ class WindowsDpapiVault:
                 except Exception as exc:
                     last_exc = exc
                     break
+            self._invalidate_caches()
             self._read_failed = True
             if strict:
                 raise (last_exc if last_exc is not None else OSError("Unable to read encrypted vault file."))
@@ -222,7 +329,14 @@ class WindowsDpapiVault:
             meta = doc.get(self.META_KEY)
             self._cached_protected = bool(isinstance(meta, dict) and meta.get("protected"))
             self._read_failed = False
-            self._unlocked_cache_sig = None
+            self._invalidate_caches()
+            try:
+                sig_after = self._stat_sig(self.vault_file.stat())
+                self._own_write_sig = sig_after
+                self._raw_cache_sig = sig_after
+                self._raw_cache_doc = dict(doc)
+            except OSError:
+                self._own_write_sig = None
 
     def _read_map(self, *, strict: bool = False) -> dict[str, str]:
         with self._lock:
@@ -245,7 +359,10 @@ class WindowsDpapiVault:
     def lock(self) -> None:
         with self._lock:
             self._entropy = None
+            self._dec_cache_sig = None
+            self._dec_cache_map = {}
             self._unlocked_cache_sig = None
+            self._unlocked_cache_vals = []
 
     def unlock(self, passphrase: str) -> bool:
         with self._lock:
@@ -255,6 +372,8 @@ class WindowsDpapiVault:
             meta = doc.get(self.META_KEY)
             if not isinstance(meta, dict) or not meta.get("protected"):
                 self._entropy = None
+                self._dec_cache_sig = None
+                self._dec_cache_map = {}
                 self._unlocked_cache_sig = None
                 return True
             if not passphrase:
@@ -271,6 +390,8 @@ class WindowsDpapiVault:
                         cand = derive_vault_entropy(cand_pw, salt)
                         if self._unprotect(verifier, entropy=cand) == self.VERIFIER_PLAINTEXT:
                             self._entropy = cand
+                            self._dec_cache_sig = None
+                            self._dec_cache_map = {}
                             self._unlocked_cache_sig = None
                             return True
                     except Exception:
@@ -278,29 +399,6 @@ class WindowsDpapiVault:
             except Exception:
                 return False
             return False
-
-    def unlock_with_entropy_hex(self, entropy_hex: str) -> bool:
-        """Unlock in-memory using a hex entropy key received over the user-scoped IPC pipe."""
-        with self._lock:
-            doc = self._read_raw_doc(strict=False)
-            if self._read_failed:
-                return False
-            meta = doc.get(self.META_KEY)
-            if not isinstance(meta, dict) or not meta.get("protected"):
-                return True
-            try:
-                cand = bytes.fromhex(entropy_hex.strip())
-                if self._unprotect(str(meta["verifier"]), entropy=cand) == self.VERIFIER_PLAINTEXT:
-                    self._entropy = cand
-                    self._unlocked_cache_sig = None
-                    return True
-            except Exception:
-                return False
-            return False
-
-    def export_entropy_hex(self) -> str:
-        with self._lock:
-            return self._entropy.hex() if self._entropy else ""
 
     def set_passphrase(self, new_passphrase: str, current_passphrase: str = "") -> bool:
         """Enable, change, or clear (when new_passphrase == '') the vault Master Passphrase."""
@@ -360,15 +458,29 @@ class WindowsDpapiVault:
 
     def get_secret(self, key_name: str) -> str:
         with self._lock:
-            if self.is_locked():
+            if not key_name or self.is_locked():
                 return ""
-            enc = self._read_map().get(key_name)
+            secret_map = self._read_map()
+            raw_sig = self._raw_cache_sig
+            if raw_sig is not None:
+                dec_sig = (*raw_sig, self._doc_gen, self._entropy)
+                if self._dec_cache_sig != dec_sig:
+                    self._dec_cache_sig = dec_sig
+                    self._dec_cache_map = {}
+                if key_name in self._dec_cache_map:
+                    return self._dec_cache_map[key_name]
+            enc = secret_map.get(key_name)
             if not enc:
+                if raw_sig is not None:
+                    self._dec_cache_map[key_name] = ""
                 return ""
             try:
-                return self._unprotect(enc, entropy=self._entropy)
+                plain = self._unprotect(enc, entropy=self._entropy)
             except Exception:
-                return ""
+                plain = ""
+            if raw_sig is not None:
+                self._dec_cache_map[key_name] = plain
+            return plain
 
     def has_secret(self, key_name: str) -> bool:
         with self._lock:
@@ -380,34 +492,20 @@ class WindowsDpapiVault:
         with self._lock:
             if self.is_locked():
                 return []
-            try:
-                st = self.vault_file.stat() if self.vault_file.is_file() else None
-            except OSError:
-                st = None
-            sig = (st.st_mtime_ns if st else 0, st.st_size if st else 0, self._entropy)
-            if self._unlocked_cache_sig == sig:
+            secret_map = self._read_map()
+            raw_sig = self._raw_cache_sig
+            sig = (*raw_sig, self._doc_gen, self._entropy) if raw_sig is not None else None
+            if sig is not None and self._unlocked_cache_sig == sig:
                 return list(self._unlocked_cache_vals)
             vals: list[str] = []
-            for k in self._read_map():
+            for k in secret_map:
                 v = self.get_secret(k)
                 if v:
                     vals.append(v)
-            self._unlocked_cache_sig = sig
-            self._unlocked_cache_vals = vals
+            if sig is not None:
+                self._unlocked_cache_sig = sig
+                self._unlocked_cache_vals = vals
             return list(vals)
-
-    def list_masked(self) -> dict[str, str]:
-        with self._lock:
-            out: dict[str, str] = {}
-            for k in self._read_map():
-                if self.is_locked():
-                    out[k] = f"locked{'*' * 10}"
-                    continue
-                val = self.get_secret(k)
-                if val:
-                    prefix = val[:4] if len(val) >= 8 else val[:2]
-                    out[k] = f"{prefix}{'*' * 12}"
-            return out
 
 
 class LogDatabase:
@@ -419,6 +517,7 @@ class LogDatabase:
         self.db_path = db_path
         self.vault = vault
         self._db_lock = threading.RLock()
+        self._inserts_since_prune: int = 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -475,7 +574,10 @@ class LogDatabase:
                 "INSERT INTO logs (ts, level, tool, summary, raw_detail, port) VALUES (?, ?, ?, ?, ?, ?)",
                 (ts, level, tool, safe_summary, safe_raw, port),
             )
-            self._prune_locked(conn)
+            self._inserts_since_prune += 1
+            if self._inserts_since_prune >= 100:
+                self._prune_locked(conn)
+                self._inserts_since_prune = 0
 
     def clear(self) -> None:
         with contextlib.suppress(sqlite3.Error, OSError), self._db_lock, self._connect() as conn, conn:
@@ -515,17 +617,6 @@ class LogDatabase:
             for r in rows
         ]
 
-    def latest_issue_for_tool(self, tool_name: str) -> str:
-        try:
-            with self._db_lock, self._connect() as conn:
-                row = conn.execute(
-                    "SELECT level, summary FROM logs WHERE tool = ? AND level IN ('ERR', 'WARN') ORDER BY id DESC LIMIT 1",
-                    (tool_name,),
-                ).fetchone()
-            return f"[{row[0]}] {row[1]}" if row else ""
-        except (sqlite3.Error, OSError):
-            return ""
-
     def counts_by_level(self) -> dict[str, int]:
         out = {"ERR": 0, "WARN": 0, "INFO": 0, "DBG": 0}
         with contextlib.suppress(sqlite3.Error, OSError), self._db_lock, self._connect() as conn:
@@ -550,10 +641,6 @@ class StateStore:
         self.vault = vault
         self._store_lock = threading.RLock()
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-
-    @property
-    def has_saved_state(self) -> bool:
-        return self.state_file.is_file()
 
     @staticmethod
     def _stage_secret_while_locked(meta: dict[str, Any], vk: str, plain_val: str) -> None:
@@ -685,7 +772,6 @@ class StateStore:
                 "auto_detect_apps": True,
                 "first_run_dismissed": False,
                 "projects": default_projects_map(),
-                "plugin_checked_ids": [],
                 "checked_blender_skills": [],
                 "sort_key": "enabled",
                 "sort_desc": True,

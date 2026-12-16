@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import traceback
 import urllib.error
 import urllib.parse
@@ -26,7 +27,7 @@ from .mcp_config import (
     _remove_agy_skill_mirrors,
     sync_caveman_on_disk,
 )
-from .security import build_isolated_child_env, resolve_executable_no_cwd
+from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 from .updater import get_current_app_version, parse_semver, resolve_github_latest_release_web
 
 
@@ -41,10 +42,22 @@ def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.Completed
             exe = resolved
     env = build_isolated_child_env({})
     args = [str(a) for a in cmd[1:]]
-    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        cmd_str = _prepare_windows_batch_invocation(exe, args, env)
+    with without_pyinstaller_dll_dir():
+        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+            cmd_str = _prepare_windows_batch_invocation(exe, args, env)
+            return subprocess.run(
+                cmd_str,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
         return subprocess.run(
-            cmd_str,
+            [exe, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -52,17 +65,8 @@ def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.Completed
             timeout=timeout,
             env=env,
             creationflags=NO_WINDOW,
+            close_fds=True,
         )
-    return subprocess.run(
-        [exe, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-        creationflags=NO_WINDOW,
-    )
 
 NPM_PACKAGE_MAP: dict[str, str] = {
     "bla": "bla-agents",
@@ -210,17 +214,59 @@ def _read_npm_global_installed_version(pkg_name: str, *, appdata_dir: pathlib.Pa
         return ""
 
 
+def _read_cloned_skill_pack_version(tool_id: str, *, home_dir: pathlib.Path | None = None) -> str:
+    """Read version metadata from any Git-cloned skill pack directory in ~/.agents/skills or skills_disabled."""
+    if not tool_id:
+        return ""
+    home = home_dir or pathlib.Path.home()
+    for sub in ("skills", "skills_disabled"):
+        repo_dir = home / ".agents" / sub / tool_id
+        if not repo_dir.is_dir():
+            continue
+        for rel_json in (
+            "plugin.json",
+            ".claude-plugin/plugin.json",
+            "gemini-extension.json",
+            "version.json",
+            "package.json",
+        ):
+            jf = repo_dir / rel_json
+            if jf.is_file():
+                try:
+                    data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(data, dict):
+                        ver = str(data.get("version") or "").strip().lstrip("vV")
+                        if ver:
+                            return ver
+                except Exception:
+                    pass
+        pyproj = repo_dir / "pyproject.toml"
+        if pyproj.is_file():
+            try:
+                doc = tomllib.loads(pyproj.read_text(encoding="utf-8", errors="replace"))
+                proj = doc.get("project")
+                if isinstance(proj, dict):
+                    ver = str(proj.get("version") or "").strip().lstrip("vV")
+                    if ver:
+                        return ver
+            except Exception:
+                pass
+    return ""
+
+
 def detect_installed_local_version(
     tool: ToolSpec,
     *,
     appdata_dir: pathlib.Path | None = None,
     projects_map: dict[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> str:
     """Detect the real on-disk installed version for a tool before comparing against remote registries."""
     fallback = tool.version.strip().lstrip("vV") or "1.0.0"
+    home = home_dir or pathlib.Path.home()
 
     if tool.id == "blender_skills":
-        p_json = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills" / "plugin.json"
+        p_json = home / ".gemini" / "config" / "plugins" / "blender-skills" / "plugin.json"
         if p_json.is_file():
             try:
                 disk_v = str(json.loads(p_json.read_text(encoding="utf-8")).get("version", "")).strip().lstrip("vV")
@@ -229,6 +275,14 @@ def detect_installed_local_version(
             except Exception:
                 pass
         return fallback
+
+    if (
+        not tool.mcp_server_key
+        and (tool.kind in ("skill_pack", "rule") or (tool.install_cmd or "").strip().startswith("git clone "))
+    ):
+        cloned_v = _read_cloned_skill_pack_version(tool.id, home_dir=home)
+        if cloned_v:
+            return cloned_v
 
     if tool.id == "unity_pipeline":
         candidates: list[pathlib.Path] = []
@@ -276,11 +330,6 @@ def detect_installed_local_version(
 
 def _user_agent() -> str:
     return f"AIconomy/{get_current_app_version()}"
-
-
-def _fmt_ver_short(v: str) -> str:
-    clean = v.strip().lstrip("vV")
-    return f"v{clean}" if clean else ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1622,17 +1671,20 @@ def uninstall_library_tool(
                 return False, ("uv paket adı bulunamadı." if is_tr else "Could not determine uv package."), cmd_text
             return _uninstall_uv_tool_or_fallback(clean_pkg, is_tr)
 
-        if cmd_text.startswith("git clone "):
+        if cmd_text.startswith("git clone ") or (not tool.mcp_server_key and tool.kind in ("skill_pack", "rule")):
+            agents_root = pathlib.Path.home() / ".agents"
             for sub in ("skills", "skills_disabled"):
-                p = pathlib.Path.home() / ".agents" / sub / tool.id
+                p = agents_root / sub / tool.id
                 if p.exists():
                     _force_rmtree(p)
+            _clean_managed_skills_in_dir(agents_root / "skills", owner_id=tool.id)
+            _remove_agy_skill_mirrors(agents_root / "skills", tool.id)
             _remove_agy_skill_mirrors(pathlib.Path.home() / ".gemini" / "config" / "skills", tool.id)
             if projects_map:
                 for p_str in projects_map.values():
                     _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=tool.id)
                     _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=tool.id)
-            dest_dir = pathlib.Path.home() / ".agents" / "skills" / tool.id
+            dest_dir = agents_root / "skills" / tool.id
             msg = f"Skill klasörü silindi: {dest_dir}" if is_tr else f"Removed skill folder: {dest_dir}"
             return True, msg, str(dest_dir)
 

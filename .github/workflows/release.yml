@@ -58,16 +58,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run python -m unittest tests/test_audit_regressions.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run pyinstaller --noconfirm --onefile --windowed --name "AIconomy" `
-            --icon "assets/aiconomy.ico" `
-            --add-data "version.json;." `
-            --add-data "assets;assets" `
-            --exclude-module PySide6.QtWebEngineCore `
-            --exclude-module PySide6.QtWebEngineWidgets `
-            --exclude-module PySide6.QtPdf `
-            --exclude-module PySide6.QtQml `
-            --exclude-module PySide6.QtQuick `
-            main.py
+          uv run pyinstaller --noconfirm AIconomy.spec
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist/AIconomy.exe")) { exit 1 }
           $sha = (Get-FileHash "dist/AIconomy.exe" -Algorithm SHA256).Hash.ToLower()
           [System.IO.File]::WriteAllText((Join-Path $PWD "dist/AIconomy.exe.sha256"), "$sha  AIconomy.exe`n", (New-Object System.Text.UTF8Encoding($false)))

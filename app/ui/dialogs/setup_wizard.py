@@ -1,9 +1,7 @@
 """Setup & Readiness Center dialog: guides beginners from zero installs to full Unity/Blender/AI readiness."""
 from __future__ import annotations
 
-import os
 import pathlib
-import subprocess
 import threading
 from typing import TYPE_CHECKING, Callable
 
@@ -38,7 +36,7 @@ from ...environment import (
     required_runtimes_for_tools,
     run_auto_setup_fixes,
 )
-from ...host_apps import _find_renderdoc_exe, clean_desktop_launch_env, is_unity_project_dir, launch_host_app_for_tool
+from ...host_apps import _find_renderdoc_exe, is_unity_project_dir, launch_host_app_for_tool
 from ...i18n import tr
 from ...mcp_config import unique_project_key
 from ..workers import WorkerBridge, safe_emit
@@ -63,7 +61,7 @@ class SetupWizardDialog(QDialog):
         self._show_all_runtimes = False
         self._show_all_engines = False
         self._snapshot: EnvironmentSnapshot | None = initial_snapshot
-        self._bridge = WorkerBridge()
+        self._bridge = WorkerBridge(self)
         self._bridge.env_scan_done.connect(self._on_scan_done)
         self._bridge.setup_action_done.connect(self._on_action_done)
 
@@ -230,7 +228,7 @@ class SetupWizardDialog(QDialog):
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
         if ok and getattr(self.main_win, "sync_live_environment", True):
-            self.main_win._sync_live_environment_async(target_tools=list(self.main_win.workspace_tools()))
+            self.main_win.runtime_ctrl.sync_live_environment_async(target_tools=list(self.main_win.workspace_tools()))
         self.refresh_scan()
 
     def _run_auto_fix_all(self) -> None:
@@ -283,12 +281,11 @@ class SetupWizardDialog(QDialog):
         self.refresh_scan()
 
     def _open_unity_hub(self, hub_exe: str) -> None:
-        if not hub_exe or not os.path.isfile(hub_exe):
-            open_official_download("unity")
-            return
+        from ...host_apps import open_unity_hub
+
         try:
-            subprocess.Popen([hub_exe], env=clean_desktop_launch_env())
-            self.status_lbl.setText(tr(self.lang, "setup_hub_launched"))
+            if open_unity_hub(hub_exe):
+                self.status_lbl.setText(tr(self.lang, "setup_hub_launched"))
         except Exception as exc:
             self.status_lbl.setText(str(exc))
 
@@ -699,17 +696,19 @@ class SetupWizardDialog(QDialog):
                     ba_badge, ba_kind = f"{tr(lang, 'setup_st_installed')}{ver_suffix}", "ok"
                     ba_sub = b.addon_paths[0] if b.addon_paths else "blender_mcp.py"
                 elif b.addon_installed and b.addon_outdated:
-                    ba_badge = (
-                        f"Eski (v{b.addon_version} / p{b.addon_protocol} -> p{b.expected_protocol})"
-                        if lang == "tr"
-                        else f"Outdated (v{b.addon_version} / p{b.addon_protocol} -> p{b.expected_protocol})"
+                    ba_badge = tr(
+                        lang,
+                        "setup_st_addon_outdated",
+                        ver=b.addon_version,
+                        cur=b.addon_protocol,
+                        exp=b.expected_protocol,
                     )
                     ba_kind = "warn"
                     ba_sub = b.addon_paths[0] if b.addon_paths else "blender_mcp.py"
                     if b.installed:
                         ba_btns.append(
                             (
-                                "Eklentiyi Güncelle" if lang == "tr" else "Update Addon",
+                                tr(lang, "setup_btn_update_addon"),
                                 "primaryBtn",
                                 lambda bexe=b.exe_path: self._run_bg_action(
                                     "install_blender_addon",

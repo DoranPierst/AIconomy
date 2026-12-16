@@ -98,10 +98,10 @@ class RuntimeController:
         win.runtime_started = new_state == "running"
         self.apply_runtime_button_visuals()
         win._rebuild_tray_menu()
-        if hasattr(win, "token_summary_lbl") and hasattr(win, "table"):
+        if hasattr(win, "token_summary_btn") and hasattr(win, "table"):
             active_tok, saved_tok = win._calculate_token_economy()
             tok_key = "token_summary" if win.runtime_started else "token_summary_stopped"
-            win.token_summary_lbl.setText(
+            win.token_summary_btn.setText(
                 tr(win.lang, tok_key, act=fmt_tokens(active_tok), sav=fmt_tokens(saved_tok))
             )
 
@@ -374,8 +374,8 @@ class RuntimeController:
 
         self.set_runtime_ui_state(target_state)
         win._refresh_table()
-        win._refresh_host_dep_banner()
-        win._update_vram_bar()
+        win.host_ctrl.refresh_host_dep_banner()
+        win.host_ctrl.update_vram_bar()
         if summary_msg:
             win.logs.add("INFO", tr(win.lang, "log_src_runtime"), summary_msg)
             win._refresh_logs_tab()
@@ -519,6 +519,8 @@ class RuntimeController:
                     out.append((x.id, ok, h_state, ping_str, ms, detail, loc_detail))
             if win._runtime_epoch != epoch_snap:
                 return
+            if win.sync_live_environment:
+                win._dup_rescan_pending = True
             if measured_schemas:
                 safe_emit(win.bridge.schema_measure_done, measured_schemas, len(measured_schemas))
             if win.lang == eff_lang:

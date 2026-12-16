@@ -26,17 +26,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [3/3] Building AIconomy.exe...
-uv run pyinstaller --noconfirm --onefile --windowed --name "AIconomy" ^
-  --icon "assets/aiconomy.ico" ^
-  --add-data "version.json;." ^
-  --add-data "assets;assets" ^
-  --exclude-module PySide6.QtWebEngineCore ^
-  --exclude-module PySide6.QtWebEngineWidgets ^
-  --exclude-module PySide6.QtPdf ^
-  --exclude-module PySide6.QtQml ^
-  --exclude-module PySide6.QtQuick ^
-  main.py
+echo [3/3] Building AIconomy.exe from single-source AIconomy.spec...
+uv run pyinstaller --noconfirm AIconomy.spec
 if errorlevel 1 (
   echo ERROR: PyInstaller build failed!
   exit /b 1

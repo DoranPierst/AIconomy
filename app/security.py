@@ -1,11 +1,44 @@
 """Security primitives: secret redaction, least-privilege env scrubbing, and PBKDF2 vault entropy."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
+import sys
+import threading
 import urllib.parse
-from typing import Iterable
+from typing import Iterable, Iterator
+
+_DLL_DIR_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def without_pyinstaller_dll_dir() -> Iterator[None]:
+    """Temporarily clear Windows SetDllDirectoryW so child processes never inherit PyInstaller _MEI DLL locks.
+
+    PyInstaller's --onefile bootloader sets the process DLL search directory to ``sys._MEIPASS``.
+    Windows inherits that PEB setting across ``CreateProcessW``, causing spawned desktop apps
+    (Unity, Blender, PowerShell updater, HTTP/stdio servers, CLI tools) to load DLLs from ``_MEI*``
+    and preventing PyInstaller from removing its temp folder on exit/self-update.
+    """
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        yield
+        return
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(32768)
+    with _DLL_DIR_LOCK:
+        n = int(k32.GetDllDirectoryW(len(buf), buf) or 0)
+        prev = buf.value if n > 0 else None
+        if prev:
+            k32.SetDllDirectoryW(None)
+        try:
+            yield
+        finally:
+            if prev:
+                k32.SetDllDirectoryW(prev)
 
 PBKDF2_ITERATIONS: int = 600_000
 
@@ -275,12 +308,45 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     return out
 
 
+_PYINSTALLER_LEAK_VARS: tuple[str, ...] = (
+    "_MEIPASS",
+    "_MEIPASS2",
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+)
+
+
+def strip_pyinstaller_env(env: dict[str, str]) -> dict[str, str]:
+    """Strip PyInstaller _MEI*/_PYI_*/Qt loader vars and _MEI PATH entries from ``env`` in-place."""
+    meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
+    for k in _PYINSTALLER_LEAK_VARS:
+        env.pop(k, None)
+    for k in [key for key in list(env.keys()) if key.upper().startswith(("_PYI_", "_MEI"))]:
+        env.pop(k, None)
+    raw_path = env.get("PATH", "")
+    if meipass:
+        norm_mei = os.path.normcase(os.path.abspath(meipass))
+        kept = [
+            p
+            for p in raw_path.split(os.pathsep)
+            if p and not os.path.normcase(os.path.abspath(p.strip('"'))).startswith(norm_mei)
+        ]
+        env["PATH"] = os.pathsep.join(kept)
+    elif "_mei" in raw_path.lower():
+        kept = [p for p in raw_path.split(os.pathsep) if p and "_mei" not in p.lower()]
+        env["PATH"] = os.pathsep.join(kept)
+    return env
+
+
 def build_isolated_child_env(
     allowed_Tool_env: dict[str, str],
     allowed_secret_key: str = "",
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return a child process environment with unrelated host API keys/tokens and hijack hooks scrubbed."""
+    """Return a child process environment with unrelated host API keys/tokens, hijack hooks, and PyInstaller _MEI leaks scrubbed."""
     src = dict(os.environ if base_env is None else base_env)
     keep_upper = {k.upper() for k in allowed_Tool_env}
     if allowed_secret_key:
@@ -300,8 +366,120 @@ def build_isolated_child_env(
                 continue
         cleaned[k] = v
 
+    strip_pyinstaller_env(cleaned)
     cleaned["npm_config_ignore_scripts"] = "true"
     if os.name == "nt":
         cleaned["NoDefaultCurrentDirectoryInExePath"] = "1"
     cleaned.update(allowed_Tool_env)
     return cleaned
+
+
+NTFS_RACY_WINDOW_NS: int = 100_000_000
+_FILETIME_UNIX_EPOCH_TICKS: int = 116_444_736_000_000_000
+_FSCTL_READ_FILE_USN_DATA: int = 0x000900EB
+
+if os.name == "nt":
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    class _FILE_BASIC_INFO(_ct.Structure):
+        _fields_ = [
+            ("CreationTime", _ct.c_int64),
+            ("LastAccessTime", _ct.c_int64),
+            ("LastWriteTime", _ct.c_int64),
+            ("ChangeTime", _ct.c_int64),
+            ("FileAttributes", _wt.DWORD),
+        ]
+
+    _NTFS_K32 = _ct.WinDLL("kernel32", use_last_error=True)
+    _NTFS_K32.CreateFileW.argtypes = [
+        _wt.LPCWSTR,
+        _wt.DWORD,
+        _wt.DWORD,
+        _ct.c_void_p,
+        _wt.DWORD,
+        _wt.DWORD,
+        _wt.HANDLE,
+    ]
+    _NTFS_K32.CreateFileW.restype = _wt.HANDLE
+    _NTFS_K32.GetFileInformationByHandleEx.argtypes = [
+        _wt.HANDLE,
+        _ct.c_int,
+        _ct.c_void_p,
+        _wt.DWORD,
+    ]
+    _NTFS_K32.GetFileInformationByHandleEx.restype = _wt.BOOL
+    _NTFS_K32.DeviceIoControl.argtypes = [
+        _wt.HANDLE,
+        _wt.DWORD,
+        _ct.c_void_p,
+        _wt.DWORD,
+        _ct.c_void_p,
+        _wt.DWORD,
+        _ct.POINTER(_wt.DWORD),
+        _ct.c_void_p,
+    ]
+    _NTFS_K32.DeviceIoControl.restype = _wt.BOOL
+    _NTFS_K32.CloseHandle.argtypes = [_wt.HANDLE]
+    _NTFS_K32.CloseHandle.restype = _wt.BOOL
+    _INVALID_HANDLE_VALUES = (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+
+
+def ntfs_meta_sig(path: os.PathLike[str] | str, *, include_usn: bool = True) -> tuple[int, int]:
+    """Return ``(change_time_ns, usn)`` from a single attribute-only Win32 handle (non-blocking, non-admin).
+
+    ``usn`` (NTFS/ReFS Update Sequence Number via ``FSCTL_READ_FILE_USN_DATA``) advances monotonically on every file
+    mutation — even when ``CopyFile2`` / ``shutil.copy2`` or ``os.utime`` copies backdated ``LastWriteTime`` and ``ChangeTime``.
+    """
+    if os.name != "nt":
+        return (0, 0)
+    try:
+        p_str = os.fspath(path)
+        h = _NTFS_K32.CreateFileW(p_str, 0x80, 7, None, 3, 0x02000000, None)
+        if (not h or h in _INVALID_HANDLE_VALUES) and len(p_str) >= 248 and not p_str.startswith("\\\\"):
+            h = _NTFS_K32.CreateFileW("\\\\?\\" + os.path.abspath(p_str), 0x80, 7, None, 3, 0x02000000, None)
+        if not h or h in _INVALID_HANDLE_VALUES:
+            return (0, 0)
+        try:
+            change_ns = 0
+            info = _FILE_BASIC_INFO()
+            if (
+                _NTFS_K32.GetFileInformationByHandleEx(h, 0, _ct.byref(info), _ct.sizeof(info))
+                and info.ChangeTime > _FILETIME_UNIX_EPOCH_TICKS
+            ):
+                change_ns = int((info.ChangeTime - _FILETIME_UNIX_EPOCH_TICKS) * 100)
+            usn = 0
+            if include_usn:
+                buf = _ct.create_string_buffer(128)
+                ret = _wt.DWORD(0)
+                if _NTFS_K32.DeviceIoControl(
+                    h, _FSCTL_READ_FILE_USN_DATA, None, 0, buf, 128, _ct.byref(ret), None
+                ) and ret.value >= 32:
+                    raw = buf.raw
+                    major = int.from_bytes(raw[4:6], "little", signed=False)
+                    if major == 2:
+                        usn = int.from_bytes(raw[24:32], "little", signed=True)
+                    elif major == 3 and ret.value >= 48:
+                        usn = int.from_bytes(raw[40:48], "little", signed=True)
+            return (change_ns, usn)
+        finally:
+            _NTFS_K32.CloseHandle(h)
+    except Exception:
+        return (0, 0)
+
+
+def is_racy_stat_ns(
+    now_ns: int,
+    mtime_ns: int,
+    ctime_ns: int = 0,
+    change_ns: int = 0,
+    window_ns: int = NTFS_RACY_WINDOW_NS,
+) -> bool:
+    """Return True if any file/directory timestamp falls inside the active NTFS kernel tick window."""
+    if mtime_ns <= 0 or abs(now_ns - mtime_ns) <= window_ns:
+        return True
+    if ctime_ns > 0 and abs(now_ns - ctime_ns) <= window_ns:
+        return True
+    if change_ns > 0 and abs(now_ns - change_ns) <= window_ns:
+        return True
+    return False

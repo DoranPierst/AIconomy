@@ -53,9 +53,14 @@ class LogsTabMixin:
         self.log_lvl_cmb.currentIndexChanged.connect(self._refresh_logs_tab)
         top.addWidget(self.log_lvl_cmb)
 
+        self._log_search_debounce = QTimer(self)
+        self._log_search_debounce.setSingleShot(True)
+        self._log_search_debounce.setInterval(150)
+        self._log_search_debounce.timeout.connect(self._refresh_logs_tab)
+
         self.log_search_inp = QLineEdit()
         self.log_search_inp.setPlaceholderText(tr(self.lang, "log_search_ph"))
-        self.log_search_inp.textChanged.connect(self._refresh_logs_tab)
+        self.log_search_inp.textChanged.connect(lambda _txt: self._log_search_debounce.start())
         top.addWidget(self.log_search_inp, stretch=1)
 
         self.btn_log_wipe = QPushButton(tr(self.lang, "log_clear_all"))
@@ -194,7 +199,7 @@ class LogsTabMixin:
                 fix_btn.setFixedHeight(24)
                 fix_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 fix_btn.setToolTip(f"{plan.label}\n{plan.detail}")
-                fix_btn.clicked.connect(lambda _=False, p=plan: self._run_log_auto_heal(p))
+                fix_btn.clicked.connect(lambda _=False, p=plan: self.health_ctrl.run_log_auto_heal(p))
                 act_l.addWidget(fix_btn)
                 self.log_table.setCellWidget(i, 5, act_w)
             else:
@@ -206,9 +211,10 @@ class LogsTabMixin:
 
     def _jump_to_error_logs(self) -> None:
         idx = self.log_lvl_cmb.findData("ERR")
-        if idx >= 0:
+        if idx >= 0 and self.log_lvl_cmb.currentIndex() != idx:
             self.log_lvl_cmb.setCurrentIndex(idx)
-        self._refresh_logs_tab()
+        else:
+            self._refresh_logs_tab()
         self._set_log_checks("issues_only")
         self.tabs.setCurrentIndex(2)
         if self.log_table.rowCount() > 0:
@@ -270,7 +276,7 @@ class LogsTabMixin:
         selected_entries.sort(key=lambda x: int(x["id"]))
 
         gpu_relevant = bool(
-            (hasattr(self, "_should_show_trellis_controls") and self._should_show_trellis_controls())
+            (hasattr(self, "host_ctrl") and self.host_ctrl.should_show_trellis_controls())
             or any(
                 any(k in f"{e.get('tool', '')} {e.get('summary', '')} {e.get('raw_detail', '')}".lower() for k in ("trellis", "vram", "cuda", "gpu"))
                 for e in selected_entries
@@ -314,7 +320,7 @@ class LogsTabMixin:
 
     def _on_selected_log_fix_clicked(self) -> None:
         if self._selected_heal_plan is not None:
-            self._run_log_auto_heal(self._selected_heal_plan)
+            self.health_ctrl.run_log_auto_heal(self._selected_heal_plan)
 
     def _on_log_row_selected(self) -> None:
         idxs = self.log_table.selectionModel().selectedRows()

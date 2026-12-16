@@ -13,16 +13,27 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
-from .security import build_isolated_child_env, resolve_executable_no_cwd, split_postgres_uri_secret
+from .security import (
+    NTFS_RACY_WINDOW_NS,
+    build_isolated_child_env,
+    is_racy_stat_ns,
+    ntfs_meta_sig,
+    resolve_executable_no_cwd,
+    split_postgres_uri_secret,
+    without_pyinstaller_dll_dir,
+)
 from .storage import VAULT_FILENAME, WindowsDpapiVault
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 BRIDGE_MANIFEST_FILENAME = "aiconomy-bridge-specs.json"
 BRIDGE_EXE_NAME = "aiconomy-bridge.exe"
-_BRIDGE_VERIFIED_SIGS: dict[str, tuple[str, int, int]] = {}
-_PEER_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_BridgeFileSig = tuple[int, int, int, int, int, int]
+_BRIDGE_CACHE_LOCK = threading.Lock()
+_BRIDGE_VERIFIED_SIGS: dict[str, tuple[str, _BridgeFileSig]] = {}
+_PEER_HASH_CACHE: dict[str, tuple[_BridgeFileSig, str]] = {}
 _ACTIVE_JOB_HANDLE: int = 0
 
 
@@ -166,16 +177,40 @@ def _find_csc_compiler() -> pathlib.Path | None:
     return None
 
 
+def _bridge_file_sig(path: pathlib.Path) -> _BridgeFileSig | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    change_ns, usn = ntfs_meta_sig(path, include_usn=True)
+    return (st.st_mtime_ns, st.st_ctime_ns, change_ns, usn, st.st_size, st.st_ino)
+
+
 def _hash_file_sha256_cached(path: pathlib.Path) -> str:
     try:
         resolved = path.resolve()
-        st = resolved.stat()
+        sig = _bridge_file_sig(resolved)
+        if sig is None:
+            return ""
         key = str(resolved)
-        cached = _PEER_HASH_CACHE.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2]
+        racy = is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+        if not racy:
+            with _BRIDGE_CACHE_LOCK:
+                cached = _PEER_HASH_CACHE.get(key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
         digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        _PEER_HASH_CACHE[key] = (st.st_mtime_ns, st.st_size, digest)
+        sig_after = _bridge_file_sig(resolved) if not racy else None
+        can_cache = bool(
+            not racy
+            and sig_after == sig
+            and not is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+        )
+        with _BRIDGE_CACHE_LOCK:
+            if can_cache:
+                _PEER_HASH_CACHE[key] = (sig, digest)
+            else:
+                _PEER_HASH_CACHE.pop(key, None)
         return digest
     except OSError:
         return ""
@@ -206,8 +241,6 @@ def verify_bridge_binary_hash(exe_path: pathlib.Path, data_dir: pathlib.Path) ->
 
 def _replace_exe_safely(src_or_tmp: pathlib.Path, dst_exe: pathlib.Path) -> bool:
     """Replace ``dst_exe`` safely, retrying across transient Windows Defender scan locks and NTFS image locks."""
-    import time
-
     old_exe = dst_exe.with_suffix(".exe.old")
     try:
         old_exe.unlink(missing_ok=True)
@@ -264,13 +297,11 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
 
     dst_key = str(dst_exe.resolve())
     if dst_exe.is_file():
-        try:
-            st = dst_exe.stat()
-            cached_v = _BRIDGE_VERIFIED_SIGS.get(dst_key)
-            if cached_v == (desired_sig, st.st_mtime_ns, st.st_size):
-                return dst_exe
-        except OSError:
-            pass
+        sig = _bridge_file_sig(dst_exe)
+        if sig is not None and not is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS):
+            with _BRIDGE_CACHE_LOCK:
+                if _BRIDGE_VERIFIED_SIGS.get(dst_key) == (desired_sig, sig):
+                    return dst_exe
 
     needs_rebuild = True
     if sha_file.is_file() and dst_exe.is_file():
@@ -308,15 +339,18 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
                         f"/out:{tmp_exe}",
                         str(cs_src),
                     ]
-                    proc = subprocess.run(
-                        csc_args,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=30,
-                        creationflags=NO_WINDOW,
-                    )
+                    with without_pyinstaller_dll_dir():
+                        proc = subprocess.run(
+                            csc_args,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=30,
+                            env=build_isolated_child_env({}),
+                            creationflags=NO_WINDOW,
+                            close_fds=True,
+                        )
                     built_ok = proc.returncode == 0 and tmp_exe.is_file()
                 except Exception:
                     built_ok = False
@@ -326,7 +360,9 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
 
         if built_ok and _replace_exe_safely(tmp_exe, dst_exe):
             try:
-                _PEER_HASH_CACHE.pop(dst_key, None)
+                with _BRIDGE_CACHE_LOCK:
+                    _PEER_HASH_CACHE.pop(dst_key, None)
+                    _BRIDGE_VERIFIED_SIGS.pop(dst_key, None)
                 exe_sha = _hash_file_sha256_cached(dst_exe)
                 if exe_sha:
                     sha_file.write_text(f"{desired_sig}|exe_sha256:{exe_sha}\n", encoding="utf-8")
@@ -338,23 +374,30 @@ def ensure_fast_bridge_binary(data_dir: pathlib.Path | None = None) -> pathlib.P
 
     for attempt in range(2):
         try:
-            ping = subprocess.run(
-                [str(dst_exe), "--ping"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                creationflags=NO_WINDOW,
-            )
+            with without_pyinstaller_dll_dir():
+                ping = subprocess.run(
+                    [str(dst_exe), "--ping"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                    env=build_isolated_child_env({}),
+                    creationflags=NO_WINDOW,
+                    close_fds=True,
+                )
             if ping.returncode == 0 and "AICONOMY_BRIDGE_OK" in ping.stdout:
-                st = dst_exe.stat()
-                _BRIDGE_VERIFIED_SIGS[dst_key] = (desired_sig, st.st_mtime_ns, st.st_size)
+                sig = _bridge_file_sig(dst_exe)
+                with _BRIDGE_CACHE_LOCK:
+                    if sig is not None and not is_racy_stat_ns(
+                        time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS
+                    ):
+                        _BRIDGE_VERIFIED_SIGS[dst_key] = (desired_sig, sig)
+                    else:
+                        _BRIDGE_VERIFIED_SIGS.pop(dst_key, None)
                 return dst_exe
         except Exception:
             if attempt == 0:
-                import time
-
                 time.sleep(0.25)
     return None
 
@@ -529,16 +572,18 @@ def _resolve_oauth_cli_token(oauth_cli: str, oauth_targs: list[str]) -> str:
             if is_batch
             else [cli_exe, *oauth_targs]
         )
-        proc = subprocess.run(
-            popen_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=4,
-            env=child_env,
-            creationflags=NO_WINDOW,
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.run(
+                popen_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+                env=child_env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip().splitlines()[0].strip()
     except Exception:
@@ -707,14 +752,16 @@ def run_mcp_exec_cli(argv: list[str]) -> int:
 
     _ensure_kill_on_close_job()
     try:
-        proc = subprocess.Popen(
-            popen_args,
-            stdin=_valid_stdio_stream(getattr(sys, "stdin", None)),
-            stdout=_valid_stdio_stream(getattr(sys, "stdout", None)),
-            stderr=_valid_stdio_stream(getattr(sys, "stderr", None)),
-            env=child_env,
-            creationflags=NO_WINDOW,
-        )
+        with without_pyinstaller_dll_dir():
+            proc = subprocess.Popen(
+                popen_args,
+                stdin=_valid_stdio_stream(getattr(sys, "stdin", None)),
+                stdout=_valid_stdio_stream(getattr(sys, "stdout", None)),
+                stderr=_valid_stdio_stream(getattr(sys, "stderr", None)),
+                env=child_env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
         _attach_kill_on_close_job(proc)
         return int(proc.wait())
     except FileNotFoundError:

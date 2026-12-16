@@ -26,20 +26,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..auto_heal import HealPlan
 from ..catalog import (
     AI_CLIENTS,
-    DEFAULT_ACTIVE_BLENDER_SKILLS,
+    BLENDER_SKILLS_94,
     ToolSpec,
     build_default_catalog,
-    get_default_tool_spec,
 )
 from ..duplicate_detector import DuplicateScanReport
 from ..environment import EnvironmentSnapshot
 from ..i18n import SUPPORTED_LANGUAGES, normalize_language, tr
 from ..mcp_config import detect_installed_ai_clients
 from ..oauth import supports_oauth
-from ..plugins import PluginCheckResult
 from ..processes import resolve_disk_location
 from ..storage import (
     LOG_DB_FILENAME,
@@ -130,28 +127,29 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.update_ctrl = UpdateController(self)
         self.host_ctrl = HostController(self)
 
-        self.bridge = WorkerBridge()
-        self.bridge.health_done.connect(self._on_health_results)
-        self.bridge.plugin_check_done.connect(self._on_plugin_check_done)
-        self.bridge.update_progress.connect(self._on_update_progress)
-        self.bridge.update_item_done.connect(self._on_update_item_done)
-        self.bridge.update_all_done.connect(self._on_update_all_done)
-        self.bridge.app_check_done.connect(self._on_bg_app_check_done)
-        self.bridge.vram_done.connect(self._on_vram_done)
-        self.bridge.dcc_done.connect(self._on_dcc_done)
-        self.bridge.port_kill_done.connect(self._on_port_kill_done)
-        self.bridge.runtime_transition_done.connect(self._on_runtime_transition_done)
-        self.bridge.lib_install_progress.connect(self._on_lib_install_progress)
-        self.bridge.lib_install_item_done.connect(self._on_lib_install_item_done)
-        self.bridge.lib_install_all_done.connect(self._on_lib_install_all_done)
-        self.bridge.lib_uninstall_done.connect(self._on_lib_uninstall_done)
-        self.bridge.schema_measure_done.connect(self._on_bg_schema_measure_done)
-        self.bridge.auto_heal_done.connect(self._on_auto_heal_done)
-        self.bridge.remote_catalog_done.connect(self._on_remote_catalog_done)
+        self.bridge = WorkerBridge(self)
+        self.bridge.health_done.connect(self.health_ctrl.on_health_results)
+        self.bridge.plugin_check_done.connect(self.update_ctrl.on_plugin_check_done)
+        self.bridge.update_progress.connect(self.update_ctrl.on_update_progress)
+        self.bridge.update_item_done.connect(self.update_ctrl.on_update_item_done)
+        self.bridge.update_all_done.connect(self.update_ctrl.on_update_all_done)
+        self.bridge.app_check_done.connect(self.update_ctrl.on_bg_app_check_done)
+        self.bridge.vram_done.connect(self.host_ctrl.on_vram_done)
+        self.bridge.vram_free_done.connect(self.host_ctrl.on_free_vram_done)
+        self.bridge.dcc_done.connect(self.host_ctrl.on_dcc_done)
+        self.bridge.port_kill_done.connect(self.health_ctrl.on_port_kill_done)
+        self.bridge.runtime_transition_done.connect(self.runtime_ctrl.on_runtime_transition_done)
+        self.bridge.lib_install_progress.connect(self.update_ctrl.on_lib_install_progress)
+        self.bridge.lib_install_item_done.connect(self.update_ctrl.on_lib_install_item_done)
+        self.bridge.lib_install_all_done.connect(self.update_ctrl.on_lib_install_all_done)
+        self.bridge.lib_uninstall_done.connect(self.update_ctrl.on_lib_uninstall_done)
+        self.bridge.schema_measure_done.connect(self.runtime_ctrl.on_bg_schema_measure_done)
+        self.bridge.auto_heal_done.connect(self.health_ctrl.on_auto_heal_done)
+        self.bridge.remote_catalog_done.connect(self.update_ctrl.on_remote_catalog_done)
         self.bridge.sync_configs_done.connect(self._on_sync_configs_done)
-        self.bridge.env_scan_done.connect(self._on_bg_env_scan_done)
-        self.bridge.setup_action_done.connect(self._on_bg_setup_action_done)
-        self.bridge.dup_scan_done.connect(self._on_duplicate_scan_done)
+        self.bridge.env_scan_done.connect(self.host_ctrl.on_bg_env_scan_done)
+        self.bridge.setup_action_done.connect(self.host_ctrl.on_bg_setup_action_done)
+        self.bridge.dup_scan_done.connect(self.health_ctrl.on_duplicate_scan_done)
 
         self._installing_tool_ids: set[str] = set()
         self._uninstalling_tool_ids: set[str] = set()
@@ -182,7 +180,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._sync_debounce = QTimer(self)
         self._sync_debounce.setSingleShot(True)
         self._sync_debounce.setInterval(400)
-        self._sync_debounce.timeout.connect(self._flush_live_sync)
+        self._sync_debounce.timeout.connect(self.runtime_ctrl.flush_live_sync)
 
         self.checked_log_ids: set[int] = set()
         self.log_row_checks: dict[int, QCheckBox] = {}
@@ -226,24 +224,24 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._rebuild_profile_combo()
         self._refresh_table()
         _report_init(68, "splash_step_plugins", "splash_det_plugins", n=len(self.tools))
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._refresh_logs_tab()
-        self._update_vram_bar()
+        self.host_ctrl.update_vram_bar()
         _report_init(82, "splash_step_probe", "splash_det_probe")
 
         app_inst = QApplication.instance()
         if app_inst is not None:
-            app_inst.aboutToQuit.connect(self._shutdown_managed_runtime_sync)
+            app_inst.aboutToQuit.connect(self.runtime_ctrl.shutdown_managed_runtime_sync)
 
         self.tick_timer = QTimer(self)
-        self.tick_timer.timeout.connect(self._on_second_tick)
+        self.tick_timer.timeout.connect(self.health_ctrl.on_second_tick)
         self.tick_timer.start(1000)
 
         # Passive startup: never auto-start services on open; probe live state first
-        QTimer.singleShot(200, self, self._run_initial_runtime_probe)
-        QTimer.singleShot(550, self, self._run_env_readiness_scan)
+        QTimer.singleShot(200, self, self.runtime_ctrl.run_initial_runtime_probe)
+        QTimer.singleShot(550, self, self.host_ctrl.run_env_readiness_scan)
         QTimer.singleShot(900, self, lambda: self.run_plugin_update_check(manual=False))
-        QTimer.singleShot(1400, self, self._run_startup_app_update_check)
+        QTimer.singleShot(1400, self, self.update_ctrl.run_startup_app_update_check)
         if self.sync_live_environment:
             QTimer.singleShot(
                 1600,
@@ -354,7 +352,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.btn_runtime.setMinimumWidth(148)
         self.btn_runtime.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_runtime.setEnabled(False)
-        self.btn_runtime.clicked.connect(self._on_runtime_btn_clicked)
+        self.btn_runtime.clicked.connect(self.runtime_ctrl.on_runtime_btn_clicked)
         top_bar.addWidget(self.btn_runtime)
 
         top_bar.addStretch()
@@ -398,7 +396,9 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
         self.btn_banner_upd = QPushButton(tr(self.lang, "banner_update_now"))
         self.btn_banner_upd.setObjectName("warnBtn")
-        self.btn_banner_upd.clicked.connect(lambda: self._open_app_update_dialog(self.latest_app_check))
+        self.btn_banner_upd.clicked.connect(
+            lambda: self.update_ctrl.open_app_update_dialog(self.latest_app_check)
+        )
         ub_lay.addWidget(self.btn_banner_upd)
         self.app_update_banner.hide()
         main_lay.addWidget(self.app_update_banner)
@@ -443,12 +443,12 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.vram_bar.hide()
         foot.addWidget(self.vram_bar)
 
-        self.vram_lbl = QLabel("")
+        self.vram_lbl = QLabel("", self)
         self.vram_lbl.hide()
 
         self.btn_vram_free = QPushButton(tr(self.lang, "vram_free"))
         self.btn_vram_free.setToolTip(tr(self.lang, "vram_free_tip"))
-        self.btn_vram_free.clicked.connect(self._handle_free_vram)
+        self.btn_vram_free.clicked.connect(self.host_ctrl.handle_free_vram)
         self.btn_vram_free.hide()
         foot.addWidget(self.btn_vram_free)
 
@@ -456,7 +456,9 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.btn_do_app_upd.setObjectName("ghostBtn")
         self.btn_do_app_upd.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_do_app_upd.setToolTip(tr(self.lang, "ver_btn_tip"))
-        self.btn_do_app_upd.clicked.connect(lambda: self._open_app_update_dialog(self.latest_app_check))
+        self.btn_do_app_upd.clicked.connect(
+            lambda: self.update_ctrl.open_app_update_dialog(self.latest_app_check)
+        )
         foot.addWidget(self.btn_do_app_upd)
 
         self.token_summary_btn = QPushButton()
@@ -464,7 +466,6 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.token_summary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.token_summary_btn.setToolTip(tr(self.lang, "token_summary_tip"))
         self.token_summary_btn.clicked.connect(self.open_token_breakdown)
-        self.token_summary_lbl = self.token_summary_btn
         foot.addWidget(self.token_summary_btn)
         main_lay.addLayout(foot)
 
@@ -472,7 +473,9 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         is_light = self.meta.get("theme", "dark") == "light"
         col = icon_color(is_light, muted=False)
         if hasattr(self, "btn_setup"):
-            self.btn_setup.setIcon(make_icon("download" if self._setup_missing_count() > 0 else "check", col, 15))
+            self.btn_setup.setIcon(
+                make_icon("download" if self.host_ctrl.setup_missing_count() > 0 else "check", col, 15)
+            )
         self.btn_diagnostics.setIcon(make_icon("activity", col, 15))
         self.btn_settings.setIcon(make_icon("sliders", col, 15))
         self.btn_more.setIcon(make_icon("more", col, 15))
@@ -493,12 +496,16 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         menu.addAction(act_reapply)
 
         act_cat = QAction(tr(self.lang, "menu_refresh_catalog"), self)
-        act_cat.triggered.connect(self._handle_refresh_remote_catalog)
+        act_cat.triggered.connect(self.update_ctrl.handle_refresh_remote_catalog)
         menu.addAction(act_cat)
 
         act_upd = QAction(tr(self.lang, "menu_check_app_update"), self)
-        act_upd.triggered.connect(self._handle_quick_check_app_update)
+        act_upd.triggered.connect(self.update_ctrl.handle_quick_check_app_update)
         menu.addAction(act_upd)
+
+        act_rep = QAction(tr(self.lang, "menu_copy_report"), self)
+        act_rep.triggered.connect(lambda: self.copy_tools_status_report(enabled_only=False))
+        menu.addAction(act_rep)
 
         menu.addSeparator()
 
@@ -531,7 +538,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             return
         self._apply_theme(mode)
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._save_state()
 
     def set_language(self, code: str) -> None:
@@ -563,13 +570,13 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._rebuild_profile_combo()
         self._rebuild_tray_menu()
         self._refresh_first_run_banner()
-        self._refresh_host_dep_banner()
+        self.host_ctrl.refresh_host_dep_banner()
         if self._latest_dup_report is not None and getattr(self._latest_dup_report, "lang", self.lang) != self.lang:
             if self.sync_live_environment:
                 self.run_duplicate_scan_async(manual=False)
-        self._refresh_duplicate_banner()
+        self.health_ctrl.refresh_duplicate_banner()
         self._refresh_table()
-        self._refresh_plugins_tab()
+        self._refresh_plugins_tab(lazy=True)
         self._refresh_logs_tab()
         self.run_health_scan()
         lang_lbl = dict(SUPPORTED_LANGUAGES).get(norm, norm)
@@ -599,12 +606,12 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.btn_new_profile.setText(tr(self.lang, "btn_new_profile"))
         self.btn_new_profile.setToolTip(tr(self.lang, "tip_new_profile"))
         self._apply_runtime_button_visuals()
-        self._update_setup_button_label()
+        self.host_ctrl.update_setup_button_label()
         self.btn_diagnostics.setText(tr(self.lang, "btn_diagnostics"))
         self.btn_settings.setText(tr(self.lang, "btn_settings"))
         self.btn_more.setToolTip(tr(self.lang, "btn_more_tip"))
         self.btn_banner_upd.setText(tr(self.lang, "banner_update_now"))
-        self._refresh_duplicate_banner()
+        self.health_ctrl.refresh_duplicate_banner()
         self.btn_vram_free.setText(tr(self.lang, "vram_free"))
         self.btn_vram_free.setToolTip(tr(self.lang, "vram_free_tip"))
         if not (self.latest_app_check and self.latest_app_check.has_update):
@@ -694,7 +701,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
             tool.last_ping = tr(self.lang, "st_ready")
         self._save_state()
         if self._runtime_state == "running" and not any(t.enabled for t in self.workspace_tools()):
-            self._set_runtime_ui_state("stopped")
+            self.runtime_ctrl.set_runtime_ui_state("stopped")
         else:
             self._apply_runtime_button_visuals()
             self._rebuild_tray_menu()
@@ -705,144 +712,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self._refresh_logs_tab()
         self._update_vram_visibility()
         fkeys = {tool.mcp_server_key} if (not tool.enabled and tool.mcp_server_key) else None
-        self._sync_live_environment_async(target_tools=[tool], force_remove_keys=fkeys)
-
-    def _toggle_client(self, tool: ToolSpec, client_code: str, checked: bool) -> None:
-        tool.clients[client_code] = checked
-        self.meta["active_profile"] = ""
-        self._rebuild_profile_combo()
-        self._save_state()
-        state_word = tr(self.lang, "client_on" if checked else "client_off").lower()
-        self._set_config_status(tr(self.lang, "msg_client_toggled", name=tool.name, code=client_code, state=state_word))
-        self._refresh_table()
-        fkeys = {tool.mcp_server_key} if (not checked and tool.mcp_server_key) else None
-        self._sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
-
-    def _update_bulk_client_buttons(self) -> None:
-        ws_tools = self.workspace_tools()
-        total = len(ws_tools)
-        is_light = self.meta.get("theme", "dark") == "light"
-        for code, full_lbl in AI_CLIENTS:
-            btn = self.bulk_client_btns.get(code)
-            if not btn:
-                continue
-            on_cnt = sum(1 for t in ws_tools if t.clients.get(code, False))
-            is_installed = code in self.installed_clients
-            btn.setText(code)
-            if total > 0 and on_cnt == total:
-                btn.setStyleSheet(
-                    "background-color: #2563eb; color: #ffffff; border: 1px solid #60a5fa; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
-                )
-            elif on_cnt > 0:
-                btn.setStyleSheet(
-                    "background-color: #dbeafe; color: #1d4ed8; border: 1px dashed #2563eb; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
-                    if is_light
-                    else "background-color: #172554; color: #bfdbfe; border: 1px dashed #3b82f6; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0px;"
-                )
-            elif not is_installed:
-                btn.setStyleSheet(
-                    "background-color: #f8fafc; color: #94a3b8; border: 1px dashed #cbd5e1; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
-                    if is_light
-                    else "background-color: #090d13; color: #475569; border: 1px dashed #1e293b; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
-                )
-            else:
-                btn.setStyleSheet(
-                    "background-color: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
-                    if is_light
-                    else "background-color: #0c1117; color: #64748b; border: 1px solid #263549; "
-                    "border-radius: 5px; font-size: 10px; font-weight: 600; padding: 0px;"
-                )
-            tip_lbl = full_lbl if is_installed else f"{full_lbl} ({tr(self.lang, 'client_not_detected')})"
-            btn.setToolTip(
-                tr(self.lang, "bulk_client_tip", full=tip_lbl, code=code, on=on_cnt, tot=total)
-            )
-
-    def _toggle_client_all(self, client_code: str, mode: str = "auto") -> None:
-        ws_tools = self.workspace_tools()
-        if mode == "auto":
-            any_on = any(t.clients.get(client_code, False) for t in ws_tools)
-            target_state = not any_on
-            for t in ws_tools:
-                t.clients[client_code] = target_state
-        elif mode == "all_on":
-            for t in ws_tools:
-                t.clients[client_code] = True
-        elif mode == "active_only":
-            for t in ws_tools:
-                t.clients[client_code] = bool(t.enabled)
-        else:
-            for t in ws_tools:
-                t.clients[client_code] = False
-
-        self.meta["active_profile"] = ""
-        self._rebuild_profile_combo()
-        self._save_state()
-        msg = tr(self.lang, "msg_bulk_client", code=client_code)
-        self.logs.add("INFO", tr(self.lang, "log_src_clients", code=client_code), msg)
-        self._set_config_status(msg)
-        self._refresh_table()
-        self._refresh_logs_tab()
-        fkeys = {t.mcp_server_key for t in ws_tools if t.mcp_server_key and not t.clients.get(client_code, False)}
-        self._sync_live_environment_async(target_tools=[], force_remove_keys=fkeys)
-
-    def _show_bulk_client_menu(self, client_code: str, btn: QPushButton, pos: Any) -> None:
-        menu = QMenu(self)
-        act_all_on = QAction(tr(self.lang, "bulk_all_on", code=client_code), self)
-        act_act_on = QAction(tr(self.lang, "bulk_active_only", code=client_code), self)
-        act_all_off = QAction(tr(self.lang, "bulk_all_off", code=client_code), self)
-        act_all_on.triggered.connect(lambda: self._toggle_client_all(client_code, "all_on"))
-        act_act_on.triggered.connect(lambda: self._toggle_client_all(client_code, "active_only"))
-        act_all_off.triggered.connect(lambda: self._toggle_client_all(client_code, "all_off"))
-        menu.addAction(act_all_on)
-        menu.addAction(act_act_on)
-        menu.addAction(act_all_off)
-        menu.exec(btn.mapToGlobal(pos))
-
-    def reset_tool_to_defaults(self, tool: ToolSpec) -> None:
-        """Reset a single tool's mode, parameters, options, scope, and client bindings to factory defaults."""
-        default_spec = get_default_tool_spec(tool.id)
-        if tool.id == "blender_skills":
-            self.active_skills = set(DEFAULT_ACTIVE_BLENDER_SKILLS)
-            self.meta["checked_blender_skills"] = []
-
-        if default_spec is not None:
-            tool.clients = dict(default_spec.clients)
-            if tool.scope_selectable:
-                tool.project_scope = default_spec.project_scope
-            tool.auth_mode = default_spec.auth_mode
-            tool.mode_index = default_spec.mode_index
-            tool.param_value = default_spec.param_value
-            tool.port = default_spec.port
-            def_opts = {o.key: o.enabled for o in default_spec.options}
-            for o in tool.options:
-                o.enabled = def_opts.get(o.key, False)
-        else:
-            tool.clients = self._default_active_clients_map()
-            if tool.scope_selectable:
-                tool.project_scope = "GLOBAL"
-            tool.auth_mode = "key"
-            tool.mode_index = 0
-            tool.param_value = ""
-            for o in tool.options:
-                o.enabled = False
-
-        self.meta["active_profile"] = ""
-        self._rebuild_profile_combo()
-        self._save_state()
-        self.logs.add("INFO", tool.name, tr(self.lang, "log_tool_reset"))
-        self._set_config_status(tr(self.lang, "msg_tool_reset", name=tool.name))
-        self._refresh_table()
-        self._refresh_logs_tab()
-        self._sync_live_environment_async(
-            target_tools=[tool],
-            restart_running=(tool.id in ("serena", "unity_mcp") and tool.enabled),
-        )
+        self.runtime_ctrl.sync_live_environment_async(target_tools=[tool], force_remove_keys=fkeys)
 
     # --- DIALOG LAUNCHERS ---
     def open_gear(self, tool: ToolSpec) -> None:
@@ -866,7 +736,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 self._save_state()
                 self._apply_runtime_button_visuals()
                 self._rebuild_tray_menu()
-                disk_msg = f"{len(self.active_skills)}/94"
+                disk_msg = f"{len(self.active_skills)}/{len(BLENDER_SKILLS_94)}"
                 self.logs.add(
                     "INFO",
                     tool.name,
@@ -876,7 +746,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 self._set_config_status(tr(self.lang, "msg_skills_saved", on=len(self.active_skills), detail=disk_msg))
                 self._refresh_table()
                 self._refresh_logs_tab()
-                self._sync_live_environment_async(target_tools=[tool])
+                self.runtime_ctrl.sync_live_environment_async(target_tools=[tool])
         elif tool.gear_kind == "skill_pack":
             from ..mcp_config import discover_custom_skill_pack_items
 
@@ -904,7 +774,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 self._set_config_status(status_msg)
                 self._refresh_table()
                 self._refresh_logs_tab()
-                self._sync_live_environment_async(target_tools=[tool])
+                self.runtime_ctrl.sync_live_environment_async(target_tools=[tool])
         else:
             prev_snap = (
                 tool.port,
@@ -941,9 +811,9 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 self.logs.add("INFO", tool.name, tr(self.lang, "log_gear_saved"))
                 self._set_config_status(tr(self.lang, "msg_gear_saved", name=tool.name))
                 self._refresh_table()
-                self._refresh_plugins_tab()
+                self._refresh_plugins_tab(lazy=True)
                 self._refresh_logs_tab()
-                self._sync_live_environment_async(
+                self.runtime_ctrl.sync_live_environment_async(
                     target_tools=[tool],
                     restart_running=(changed and tool.id in ("serena", "unity_mcp") and tool.enabled),
                 )
@@ -957,29 +827,11 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         dlg.exec()
 
     # =========================================================================
-    # BACKWARD-COMPATIBLE CONTROLLER DELEGATES
+    # PUBLIC & TEST-COMPATIBLE CONTROLLER DELEGATES (17 METHODS)
     # =========================================================================
 
-    # --- RuntimeController ---
     def _apply_runtime_button_visuals(self) -> None:
         self.runtime_ctrl.apply_runtime_button_visuals()
-
-    def _set_runtime_ui_state(self, new_state: str) -> None:
-        self.runtime_ctrl.set_runtime_ui_state(new_state)
-
-    def _pause_all_configs_and_skills_on_disk(
-        self, tools_snap: list[ToolSpec], skills_snap: set[str], proj_snap: dict[str, str], lang_snap: str
-    ) -> None:
-        self.runtime_ctrl.pause_all_configs_and_skills_on_disk(tools_snap, skills_snap, proj_snap, lang_snap)
-
-    def _shutdown_managed_runtime_sync(self) -> None:
-        self.runtime_ctrl.shutdown_managed_runtime_sync()
-
-    def _run_initial_runtime_probe(self) -> None:
-        self.runtime_ctrl.run_initial_runtime_probe()
-
-    def _on_runtime_btn_clicked(self) -> None:
-        self.runtime_ctrl.on_runtime_btn_clicked()
 
     def start_all_tools(self) -> None:
         self.runtime_ctrl.start_all_tools()
@@ -987,50 +839,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
     def stop_all_tools(self) -> None:
         self.runtime_ctrl.stop_all_tools()
 
-    def _on_runtime_transition_done(
-        self,
-        target_state: str,
-        results: list[tuple[str, bool, str, str, int, str, str]],
-        live_map: dict[str, str] | None,
-        summary_msg: str,
-    ) -> None:
-        self.runtime_ctrl.on_runtime_transition_done(target_state, results, live_map, summary_msg)
-
-    def _on_bg_schema_measure_done(self, measured: dict[str, int], _count: int) -> None:
-        self.runtime_ctrl.on_bg_schema_measure_done(measured, _count)
-
-    def _sync_live_environment_async(
-        self,
-        target_tools: list[ToolSpec] | None = None,
-        allow_stop: bool = True,
-        restart_running: bool = False,
-        force_remove_keys: set[str] | None = None,
-    ) -> None:
-        self.runtime_ctrl.sync_live_environment_async(
-            target_tools=target_tools,
-            allow_stop=allow_stop,
-            restart_running=restart_running,
-            force_remove_keys=force_remove_keys,
-        )
-
-    def _flush_live_sync(self) -> None:
-        self.runtime_ctrl.flush_live_sync()
-
-    def _check_idle_http_autostop(self) -> None:
-        self.runtime_ctrl.check_idle_http_autostop()
-
-    def _schedule_unity_reconnect_poll_if_needed(self) -> None:
-        self.runtime_ctrl.schedule_unity_reconnect_poll_if_needed()
-
-    # --- HealthController ---
     def open_diagnostics(self, initial_tab: int = 0) -> None:
         self.health_ctrl.open_diagnostics(initial_tab=int(initial_tab))
-
-    def _on_second_tick(self) -> None:
-        self.health_ctrl.on_second_tick()
-
-    def _run_silent_live_watch(self) -> None:
-        self.health_ctrl.run_silent_live_watch()
 
     def run_health_scan(self, silent: bool = False) -> None:
         self.health_ctrl.run_health_scan(silent=silent)
@@ -1044,53 +854,14 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
     ) -> None:
         self.health_ctrl.on_health_results(results, live_map=live_map, silent=silent, epoch=epoch)
 
-    def _run_log_auto_heal(self, plan: HealPlan, auto_triggered: bool = False) -> None:
-        self.health_ctrl.run_log_auto_heal(plan, auto_triggered=auto_triggered)
-
-    def _on_auto_heal_done(self, ok: bool, tool_name: str, summary: str, raw_detail: str) -> None:
-        self.health_ctrl.on_auto_heal_done(ok, tool_name, summary, raw_detail)
-
-    def _auto_heal_tool_async(self, tool: ToolSpec) -> None:
-        self.health_ctrl.auto_heal_tool_async(tool)
-
-    def _handle_kill_zombie_port(self, port: int, parent_widget: QWidget | None = None) -> None:
-        self.health_ctrl.handle_kill_zombie_port(port, parent_widget=parent_widget)
-
-    def _on_port_kill_done(self, port: int, _ok: bool, msg: str) -> None:
-        self.health_ctrl.on_port_kill_done(port, _ok, msg)
-
     def run_duplicate_scan_async(self, manual: bool = False, home_dir: pathlib.Path | None = None) -> None:
         self.health_ctrl.run_duplicate_scan_async(manual=manual, home_dir=home_dir)
 
     def _on_duplicate_scan_done(self, report: DuplicateScanReport | None) -> None:
         self.health_ctrl.on_duplicate_scan_done(report)
 
-    def _refresh_duplicate_banner(self) -> None:
-        self.health_ctrl.refresh_duplicate_banner()
-
-    # --- UpdateController ---
     def run_plugin_update_check(self, manual: bool = False) -> None:
         self.update_ctrl.run_plugin_update_check(manual=manual)
-
-    def _on_plugin_check_done(self, results: list[PluginCheckResult] | None, manual: bool) -> None:
-        self.update_ctrl.on_plugin_check_done(results, manual)
-
-    def _handle_start_available_updates(self) -> None:
-        self.update_ctrl.handle_start_available_updates()
-
-    def _run_batch_update(self, target_tools: list[ToolSpec], install_if_missing: bool = False) -> None:
-        self.update_ctrl.run_batch_update(target_tools, install_if_missing=install_if_missing)
-
-    def _on_update_item_done(
-        self, tool_id: str, ok: bool, prev_v: str, target_v: str, msg: str, raw_log: str
-    ) -> None:
-        self.update_ctrl.on_update_item_done(tool_id, ok, prev_v, target_v, msg, raw_log)
-
-    def _on_update_progress(self, idx: int, total: int, tool_name: str) -> None:
-        self.update_ctrl.on_update_progress(idx, total, tool_name)
-
-    def _on_update_all_done(self, ok_cnt: int, fail_cnt: int, _summary_text: str) -> None:
-        self.update_ctrl.on_update_all_done(ok_cnt, fail_cnt, _summary_text)
 
     def install_and_add_tool(self, tool: ToolSpec) -> None:
         self.update_ctrl.install_and_add_tool(tool)
@@ -1101,115 +872,17 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
     def remove_tool_from_workspace(self, tool: ToolSpec) -> None:
         self.update_ctrl.remove_tool_from_workspace(tool)
 
-    def prompt_remove_or_uninstall_tool(self, tool: ToolSpec) -> None:
-        self.update_ctrl.prompt_remove_or_uninstall_tool(tool)
-
-    def prompt_uninstall_library_tool(self, tool: ToolSpec) -> None:
-        self.update_ctrl.prompt_uninstall_library_tool(tool)
-
-    def _run_library_uninstall(self, tool: ToolSpec) -> None:
-        self.update_ctrl.run_library_uninstall(tool)
-
-    def _finalize_tool_uninstalled_state(self, tool_obj: ToolSpec) -> None:
-        self.update_ctrl.finalize_tool_uninstalled_state(tool_obj)
-
     def _on_lib_uninstall_done(self, tool_id: str, ok: bool, msg: str, raw_log: str) -> None:
         self.update_ctrl.on_lib_uninstall_done(tool_id, ok, msg, raw_log)
 
-    def _run_library_install(self, target_tools: list[ToolSpec], enable_after: bool = False) -> None:
-        self.update_ctrl.run_library_install(target_tools, enable_after=enable_after)
-
-    def _on_lib_install_progress(self, idx: int, total: int, tool_name: str) -> None:
-        self.update_ctrl.on_lib_install_progress(idx, total, tool_name)
-
-    def _on_lib_install_item_done(
-        self, tool_id: str, ok: bool, new_ver: str, msg: str, raw_log: str, enable_after: bool
-    ) -> None:
-        self.update_ctrl.on_lib_install_item_done(tool_id, ok, new_ver, msg, raw_log, enable_after)
-
-    def _prompt_missing_runtime_for_install(self, rt_id: str, tool_obj: ToolSpec) -> None:
-        self.update_ctrl.prompt_missing_runtime_for_install(rt_id, tool_obj)
-
-    def _on_lib_install_all_done(self, ok_cnt: int, fail_cnt: int) -> None:
-        self.update_ctrl.on_lib_install_all_done(ok_cnt, fail_cnt)
-
-    def _handle_refresh_remote_catalog(self) -> None:
-        self.update_ctrl.handle_refresh_remote_catalog()
-
-    def _on_remote_catalog_done(self, ok: bool, updated: bool, msg: str) -> None:
-        self.update_ctrl.on_remote_catalog_done(ok, updated, msg)
-
-    def _apply_app_update_visual_state(self, res: UpdateCheckResult) -> None:
-        self.update_ctrl.apply_app_update_visual_state(res)
-
-    def _run_startup_app_update_check(self) -> None:
-        self.update_ctrl.run_startup_app_update_check()
-
-    def _handle_quick_check_app_update(self) -> None:
-        self.update_ctrl.handle_quick_check_app_update()
-
-    def _on_bg_app_check_done(self, res: UpdateCheckResult) -> None:
-        self.update_ctrl.on_bg_app_check_done(res)
-
-    def _open_app_update_dialog(self, initial_res: UpdateCheckResult | None = None) -> None:
-        self.update_ctrl.open_app_update_dialog(initial_res=initial_res)
-
-    # --- HostController ---
     def open_trellis_installer(self, tool: ToolSpec) -> bool:
         return self.host_ctrl.open_trellis_installer(tool)
 
     def open_setup_wizard(self) -> None:
         self.host_ctrl.open_setup_wizard()
 
-    def _setup_missing_count(self) -> int:
-        return self.host_ctrl.setup_missing_count()
-
-    def _update_setup_button_label(self) -> None:
-        self.host_ctrl.update_setup_button_label()
-
-    def _run_env_readiness_scan(self) -> None:
-        self.host_ctrl.run_env_readiness_scan()
-
-    def _on_bg_env_scan_done(self, snap: EnvironmentSnapshot) -> None:
-        self.host_ctrl.on_bg_env_scan_done(snap)
-
     def _apply_env_snapshot(self, snap: EnvironmentSnapshot) -> None:
         self.host_ctrl.apply_env_snapshot(snap)
 
-    def _run_inline_setup_action(
-        self, action_id: str, busy_msg: str, fn: Any, retry_tool_id: str = ""
-    ) -> None:
-        self.host_ctrl.run_inline_setup_action(action_id, busy_msg, fn, retry_tool_id=retry_tool_id)
-
-    def _on_bg_setup_action_done(self, action_id: str, ok: bool, msg: str) -> None:
-        self.host_ctrl.on_bg_setup_action_done(action_id, ok, msg)
-
-    def _update_vram_bar(self) -> None:
-        self.host_ctrl.update_vram_bar()
-
-    def _should_show_trellis_controls(self) -> bool:
-        return self.host_ctrl.should_show_trellis_controls()
-
-    def _has_trellis_installed_or_active(self) -> bool:
-        return self.host_ctrl.has_trellis_installed_or_active()
-
     def _update_vram_visibility(self) -> None:
         self.host_ctrl.update_vram_visibility()
-
-    def _on_vram_done(self, name: str, used_mb: int, total_mb: int) -> None:
-        self.host_ctrl.on_vram_done(name, used_mb, total_mb)
-
-    def _handle_free_vram(self) -> None:
-        self.host_ctrl.handle_free_vram()
-
-    def _check_dcc_auto_switch(self) -> None:
-        self.host_ctrl.check_dcc_auto_switch()
-
-    def _on_dcc_done(self, cur: dict[str, bool]) -> None:
-        self.host_ctrl.on_dcc_done(cur)
-
-    def _refresh_host_dep_banner(self) -> None:
-        self.host_ctrl.refresh_host_dep_banner()
-
-    def _handle_launch_host_app(self, dep_info: dict[str, Any]) -> None:
-        self.host_ctrl.handle_launch_host_app(dep_info)

@@ -53,7 +53,6 @@ class ToolGearDialog(QDialog):
         self.tool = tool
         self.vault = parent.vault
         self.lang = parent.lang
-        self.scope_display = scope_display
         self.reset_requested = False
         self._oauth_probe_gen = 0
         self._oauth_probe_done.connect(self._on_oauth_probe_done)
@@ -324,9 +323,12 @@ class ToolGearDialog(QDialog):
     def _update_trellis_res_warning(self) -> None:
         if self._trellis_res_warn_lbl is None or self.mode_cmb is None:
             return
+        from ...trellis_installer import TRELLIS_TIERS_BY_ID
+
         idx = self.mode_cmb.currentIndex()
-        req_map = {0: (512, 8), 1: (1024, 12), 2: (1536, 24)}
-        res_px, req_gb = req_map.get(idx, (1024, 12))
+        tier_for_idx = {0: (512, "q4"), 1: (1024, "q8"), 2: (1536, "f16")}
+        res_px, tier_key = tier_for_idx.get(idx, (1024, "q8"))
+        req_gb = TRELLIS_TIERS_BY_ID[tier_key].vram_min_gb if tier_key in TRELLIS_TIERS_BY_ID else 12
         if self._gpu_vram_mb > 0:
             have_gb = self._gpu_vram_mb / 1024.0
             if have_gb + 0.8 < req_gb:
@@ -440,7 +442,9 @@ class ToolGearDialog(QDialog):
         )
 
     def _open_api_keys(self) -> None:
-        self.main_win.open_settings(initial_tab=1, focus_key=self.tool.vault_key_name)
+        from .settings import SettingsDialog
+
+        self.main_win.open_settings(initial_tab=SettingsDialog.TAB_KEYS, focus_key=self.tool.vault_key_name)
         self._refresh_key_status()
 
     def _show_option_help(self, title: str, help_body: str) -> None:

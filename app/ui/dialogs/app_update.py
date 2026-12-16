@@ -22,7 +22,6 @@ from ...i18n import tr
 from ..workers import safe_emit
 from ...updater import (
     UpdateCheckResult,
-    apply_self_update,
     check_for_app_updates,
     get_current_app_version,
     resolve_effective_app_repo,
@@ -251,24 +250,7 @@ class AppUpdateDialog(QDialog):
         chk = self.last_check
         cancel_ev = threading.Event()
         self._cancel_event = cancel_ev
-        if hasattr(self.main_win, "update_ctrl"):
-            self.main_win.update_ctrl.apply_app_self_update_async(chk, cancel_event=cancel_ev)
-            return
-
-        tok = self.main_win.vault.get_secret("GITHUB_TOKEN")
-        lang = self.lang
-
-        def worker() -> None:
-            ok, mode, msg = apply_self_update(
-                chk,
-                tok,
-                progress_cb=lambda cur, tot: safe_emit(self.main_win.bridge.app_dl_progress, cur, tot),
-                lang=lang,
-                cancel_event=cancel_ev,
-            )
-            safe_emit(self.main_win.bridge.app_apply_done, ok, mode, msg)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self.main_win.update_ctrl.apply_app_self_update_async(chk, cancel_event=cancel_ev)
 
     def _on_dl_prog(self, cur: int, tot: int) -> None:
         if not self.isVisible():

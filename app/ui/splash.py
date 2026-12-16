@@ -75,7 +75,6 @@ class StartupSplashScreen(QWidget):
         )
         self.lang = normalize_language(lang)
         self.is_light = theme == "light"
-        self._percent = 0
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(468, 276)
 
@@ -193,7 +192,7 @@ class StartupSplashScreen(QWidget):
         self._center_on_screen()
 
     def _fmt_pct(self, value: int) -> str:
-        return f"%{value}" if self.lang == "tr" else f"{value}%"
+        return tr(self.lang, "splash_pct", val=value)
 
     def _center_on_screen(self) -> None:
         screen = QApplication.primaryScreen()
@@ -207,7 +206,6 @@ class StartupSplashScreen(QWidget):
     def set_progress(self, percent: int, step_text: str, detail_text: str = "") -> None:
         """Update progress bar, percentage, step description, and detail command text immediately."""
         clamped = max(0, min(100, int(percent)))
-        self._percent = clamped
         self.progress.setValue(clamped)
         self.pct_lbl.setText(self._fmt_pct(clamped))
         if step_text:

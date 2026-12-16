@@ -6,6 +6,8 @@ import json
 import os
 import pathlib
 import re
+import threading
+import time
 from typing import Any, Callable
 
 from .catalog import (
@@ -15,7 +17,12 @@ from .catalog import (
     ToolSpec,
 )
 from .oauth import check_cli_oauth_ready, get_oauth_spec, supports_oauth
-from .security import resolve_executable_no_cwd
+from .security import (
+    NTFS_RACY_WINDOW_NS,
+    is_racy_stat_ns,
+    ntfs_meta_sig,
+    resolve_executable_no_cwd,
+)
 
 CONTEXT_WINDOW_TOKENS: int = 200_000
 
@@ -32,7 +39,6 @@ SAVER_NOTE_KEYS: dict[str, str] = {
 class ToolTokenShare:
     tool: ToolSpec
     effective_tokens: int
-    nominal_tokens: int
     share_percent: float
     is_token_saver: bool
     active_clients: list[str]
@@ -116,6 +122,101 @@ def _extract_pkg_for_cache_probe(tool: ToolSpec) -> tuple[str, str]:
     return "", ""
 
 
+_PKG_DISK_CACHE_LOCK = threading.Lock()
+_DirStatSig = tuple[int, int, int, int]
+_NPX_SUBDIRS_CACHE: dict[str, tuple[_DirStatSig, tuple[pathlib.Path, ...]]] = {}
+_UV_WHEELS_DIRS_CACHE: dict[str, tuple[_DirStatSig, tuple[pathlib.Path, ...]]] = {}
+
+
+def _dir_stat_sig(path: pathlib.Path) -> _DirStatSig | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_mtime_ns <= 0:
+        return None
+    change_ns, _usn = ntfs_meta_sig(path, include_usn=False)
+    return (st.st_mtime_ns, st.st_ctime_ns, change_ns, st.st_ino)
+
+
+def _cached_npx_subdirs(npx_root: pathlib.Path) -> tuple[pathlib.Path, ...]:
+    sig = _dir_stat_sig(npx_root)
+    if sig is None:
+        return ()
+    key = str(npx_root)
+    racy = is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+    if not racy:
+        with _PKG_DISK_CACHE_LOCK:
+            hit = _NPX_SUBDIRS_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+    subs: list[pathlib.Path] = []
+    scan_ok = False
+    try:
+        with os.scandir(npx_root) as it:
+            for entry in it:
+                if entry.is_dir():
+                    subs.append(pathlib.Path(entry.path))
+        scan_ok = True
+    except OSError:
+        scan_ok = False
+    res = tuple(subs)
+    sig_after = _dir_stat_sig(npx_root) if (scan_ok and not racy) else None
+    can_cache = bool(
+        scan_ok
+        and not racy
+        and sig_after == sig
+        and not is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+    )
+    with _PKG_DISK_CACHE_LOCK:
+        if can_cache:
+            _NPX_SUBDIRS_CACHE[key] = (sig, res)
+        else:
+            _NPX_SUBDIRS_CACHE.pop(key, None)
+    return res
+
+
+def _cached_uv_wheels_dirs(uv_cache: pathlib.Path) -> tuple[pathlib.Path, ...]:
+    sig = _dir_stat_sig(uv_cache)
+    if sig is None:
+        return ()
+    key = str(uv_cache)
+    racy = is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+    if not racy:
+        with _PKG_DISK_CACHE_LOCK:
+            hit = _UV_WHEELS_DIRS_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+    wheels: list[pathlib.Path] = []
+    scan_ok = False
+    try:
+        with os.scandir(uv_cache) as it:
+            for entry in it:
+                if entry.name.startswith("wheels-") and entry.is_dir():
+                    wheels.append(pathlib.Path(entry.path))
+        scan_ok = True
+    except OSError:
+        scan_ok = False
+    res = tuple(wheels)
+    sig_after = _dir_stat_sig(uv_cache) if (scan_ok and not racy) else None
+    can_cache = bool(
+        scan_ok
+        and not racy
+        and sig_after == sig
+        and not is_racy_stat_ns(time.time_ns(), sig[0], sig[1], sig[2], NTFS_RACY_WINDOW_NS)
+    )
+    with _PKG_DISK_CACHE_LOCK:
+        if can_cache:
+            _UV_WHEELS_DIRS_CACHE[key] = (sig, res)
+        else:
+            _UV_WHEELS_DIRS_CACHE.pop(key, None)
+    return res
+
+
+def _is_ui_main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
 def _is_mcp_pkg_cached_on_disk(tool: ToolSpec, home: pathlib.Path, explicit_home: bool) -> bool:
     mgr, pkg = _extract_pkg_for_cache_probe(tool)
     if not mgr or not pkg:
@@ -132,13 +233,9 @@ def _is_mcp_pkg_cached_on_disk(tool: ToolSpec, home: pathlib.Path, explicit_home
         if (roam / "npm" / "node_modules").joinpath(*parts).is_dir():
             return True
         for npx_root in (local / "npm-cache" / "_npx", home / ".npm" / "_npx"):
-            if npx_root.is_dir():
-                try:
-                    for sub in npx_root.iterdir():
-                        if (sub / "node_modules").joinpath(*parts).is_dir():
-                            return True
-                except OSError:
-                    pass
+            for sub in _cached_npx_subdirs(npx_root):
+                if (sub / "node_modules").joinpath(*parts).is_dir():
+                    return True
         return False
 
     if mgr == "uv":
@@ -148,14 +245,9 @@ def _is_mcp_pkg_cached_on_disk(tool: ToolSpec, home: pathlib.Path, explicit_home
                 return True
         if (home / ".local" / "bin" / f"{pkg}.exe").is_file() or (home / ".local" / "bin" / pkg).is_file():
             return True
-        uv_cache = local / "uv" / "cache"
-        if uv_cache.is_dir():
-            try:
-                for sub in uv_cache.iterdir():
-                    if sub.name.startswith("wheels-") and (sub / "pypi" / norm).is_dir():
-                        return True
-            except OSError:
-                pass
+        for w_dir in _cached_uv_wheels_dirs(local / "uv" / "cache"):
+            if (w_dir / "pypi" / norm).is_dir() or (pkg != norm and (w_dir / "pypi" / pkg).is_dir()):
+                return True
         return False
     return True
 
@@ -293,7 +385,7 @@ def compute_token_breakdown(
             is_oauth
             and ospec is not None
             and ospec.kind == "cli_login"
-            and not check_cli_oauth_ready(t.id, home_dir=home_dir)
+            and not check_cli_oauth_ready(t.id, home_dir=home_dir, ui_nonblocking=_is_ui_main_thread())
         )
         has_missing_key = bool(
             not has_locked_vault
@@ -368,7 +460,6 @@ def compute_token_breakdown(
                 ToolTokenShare(
                     tool=t,
                     effective_tokens=eff,
-                    nominal_tokens=nominal,
                     share_percent=0.0,
                     is_token_saver=(t.id in TOKEN_SAVER_IDS),
                     active_clients=active_clients,
