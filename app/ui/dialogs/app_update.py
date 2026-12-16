@@ -248,11 +248,14 @@ class AppUpdateDialog(QDialog):
         self.dl_bar.setValue(0)
         self.dl_bar.setFormat(tr(self.lang, "upd_downloading"))
         self.dl_bar.show()
-        tok = self.main_win.vault.get_secret("GITHUB_TOKEN")
         chk = self.last_check
         cancel_ev = threading.Event()
         self._cancel_event = cancel_ev
+        if hasattr(self.main_win, "update_ctrl"):
+            self.main_win.update_ctrl.apply_app_self_update_async(chk, cancel_event=cancel_ev)
+            return
 
+        tok = self.main_win.vault.get_secret("GITHUB_TOKEN")
         lang = self.lang
 
         def worker() -> None:

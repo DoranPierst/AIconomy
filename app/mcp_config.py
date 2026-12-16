@@ -15,13 +15,18 @@ import tomllib
 from typing import Any
 
 from .catalog import ToolSpec, localized_tool_modes
-from .oauth import check_cli_oauth_ready, get_oauth_spec, resolve_cli_oauth_token, supports_oauth
+from .oauth import (
+    MCP_REMOTE_NPX_SPEC,
+    check_cli_oauth_ready,
+    get_oauth_spec,
+    resolve_cli_oauth_token,
+    supports_oauth,
+)
 from .security import auto_vault_key_for_tool, contains_embedded_secret, split_postgres_uri_secret
 from .storage import WindowsDpapiVault
 
 _CONFIG_LOCK = threading.RLock()
 
-MCP_REMOTE_NPX_SPEC = "mcp-remote@0.16.7"
 AGY_SCOPED_MCP_PLUGIN_DIR = "aiconomy-scoped"
 AGY_CAVEMAN_PLUGIN_DIR = "aiconomy-caveman"
 
@@ -1199,6 +1204,17 @@ def build_effective_stdio_spec(
         uvx_abs = resolve_executable_no_cwd("uvx")
         if uvx_abs:
             cmd = uvx_abs
+    elif cmd.lower() == "dart":
+        dart_path = shutil.which("dart") or ""
+        if not dart_path:
+            from .plugins import resolve_dart_executable
+
+            dart_path = resolve_dart_executable()
+            if dart_path:
+                cmd = dart_path
+        if wrap_windows_npx and os.name == "nt" and dart_path.lower().endswith((".bat", ".cmd")):
+            cmd = "cmd"
+            args = ["/c", dart_path, *args]
 
     return cmd, args, env
 

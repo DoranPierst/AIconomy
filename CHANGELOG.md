@@ -2,6 +2,18 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.0] - 2026-12-16
+
+Major modular architecture refactor, dynamic cross-editor 2x Token Burn & Duplicate Detector, and 8 newly verified official catalog integrations (111 total tools).
+
+- **Modular Controller Architecture (`app/ui/controllers/`):** Refactored `app/ui/main_window.py` (`2,453 -> 1,186` lines) into 4 independently testable controllers (`RuntimeController`, `HealthController`, `UpdateController`, `HostController`) while preserving 100% backward-compatible public APIs, Qt signals, and widget names. Fixed latent `QFileDialog` import, `auto_heal_tool_async` 4-arg `health_done` emit, `QTimer.singleShot` receiver binding, and `_health_pending` initialization bugs.
+- **Dynamic Cross-Editor 2x Token Burn & Duplicate Detector (`app/duplicate_detector.py`, `app/ui/dialogs/diagnostics.py`, `app/ui/main_window.py`):** Zero-hardcoding read-only scanner across AGY, CDX, CLD, and CUR detecting:
+  1. Direct external MCP config duplicates (`mcp_config.json`, `config.toml`, `.claude.json`, `.cursor/mcp.json`) overlapping active native plugins — with 1-click `.bak` + `.aiconomy-orig.bak` syntax-validated safe cleanup (including JSON & TOML table/inline/indented-section handling).
+  2. AIconomy ↔ Native plugin overlaps (by normalized server name, package/command/URL fingerprint, GitHub slug, or `SKILL.md` name) — offering "Manage via AIconomy Only" guidance or 1-click "Disable AIconomy Copy".
+  3. Intra-editor 2x–4x repeated skills/MCPs and excessive active native skill bloat (`>40` skills), surfaced via a conditional top banner and dedicated **Diagnostics → Duplicates & Token Bloat** tab (100% EN/TR parity).
+  - **Strict Security Boundary:** Unconditionally refuses to write to or mutate protected internal editor settings (`config.json`, `settings.json`) or native `plugins/` directories.
+- **8 Newly Verified Official MCP Plugins (`assets/catalog.json` rev 163, `assets/catalog.sha256`, `app/oauth.py`, `app/plugins.py`):** Added `wordpress_mcp` (`@automattic/mcp-wordpress-remote@0.5.6`), `firebase_mcp` (`firebase-tools@15.40.0 mcp`), `canva_mcp` (OAuth), `flutter_dart_mcp` (`dart mcp-server` with native `dart.exe` precedence, Windows `.bat` wrapping, and monorepo tag guard), `coderabbit_mcp` (`https://mcp.coderabbit.ai/` OAuth), `virustotal_mcp` (OAuth), `google_maps_mcp`, and `gemini_api_docs_mcp` — all clean uninstalled defaults (`in_workspace=False`, `installed=False`, zero unpinned `@latest`). Unified `MCP_REMOTE_NPX_SPEC` to `mcp-remote@0.18.3`.
+
 ## [1.7.5] - 2026-12-15
 
 Disciplined engineering skill packs in the Plugins library and mandatory CI/AST quality gates.

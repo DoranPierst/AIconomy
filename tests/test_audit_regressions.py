@@ -386,7 +386,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
 
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 86)
+        self.assertEqual(len(lib_specs), 94)
         for sp in lib_specs:
             self.assertNotEqual(sp.health_url, "None", f"{sp.id} has literal 'None' health_url")
             if sp.mcp_command == "npx":
@@ -2356,6 +2356,775 @@ class AuditRegressionTests(unittest.TestCase):
             sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
             self.assertFalse((agy_root / "superpowers__test-driven-development").exists())
             self.assertTrue((agents_root / "skills_disabled" / "superpowers").is_dir())
+
+    def test_wp1_modular_controllers_and_bugfixes(self) -> None:
+        """Verify WP1 controller separation, MainWindow backward compatibility, epoch guards, and fixed bugs."""
+        import time as _t
+        from PySide6.QtWidgets import QApplication
+        from app.ui.controllers import (
+            HealthController,
+            HostController,
+            RuntimeController,
+            UpdateController,
+        )
+        from app.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            win = MainWindow(data_dir=pathlib.Path(td), sync_live_environment=False)
+            try:
+                # 1. All 4 modular controllers attached & initialized
+                self.assertIsInstance(win.runtime_ctrl, RuntimeController)
+                self.assertIsInstance(win.health_ctrl, HealthController)
+                self.assertIsInstance(win.update_ctrl, UpdateController)
+                self.assertIsInstance(win.host_ctrl, HostController)
+                self.assertFalse(win._health_pending)
+
+                # Backward-compatible API surface on MainWindow
+                for attr in (
+                    "start_all_tools",
+                    "stop_all_tools",
+                    "run_health_scan",
+                    "open_diagnostics",
+                    "run_plugin_update_check",
+                    "install_and_add_tool",
+                    "add_tool_to_workspace",
+                    "remove_tool_from_workspace",
+                    "open_trellis_installer",
+                    "open_setup_wizard",
+                    "run_duplicate_scan_async",
+                    "btn_runtime",
+                    "dup_conflict_banner",
+                    "vram_bar",
+                ):
+                    self.assertTrue(hasattr(win, attr), f"MainWindow missing backward-compatible attr: {attr}")
+
+                # Wait for initial probe -> stopped
+                deadline = _t.monotonic() + 4.0
+                while _t.monotonic() < deadline and win._runtime_state == "probing":
+                    app.processEvents()
+                    _t.sleep(0.05)
+                self.assertEqual(win._runtime_state, "stopped")
+
+                # 2. RuntimeController state machine + epoch guard
+                c7 = next(t for t in win.tools if t.id == "context7")
+                c7.in_workspace = True
+                c7.installed = True
+                c7.enabled = True
+                prev_epoch = win._runtime_epoch
+                win.start_all_tools()
+                self.assertGreater(win._runtime_epoch, prev_epoch)
+                deadline = _t.monotonic() + 4.0
+                while _t.monotonic() < deadline and win._runtime_state != "running":
+                    app.processEvents()
+                    _t.sleep(0.05)
+                self.assertEqual(win._runtime_state, "running")
+                self.assertTrue(win.runtime_started)
+
+                # Stale epoch health result MUST be ignored
+                c7.health_state = "ok"
+                win.health_ctrl.on_health_results(
+                    [(c7.id, False, "error", "stale", -1, "old", "loc")],
+                    live_map={},
+                    silent=True,
+                    epoch=win._runtime_epoch - 1,
+                )
+                self.assertEqual(c7.health_state, "ok")
+
+                # 3. HealthController.auto_heal_tool_async MUST emit 4-arg health_done (with epoch_snap)
+                captured_health: list[tuple] = []
+                conn = win.bridge.health_done.connect(lambda *args: captured_health.append(args))
+                try:
+                    with (
+                        mock.patch("app.ui.controllers.health_controller.enforce_tool_runtime_state", return_value="restarted"),
+                        mock.patch("app.ui.controllers.health_controller.time.sleep", return_value=None),
+                        mock.patch("app.ui.controllers.health_controller.scan_live_process_locations", return_value={}),
+                        mock.patch(
+                            "app.ui.controllers.health_controller.probe_tool_health",
+                            return_value=(True, "ok", "12ms", 12, "ok", "loc"),
+                        ),
+                    ):
+                        win.health_ctrl.auto_heal_tool_async(c7)
+                        dl = _t.monotonic() + 3.0
+                        while _t.monotonic() < dl and not captured_health:
+                            app.processEvents()
+                            _t.sleep(0.03)
+                finally:
+                    win.bridge.health_done.disconnect(conn)
+                self.assertEqual(len(captured_health), 1)
+                self.assertEqual(len(captured_health[0]), 4)
+                self.assertEqual(captured_health[0][3], win._runtime_epoch)
+
+                # Stop tools cleanly
+                win.stop_all_tools()
+                deadline = _t.monotonic() + 4.0
+                while _t.monotonic() < deadline and win._runtime_state != "stopped":
+                    app.processEvents()
+                    _t.sleep(0.05)
+                self.assertEqual(win._runtime_state, "stopped")
+
+                # 4. UpdateController: QFileDialog available, batch skips uninstalling, atomic swap bridge emits
+                import app.ui.controllers.update_controller as uc_mod
+
+                self.assertTrue(hasattr(uc_mod, "QFileDialog"))
+                win._uninstalling_tool_ids.add(c7.id)
+                win.update_ctrl.run_batch_update([c7])
+                self.assertFalse(win.updating_busy)
+                win._uninstalling_tool_ids.discard(c7.id)
+
+                applied_ev: list[tuple] = []
+                conn_ap = win.bridge.app_apply_done.connect(lambda *args: applied_ev.append(args))
+                try:
+                    fake_chk = UpdateCheckResult(
+                        ok=True,
+                        has_update=True,
+                        local_version="1.7.5",
+                        remote_version="1.7.6",
+                        changelog="Test",
+                        release_notes_url="",
+                        exe_download_url="https://github.com/DoranPierst/AIconomy/releases/download/v1.7.6/AIconomy.exe",
+                        repo_url="https://github.com/DoranPierst/AIconomy",
+                        can_git_pull=False,
+                        message="Update available",
+                    )
+                    with mock.patch(
+                        "app.ui.controllers.update_controller.apply_self_update",
+                        return_value=(True, "swap_exe", "swapped"),
+                    ):
+                        win.update_ctrl.apply_app_self_update_async(fake_chk)
+                        dl = _t.monotonic() + 3.0
+                        while _t.monotonic() < dl and not applied_ev:
+                            app.processEvents()
+                            _t.sleep(0.03)
+                finally:
+                    win.bridge.app_apply_done.disconnect(conn_ap)
+                self.assertEqual(applied_ev, [(True, "swap_exe", "swapped")])
+
+                # 5. HostController: VRAM & DCC telemetry
+                win.host_ctrl.on_vram_done("NVIDIA GeForce RTX 4070", 4096, 12288)
+                self.assertTrue(win._has_nvidia_gpu)
+                self.assertEqual(win._gpu_total_mb, 12288)
+                self.assertIn("RTX 4070", win.vram_lbl.text())
+                win.host_ctrl.on_dcc_done({"unity": True, "blender": False, "trellis_server": False})
+                self.assertTrue(win.last_detected_apps["unity"])
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
+    def test_wp2_dynamic_duplicate_detector_and_ui_safety(self) -> None:
+        """Verify WP2 dynamic 3-category detector, safe .bak JSON/TOML cleanup, protected config.json immutability, and Qt UI."""
+        from PySide6.QtWidgets import QApplication
+        from app.duplicate_detector import (
+            DuplicateScanReport,
+            EXCESSIVE_NATIVE_SKILLS_THRESHOLD,
+            clean_direct_config_conflict,
+            extract_mcp_fingerprint,
+            extract_skill_name,
+            normalize_server_name,
+            scan_duplicate_configs_and_bloat,
+        )
+        from app.ui.dialogs.diagnostics import DiagnosticsDialog
+        from app.ui.main_window import MainWindow
+
+        self.assertEqual(EXCESSIVE_NATIVE_SKILLS_THRESHOLD, 40)
+
+        # 1. Pure normalization & fingerprinting checks (zero hardcoded tool names)
+        self.assertEqual(normalize_server_name("plugin:wordpress"), "wordpress")
+        self.assertEqual(normalize_server_name("wordpress_mcp"), "wordpress")
+        self.assertEqual(
+            extract_mcp_fingerprint({"serverUrl": "https://mcp.canva.com/mcp"}),
+            extract_mcp_fingerprint(command="npx", args=["-y", "mcp-remote@0.18.3", "https://mcp.canva.com/mcp"]),
+        )
+        self.assertEqual(
+            extract_mcp_fingerprint({"command": r"C:\sdk\flutter\bin\cache\dart-sdk\bin\dart.exe", "args": ["mcp-server"]}),
+            extract_mcp_fingerprint(command="dart", args=["mcp-server"]),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            fake_home = base / "home"
+            data_dir = base / "data"
+            data_dir.mkdir(parents=True)
+
+            # Protected internal editor configs (MUST NEVER BE MODIFIED!)
+            agy_internal = fake_home / ".gemini" / "config" / "config.json"
+            agy_internal.parent.mkdir(parents=True, exist_ok=True)
+            agy_internal_raw = json.dumps(
+                {
+                    "plugins": {
+                        "wordpress": {"installedFrom": {"id": "official/wordpress"}},
+                        "canva": {"installedFrom": {"id": "partners/canva"}},
+                        "flutter": {"installedFrom": {"id": "official/flutter"}},
+                        "disabled-plug": {"enabled": False},
+                    }
+                },
+                indent=2,
+            )
+            agy_internal.write_text(agy_internal_raw, encoding="utf-8")
+
+            cld_internal = fake_home / ".claude" / "settings.json"
+            cld_internal.parent.mkdir(parents=True, exist_ok=True)
+            cld_internal_raw = json.dumps({"enabledPlugins": {"off-claude-plug@mkt": False}}, indent=2)
+            cld_internal.write_text(cld_internal_raw, encoding="utf-8")
+
+            cur_internal = fake_home / ".cursor" / "User" / "settings.json"
+            cur_internal.parent.mkdir(parents=True, exist_ok=True)
+            cur_internal_raw = json.dumps({"editor.fontSize": 14}, indent=2)
+            cur_internal.write_text(cur_internal_raw, encoding="utf-8")
+
+            # AGY native plugins: wordpress (MCP), canva (MCP), flutter (MCP), disabled-plug (disabled!), aiconomy-caveman (managed!)
+            agy_plugs = fake_home / ".gemini" / "config" / "plugins"
+            (agy_plugs / "wordpress").mkdir(parents=True)
+            (agy_plugs / "wordpress" / "plugin.json").write_text('{"name":"wordpress","displayName":"WordPress"}', encoding="utf-8")
+            (agy_plugs / "wordpress" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"wordpress": {"command": "npx", "args": ["-y", "@automattic/mcp-wordpress-remote@0.5.0"]}}}),
+                encoding="utf-8",
+            )
+
+            (agy_plugs / "canva").mkdir(parents=True)
+            (agy_plugs / "canva" / "plugin.json").write_text('{"name":"canva","displayName":"Canva"}', encoding="utf-8")
+            (agy_plugs / "canva" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"canva": {"serverUrl": "https://mcp.canva.com/mcp"}}}),
+                encoding="utf-8",
+            )
+            # Inactive skills MUST be excluded
+            (agy_plugs / "canva" / "inactive-skills" / "dup-skill").mkdir(parents=True)
+            (agy_plugs / "canva" / "inactive-skills" / "dup-skill" / "SKILL.md").write_text("---\nname: shared-skill\n---\n", encoding="utf-8")
+
+            (agy_plugs / "flutter").mkdir(parents=True)
+            (agy_plugs / "flutter" / "plugin.json").write_text('{"name":"flutter","displayName":"Flutter"}', encoding="utf-8")
+            (agy_plugs / "flutter" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"dart-mcp-server": {"command": r"C:\tools\flutter\bin\cache\dart-sdk\bin\dart.exe", "args": ["mcp-server"]}}}),
+                encoding="utf-8",
+            )
+
+            # Disabled native plugin MUST NOT trigger conflicts
+            (agy_plugs / "disabled-plug").mkdir(parents=True)
+            (agy_plugs / "disabled-plug" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"disabled-srv": {"url": "https://disabled.example.com/mcp"}}}),
+                encoding="utf-8",
+            )
+
+            # AIconomy-managed plugin MUST NOT be flagged as conflicting native plugin
+            (agy_plugs / "aiconomy-caveman").mkdir(parents=True)
+            (agy_plugs / "aiconomy-caveman" / ".aiconomy_managed").write_text("managed-by-aiconomy:caveman\n", encoding="utf-8")
+
+            # Two distinct plugins with `<plugin>/skills/SKILL.md` (no frontmatter) MUST NOT falsely collide as "skills"
+            (agy_plugs / "alpha-pack" / "skills").mkdir(parents=True)
+            (agy_plugs / "alpha-pack" / "skills" / "SKILL.md").write_text("# Alpha Pack\n", encoding="utf-8")
+            (agy_plugs / "beta-pack" / "skills").mkdir(parents=True)
+            (agy_plugs / "beta-pack" / "skills" / "SKILL.md").write_text("# Beta Pack\n", encoding="utf-8")
+            self.assertEqual(extract_skill_name(agy_plugs / "alpha-pack" / "skills" / "SKILL.md"), "alpha-pack")
+            self.assertEqual(extract_skill_name(agy_plugs / "beta-pack" / "skills" / "SKILL.md"), "beta-pack")
+
+            # Intra-editor 3x duplicated skill + 2x duplicated MCP + >40 skills bloat
+            for idx, pname in enumerate(("pack-one", "pack-two", "pack-three")):
+                sk_d = agy_plugs / pname / "skills" / "shared-cred"
+                sk_d.mkdir(parents=True)
+                (sk_d / "SKILL.md").write_text("---\nname: shared-cred\n---\n# Creds\n", encoding="utf-8")
+                if idx < 2:
+                    (agy_plugs / pname / "mcp_config.json").write_text(
+                        json.dumps({"mcpServers": {"dev-docs": {"serverUrl": "https://docs.example.dev/mcp"}}}),
+                        encoding="utf-8",
+                    )
+            for k in range(42):
+                d_many = agy_plugs / "big-pack" / "skills" / f"extra-skill-{k:02d}"
+                d_many.mkdir(parents=True)
+                (d_many / "SKILL.md").write_text(f"---\nname: extra-skill-{k:02d}\n---\n", encoding="utf-8")
+
+            # Disabled Claude plugin MUST be skipped
+            cld_off = fake_home / ".claude" / "plugins" / "off-claude-plug"
+            cld_off.mkdir(parents=True)
+            (cld_off / ".mcp.json").write_text(
+                json.dumps({"mcpServers": {"off-cld": {"url": "https://off.claude.example/mcp"}}}),
+                encoding="utf-8",
+            )
+
+            # Codex native plugin + unmanaged external config.toml conflict (Category 1 TOML)
+            cdx_plug = fake_home / ".codex" / "plugins" / "canva"
+            cdx_plug.mkdir(parents=True)
+            (cdx_plug / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"canva": {"url": "https://mcp.canva.com/mcp"}}}),
+                encoding="utf-8",
+            )
+            cdx_cfg = fake_home / ".codex" / "config.toml"
+            cdx_cfg.write_text(
+                '[mcp_servers.canva]\nurl = "https://mcp.canva.com/mcp"\n\n'
+                '[mcp_servers.canva.env]\nFOO = "bar"\n\n'
+                '[mcp_servers.keep_me]\ncommand = "node"\nargs = ["keep.js"]\n',
+                encoding="utf-8",
+            )
+
+            # AGY external mcp_config.json:
+            # - `wordpress`: UNMANAGED user entry -> Category 1!
+            # - `canva`: MANAGED by AIconomy ledger + enabled tool -> NOT Category 1 (handled by Category 2!)
+            # - `disabled-srv`: matches disabled plugin -> NOT flagged!
+            # - `user-own`: unique user entry -> preserved!
+            agy_mcp = fake_home / ".gemini" / "config" / "mcp_config.json"
+            agy_mcp.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "wordpress": {"command": "npx", "args": ["-y", "@automattic/mcp-wordpress-remote@0.4.0"]},
+                            "canva": {"command": "npx", "args": ["-y", "mcp-remote@0.18.3", "https://mcp.canva.com/mcp"]},
+                            "disabled-srv": {"url": "https://disabled.example.com/mcp"},
+                            "user-own": {"command": "python", "args": ["-m", "my_custom_mcp"]},
+                        }
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            # Write AIconomy ledger marking ONLY `canva` as AIconomy-managed
+            ledger_file = data_dir / "aiconomy-managed-mcp.json"
+            ledger_file.write_text(
+                json.dumps({"version": 1, "files": {os.path.normcase(str(agy_mcp.resolve())): ["canva"]}}),
+                encoding="utf-8",
+            )
+
+            # Enable `canva_mcp` and `flutter_dart_mcp` in AIconomy tools (wordpress_mcp stays OFF)
+            tools = build_default_catalog(data_dir=data_dir)
+            for tid in ("canva_mcp", "flutter_dart_mcp"):
+                t_obj = next(t for t in tools if t.id == tid)
+                t_obj.in_workspace = True
+                t_obj.installed = True
+                t_obj.enabled = True
+                t_obj.clients = {"AGY": True, "CDX": False, "CLD": False, "CUR": False}
+
+            report = scan_duplicate_configs_and_bloat(tools, home_dir=fake_home, data_dir=data_dir, lang="en")
+            self.assertTrue(report.has_issues)
+            self.assertGreater(report.total_wasted_tokens_est, 0)
+
+            # Category 1 assertions
+            cat1_keys = {(i.editor, i.server_key) for i in report.direct_conflicts}
+            self.assertIn(("AGY", "wordpress"), cat1_keys)
+            self.assertIn(("CDX", "canva"), cat1_keys)
+            # Managed `canva` in AGY MUST NOT be double-counted in Category 1; disabled plugin MUST NOT be flagged
+            self.assertNotIn(("AGY", "canva"), cat1_keys)
+            self.assertNotIn(("AGY", "disabled-srv"), cat1_keys)
+
+            # Category 2 assertions
+            cat2_pairs = {(i.editor, i.aiconomy_tool_id, i.native_plugin_id) for i in report.aiconomy_conflicts}
+            self.assertIn(("AGY", "canva_mcp", "canva"), cat2_pairs)
+            self.assertIn(("AGY", "flutter_dart_mcp", "flutter"), cat2_pairs)
+
+            # Category 3 assertions
+            bloat_ids = {i.issue_id: i for i in report.intra_bloat_issues}
+            self.assertIn("cat3_skill:AGY:shared-cred", bloat_ids)
+            self.assertEqual(bloat_ids["cat3_skill:AGY:shared-cred"].occurrence_count, 3)
+            self.assertIn("cat3_mcp:AGY:url:docs.example.dev/mcp", bloat_ids)
+            self.assertEqual(bloat_ids["cat3_mcp:AGY:url:docs.example.dev/mcp"].occurrence_count, 2)
+            self.assertIn("cat3_bloat:AGY", bloat_ids)
+            self.assertGreater(bloat_ids["cat3_bloat:AGY"].occurrence_count, 40)
+            self.assertNotIn("cat3_skill:AGY:skills", bloat_ids)
+            self.assertNotIn("cat3_skill:AGY:shared-skill", bloat_ids)
+
+            # Hard security boundary: clean_direct_config_conflict MUST REFUSE protected internal configs & plugin dirs!
+            for forbidden in (agy_internal, cld_internal, cur_internal, agy_plugs / "wordpress" / "mcp_config.json"):
+                ok_f, _msg_f = clean_direct_config_conflict(forbidden, "wordpress", lang="en")
+                self.assertFalse(ok_f, f"Security boundary breached for {forbidden}")
+
+            # Safe Category 1 cleanup on AGY JSON and CDX TOML
+            ok_agy, _ = clean_direct_config_conflict(agy_mcp, "wordpress", "json", lang="en")
+            self.assertTrue(ok_agy)
+            self.assertTrue(agy_mcp.with_name("mcp_config.json.aiconomy-orig.bak").is_file())
+            self.assertTrue(agy_mcp.with_name("mcp_config.json.bak").is_file())
+            after_agy = json.loads(agy_mcp.read_text(encoding="utf-8"))
+            self.assertNotIn("wordpress", after_agy["mcpServers"])
+            self.assertIn("user-own", after_agy["mcpServers"])
+            self.assertIn("canva", after_agy["mcpServers"])
+
+            ok_cdx, _ = clean_direct_config_conflict(cdx_cfg, "canva", "toml", lang="en")
+            self.assertTrue(ok_cdx)
+            self.assertTrue(cdx_cfg.with_name("config.toml.aiconomy-orig.bak").is_file())
+            self.assertTrue(cdx_cfg.with_name("config.toml.bak").is_file())
+            after_cdx = tomllib.loads(cdx_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("canva", after_cdx.get("mcp_servers", {}))
+            self.assertIn("keep_me", after_cdx.get("mcp_servers", {}))
+
+            # Protected internal editor configs MUST remain 100% byte-for-byte untouched!
+            self.assertEqual(agy_internal.read_text(encoding="utf-8"), agy_internal_raw)
+            self.assertEqual(cld_internal.read_text(encoding="utf-8"), cld_internal_raw)
+            self.assertEqual(cur_internal.read_text(encoding="utf-8"), cur_internal_raw)
+
+            # Headless Qt UI: dup_conflict_banner hidden by default & when clean, shown ONLY with real issues
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(data_dir=data_dir, sync_live_environment=False)
+            try:
+                self.assertTrue(win.dup_conflict_banner.isHidden())
+                win._on_duplicate_scan_done(DuplicateScanReport())
+                self.assertTrue(win.dup_conflict_banner.isHidden())
+                win._on_duplicate_scan_done(report)
+                self.assertFalse(win.dup_conflict_banner.isHidden())
+                self.assertIn(str(len(report.issues)), win.dup_conflict_lbl.text())
+
+                # DiagnosticsDialog Tab 1 renders cards while preserving Tab 0 widgets
+                dlg = DiagnosticsDialog(win, initial_tab=DiagnosticsDialog.TAB_DUPLICATES)
+                try:
+                    self.assertEqual(dlg.diag_tabs.currentIndex(), DiagnosticsDialog.TAB_DUPLICATES)
+                    self.assertTrue(hasattr(dlg, "tbl"))
+                    self.assertTrue(hasattr(dlg, "client_cmb"))
+                    self.assertTrue(hasattr(dlg, "detail_box"))
+                    self.assertGreater(dlg.dup_cards_lay.count(), len(report.issues) - 1)
+                finally:
+                    dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
+    def test_wp3_official_catalog_expansion_and_dart_support(self) -> None:
+        """Verify 8 new official catalog plugins, pinned versions, OAuth specs, EN/TR parity, and Dart SDK handling."""
+        from app.catalog import ALL_TAG_IDS, LIBRARY_CATEGORY_IDS, localized_tool_text
+        from app.mcp_config import MCP_REMOTE_NPX_SPEC as CFG_MCP_REMOTE
+        from app.oauth import MCP_REMOTE_NPX_SPEC as OAUTH_MCP_REMOTE
+        from app.plugins import can_uninstall_tool_from_disk, check_single_tool_update, install_library_tool
+
+        self.assertEqual(OAUTH_MCP_REMOTE, "mcp-remote@0.18.3")
+        self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
+
+        doc = load_catalog_document(force_reload=True)
+        self.assertEqual(int(doc.get("catalog_revision", 0)), 163)
+        lib_specs = build_library_catalog()
+        self.assertEqual(len(lib_specs), 94)
+        all_specs = build_default_catalog()
+        self.assertEqual(len(all_specs), 111)
+
+        by_id = {t.id: t for t in lib_specs}
+        new_ids = (
+            "wordpress_mcp",
+            "firebase_mcp",
+            "canva_mcp",
+            "flutter_dart_mcp",
+            "coderabbit_mcp",
+            "virustotal_mcp",
+            "google_maps_mcp",
+            "gemini_api_docs_mcp",
+        )
+        for tid in new_ids:
+            self.assertIn(tid, by_id, f"Missing new catalog tool: {tid}")
+            sp = by_id[tid]
+            self.assertFalse(sp.in_workspace, f"{tid} must start out of workspace")
+            self.assertFalse(sp.installed, f"{tid} must start uninstalled")
+            self.assertFalse(sp.enabled, f"{tid} must start disabled")
+            self.assertNotIn("@latest", sp.install_cmd)
+            for a in sp.mcp_args:
+                self.assertNotIn("@latest", a)
+            self.assertIn(sp.category, LIBRARY_CATEGORY_IDS)
+            for tg in sp.tags:
+                self.assertIn(tg, ALL_TAG_IDS)
+            self.assertNotEqual(localized_tool_text(sp, "summary", "tr"), sp.summary)
+            self.assertNotEqual(localized_tool_text(sp, "details", "tr"), sp.details)
+            self.assertNotEqual(localized_tool_text(sp, "when_to_use", "tr"), sp.when_to_use)
+
+        # Specific verified configurations
+        self.assertFalse(by_id["firebase_mcp"].vault_key_required)
+        self.assertEqual(by_id["firebase_mcp"].mcp_args, ["-y", "firebase-tools@15.40.0", "mcp"])
+        self.assertTrue(by_id["wordpress_mcp"].has_gear)
+        self.assertEqual(by_id["wordpress_mcp"].param_env_var, "WP_API_URL")
+
+        for oa_id, exp_url in (
+            ("canva_mcp", "https://mcp.canva.com/mcp"),
+            ("coderabbit_mcp", "https://mcp.coderabbit.ai/"),
+            ("virustotal_mcp", "https://ai.virustotal.com/mcp"),
+        ):
+            self.assertIn(oa_id, OAUTH_TOOL_SPECS)
+            self.assertEqual(OAUTH_TOOL_SPECS[oa_id].remote_mcp_url, exp_url)
+            self.assertTrue(by_id[oa_id].has_gear)
+            self.assertEqual(by_id[oa_id].auth_mode, "oauth")
+
+        # Flutter/Dart MCP: built-in SDK server, no false monorepo GitHub tag updates, safe install check
+        dart_tool = by_id["flutter_dart_mcp"]
+        self.assertEqual(dart_tool.mcp_command, "dart")
+        self.assertEqual(dart_tool.mcp_args, ["mcp-server"])
+        self.assertFalse(can_uninstall_tool_from_disk(dart_tool))
+        with mock.patch("app.plugins.resolve_github_latest_release_web", side_effect=AssertionError("Must not query monorepo tag!")):
+            chk = check_single_tool_update(dart_tool)
+            self.assertFalse(chk.has_update)
+        with mock.patch("app.plugins.resolve_dart_executable", return_value=""):
+            ok_miss, _v, msg_miss, _r = install_library_tool(dart_tool, set(), lang="en")
+            self.assertFalse(ok_miss)
+            self.assertIn("Dart", msg_miss)
+        with (
+            mock.patch("app.plugins.resolve_dart_executable", return_value=r"C:\flutter\bin\dart.bat"),
+            mock.patch("app.plugins._run_isolated_cmd", return_value=subprocess.CompletedProcess(["dart", "--version"], 0, "Dart SDK version: 3.9.0", "")),
+        ):
+            ok_found, _v, _msg_found, _r = install_library_tool(dart_tool, set(), lang="tr")
+            self.assertTrue(ok_found)
+
+    def test_wp2_wp3_edge_cases_toml_fingerprints_and_diag_actions(self) -> None:
+        """Verify legacy managed-plugin exclusion, interpreter/flag fingerprints, inline/indented TOML cleanup, Dart exe preference, and Tab 1 UI clicks."""
+        import os as _os
+        import time as _t
+        import tomllib
+        from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+        from app.duplicate_detector import (
+            clean_direct_config_conflict,
+            extract_mcp_fingerprint,
+            normalize_server_name,
+            scan_duplicate_configs_and_bloat,
+        )
+        from app.mcp_config import build_effective_stdio_spec
+        from app.plugins import resolve_dart_executable
+        from app.ui.dialogs.diagnostics import DiagnosticsDialog
+        from app.ui.main_window import MainWindow
+
+        # 1. Interpreter script fingerprint collision protection + flag parsing
+        fp_alpha = extract_mcp_fingerprint({"command": "node", "args": ["/plugins/alpha/dist/index.js"]})
+        fp_beta = extract_mcp_fingerprint({"command": "node", "args": ["/plugins/beta/dist/index.js"]})
+        self.assertNotEqual(fp_alpha, fp_beta)
+        fp_py_a = extract_mcp_fingerprint({"command": "python", "args": ["C:/tools/proj_a/src/server.py"]})
+        fp_py_b = extract_mcp_fingerprint({"command": "python", "args": ["C:/tools/proj_b/src/server.py"]})
+        self.assertNotEqual(fp_py_a, fp_py_b)
+        self.assertEqual(
+            extract_mcp_fingerprint({"command": "python", "args": ["-m", "my_custom_mcp"]}),
+            "bin:python:-m:my_custom_mcp",
+        )
+        self.assertEqual(
+            extract_mcp_fingerprint({"command": "npx", "args": ["-y", "-p", "@scope/my-mcp@1.2.3", "my-bin"]}),
+            "npm:@scope/my-mcp",
+        )
+        self.assertEqual(
+            extract_mcp_fingerprint({"command": "uvx", "args": ["--from=my_pkg==2.0.0", "my-cmd"]}),
+            "pypi:my-pkg",
+        )
+        self.assertEqual(normalize_server_name("plugin:wordpress:wordpress"), "wordpress")
+        self.assertEqual(normalize_server_name("mcp-server-wordpress-plugin"), "wordpress")
+
+        # 2. Inline TOML, dotted TOML, and indented-section preservation during cleanup
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            toml_inline = root / "config.toml"
+            toml_inline.write_text(
+                '[mcp_servers]\n'
+                'wordpress = { command = "npx", args = ["-y", "@automattic/mcp-wordpress-remote@0.5.6"] }\n'
+                'keepme = { command = "npx", args = ["-y", "@upstash/context7-mcp@2.1.0"] }\n\n'
+                '  [user_profile]\n'
+                '  model = "o3"\n',
+                encoding="utf-8",
+            )
+            ok_in, _m_in = clean_direct_config_conflict(toml_inline, "wordpress", "toml", lang="en")
+            self.assertTrue(ok_in)
+            parsed_in = tomllib.loads(toml_inline.read_text(encoding="utf-8"))
+            self.assertNotIn("wordpress", parsed_in.get("mcp_servers", {}))
+            self.assertIn("keepme", parsed_in.get("mcp_servers", {}))
+            self.assertEqual(parsed_in.get("user_profile", {}).get("model"), "o3")
+
+            toml_indented = root / "indented_dir" / "config.toml"
+            toml_indented.parent.mkdir(parents=True, exist_ok=True)
+            toml_indented.write_text(
+                'mcp_servers.dotted_wp = { command = "npx", args = ["-y", "@automattic/mcp-wordpress-remote"] }\n\n'
+                '  [mcp_servers.wordpress]\n'
+                '  command = "npx"\n'
+                '  args = ["-y", "@automattic/mcp-wordpress-remote@0.5.6"]\n\n'
+                '  [user_profile]\n'
+                '  model = "o4-mini"\n',
+                encoding="utf-8",
+            )
+            ok_ind, _m_ind = clean_direct_config_conflict(toml_indented, "wordpress", "toml", lang="en")
+            self.assertTrue(ok_ind)
+            parsed_ind = tomllib.loads(toml_indented.read_text(encoding="utf-8"))
+            self.assertNotIn("wordpress", parsed_ind.get("mcp_servers", {}))
+            self.assertIn("dotted_wp", parsed_ind.get("mcp_servers", {}))
+            self.assertEqual(parsed_ind.get("user_profile", {}).get("model"), "o4-mini")
+
+            ok_dot, _m_dot = clean_direct_config_conflict(toml_indented, "dotted_wp", "toml", lang="en")
+            self.assertTrue(ok_dot)
+            parsed_dot = tomllib.loads(toml_indented.read_text(encoding="utf-8"))
+            self.assertNotIn("dotted_wp", parsed_dot.get("mcp_servers", {}))
+            self.assertEqual(parsed_dot.get("user_profile", {}).get("model"), "o4-mini")
+
+        # 3. Legacy Turkish AIconomy-managed plugin exclusion, corrupt JSON tolerance, repo_slug safety, and real Tab 1 UI clicks
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td) / "home"
+            data_dir = pathlib.Path(td) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            agy_plugs = fake_home / ".gemini" / "config" / "plugins"
+            # Legacy AIconomy-managed plugin (old Turkish brand, NO .aiconomy_managed file)
+            legacy_managed = agy_plugs / "blender-skills"
+            (legacy_managed / "skills" / "lighting").mkdir(parents=True, exist_ok=True)
+            (legacy_managed / "plugin.json").write_text(
+                json.dumps(
+                    {
+                        "name": "blender-skills",
+                        "description": "94 uzman Blender üretim skill paketi (AI Araç Merkezi tarafından seçici yönetilir)",
+                        "repository": "https://github.com/arjun988/blender-skills",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (legacy_managed / "skills" / "lighting" / "SKILL.md").write_text("---\nname: lighting\n---\n", encoding="utf-8")
+
+            # Corrupt plugin.json should never crash scanner
+            corrupt_plug = agy_plugs / "broken-plug"
+            corrupt_plug.mkdir(parents=True, exist_ok=True)
+            (corrupt_plug / "plugin.json").write_text("{not valid json", encoding="utf-8")
+
+            # Native plugin with special HTML chars in displayName + MCP server
+            wp_plug = agy_plugs / "wordpress"
+            wp_plug.mkdir(parents=True, exist_ok=True)
+            (wp_plug / "plugin.json").write_text(
+                json.dumps({"name": "wordpress", "displayName": "WordPress <Official> & Co"}),
+                encoding="utf-8",
+            )
+            (wp_plug / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"wordpress": {"command": "npx", "args": ["-y", "@automattic/mcp-wordpress-remote@0.5.6"]}}}),
+                encoding="utf-8",
+            )
+
+            # Skill-only native plugin sharing same repo_url as an MCP tool -> MUST NOT false-match MCP tool
+            skill_only_plug = agy_plugs / "firebase-skills-only"
+            (skill_only_plug / "skills" / "fb-guide").mkdir(parents=True, exist_ok=True)
+            (skill_only_plug / "plugin.json").write_text(
+                json.dumps({"name": "firebase-skills-only", "repository": "https://github.com/firebase/firebase-tools"}),
+                encoding="utf-8",
+            )
+            (skill_only_plug / "skills" / "fb-guide" / "SKILL.md").write_text("---\nname: fb-guide\n---\n", encoding="utf-8")
+
+            # Two active native plugins duplicating a skill -> Category 3 with native_plugin_dir populated
+            for p_nm in ("dup_a", "dup_b"):
+                p_dir = agy_plugs / p_nm
+                (p_dir / "skills" / "shared-sk").mkdir(parents=True, exist_ok=True)
+                (p_dir / "plugin.json").write_text(json.dumps({"name": p_nm}), encoding="utf-8")
+                (p_dir / "skills" / "shared-sk" / "SKILL.md").write_text("---\nname: shared-sk\n---\n", encoding="utf-8")
+
+            # Canva native MCP plugin -> Category 2 conflict with HTML special chars in displayName
+            canva_plug = agy_plugs / "canva"
+            canva_plug.mkdir(parents=True, exist_ok=True)
+            (canva_plug / "plugin.json").write_text(
+                json.dumps({"name": "canva", "displayName": "Canva <Official> & Co"}),
+                encoding="utf-8",
+            )
+            (canva_plug / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"canva": {"url": "https://mcp.canva.com/mcp"}}}),
+                encoding="utf-8",
+            )
+
+            # External AGY mcp_config.json with Category 1 direct conflict (`wordpress`)
+            agy_mcp_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+            agy_mcp_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "wordpress": {"command": "npx", "args": ["-y", "@automattic/mcp-wordpress-remote@0.5.6"]},
+                            "user_keep": {"command": "npx", "args": ["-y", "custom-user-srv@1.0.0"]},
+                        }
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            win = MainWindow(data_dir=data_dir, sync_live_environment=False)
+            try:
+                bs = next(t for t in win.tools if t.id == "blender_skills")
+                bs.in_workspace = True
+                bs.enabled = True
+                bs.clients["AGY"] = True
+
+                fb = next(t for t in win.tools if t.id == "firebase_mcp")
+                fb.in_workspace = True
+                fb.enabled = True
+                fb.clients["AGY"] = True
+
+                cv = next(t for t in win.tools if t.id == "canva_mcp")
+                cv.in_workspace = True
+                cv.enabled = True
+                cv.clients["AGY"] = True
+
+                rep = scan_duplicate_configs_and_bloat(win.tools, home_dir=fake_home, data_dir=data_dir, lang=win.lang)
+                self.assertEqual(rep.lang, win.lang)
+                # Legacy blender-skills MUST NOT trigger Category 2 self-conflict
+                self.assertFalse(any(i.aiconomy_tool_id == "blender_skills" for i in rep.aiconomy_conflicts))
+                # Skill-only firebase plugin sharing repo_url MUST NOT falsely conflict with firebase_mcp
+                self.assertFalse(any(i.aiconomy_tool_id == "firebase_mcp" for i in rep.aiconomy_conflicts))
+                # Canva MCP MUST trigger Category 2
+                self.assertTrue(any(i.aiconomy_tool_id == "canva_mcp" for i in rep.aiconomy_conflicts))
+                # Category 1 direct conflict (`wordpress`) detected
+                self.assertTrue(any(i.server_key == "wordpress" for i in rep.direct_conflicts))
+                # Category 3 intra_editor_bloat MUST populate native_plugin_dir so UI button renders
+                self.assertTrue(rep.intra_bloat_issues)
+                self.assertTrue(all(bool(i.native_plugin_dir) for i in rep.intra_bloat_issues))
+
+                # Open DiagnosticsDialog Tab 1, verify HTML escaping + real button clicks
+                win._on_duplicate_scan_done(rep)
+                dlg = DiagnosticsDialog(win, initial_tab=DiagnosticsDialog.TAB_DUPLICATES)
+                try:
+                    dlg._dup_home_dir = fake_home
+                    # HTML-escaped title present
+                    lbl_texts = [lbl.text() for lbl in dlg.dup_cards_host.findChildren(QLabel)]
+                    self.assertTrue(any("&lt;Official&gt;" in txt and "&amp;" in txt for txt in lbl_texts))
+
+                    # Category 3 Open Plugin Folder button actually rendered
+                    btns = dlg.dup_cards_host.findChildren(QPushButton)
+                    btn_texts = [b.text() for b in btns]
+                    self.assertTrue(any("Open Plugin Folder" in t or "Eklenti Klasörünü Aç" in t for t in btn_texts))
+
+                    # Click "Safe Clean (.bak)" button and wait for rescan
+                    clean_btn = next(b for b in btns if "Safe Clean" in b.text() or "Güvenli Temizle" in b.text())
+                    clean_btn.click()
+                    deadline = _t.monotonic() + 3.0
+                    while _t.monotonic() < deadline and (dlg._dup_scanning or (dlg._dup_report and dlg._dup_report.direct_conflicts)):
+                        app.processEvents()
+                        _t.sleep(0.05)
+                    self.assertNotIn("wordpress", json.loads(agy_mcp_cfg.read_text(encoding="utf-8"))["mcpServers"])
+                    self.assertFalse(dlg._dup_report.direct_conflicts)
+
+                    # Click "Disable AIconomy Copy" button and verify canva_mcp disabled + Cat 2 resolved
+                    btns2 = dlg.dup_cards_host.findChildren(QPushButton)
+                    dis_btn = next(b for b in btns2 if "Disable AIconomy" in b.text() or "AIconomy Kopyasını Kapat" in b.text())
+                    dis_btn.click()
+                    deadline = _t.monotonic() + 3.0
+                    while _t.monotonic() < deadline and (dlg._dup_scanning or (dlg._dup_report and dlg._dup_report.aiconomy_conflicts)):
+                        app.processEvents()
+                        _t.sleep(0.05)
+                    self.assertFalse(cv.enabled)
+                    self.assertFalse(dlg._dup_report.aiconomy_conflicts)
+                finally:
+                    dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
+        # 4. Dart SDK resolution prefers native dart.exe over dart.bat, and wraps .bat in cmd /c on Windows
+        with tempfile.TemporaryDirectory() as td:
+            fl_root = pathlib.Path(td) / "flutter"
+            fl_bin = fl_root / "bin"
+            dart_exe = fl_root / "bin" / "cache" / "dart-sdk" / "bin" / ("dart.exe" if _os.name == "nt" else "dart")
+            dart_bat = fl_bin / ("dart.bat" if _os.name == "nt" else "dart")
+            fl_exe = fl_bin / ("flutter.bat" if _os.name == "nt" else "flutter")
+            dart_exe.parent.mkdir(parents=True, exist_ok=True)
+            dart_exe.write_text("", encoding="utf-8")
+            dart_bat.write_text("", encoding="utf-8")
+            fl_exe.write_text("", encoding="utf-8")
+
+            def _fake_resolve(cmd_name: str) -> str:
+                if cmd_name == "dart":
+                    return ""
+                if cmd_name == "flutter":
+                    return str(fl_exe)
+                return ""
+
+            with (
+                mock.patch("app.plugins.resolve_executable_no_cwd", side_effect=_fake_resolve),
+                mock.patch.dict(_os.environ, {"DART_SDK": "", "FLUTTER_ROOT": ""}, clear=False),
+            ):
+                resolved = resolve_dart_executable()
+                self.assertEqual(pathlib.Path(resolved).resolve(), dart_exe.resolve())
+
+            if _os.name == "nt":
+                dart_tool = next(t for t in build_library_catalog() if t.id == "flutter_dart_mcp")
+                vault = WindowsDpapiVault(pathlib.Path(td) / "vault.json")
+                with (
+                    mock.patch("app.mcp_config.shutil.which", return_value=str(dart_bat)),
+                ):
+                    cmd, args, _env = build_effective_stdio_spec(dart_tool, vault, wrap_windows_npx=True)
+                    self.assertEqual(cmd, "cmd")
+                    self.assertEqual(args[:2], ["/c", str(dart_bat)])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""JSON-backed curated 86-tool library loader with SHA-256 verified remote refresh (offline-first)."""
+"""JSON-backed curated library loader with SHA-256 verified remote refresh (offline-first)."""
 from __future__ import annotations
 
 import hashlib
@@ -204,7 +204,7 @@ def refresh_remote_catalog(data_dir: pathlib.Path | None = None, lang: str = "en
 
 
 def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpec"]:
-    """Instantiate the 86 curated Windows-compatible library ToolSpec items from ``catalog.json``."""
+    """Instantiate the curated Windows-compatible library ToolSpec items from ``catalog.json``."""
     from .catalog import CheckOption, ToolSpec
 
     doc = load_catalog_document(data_dir=data_dir)
@@ -254,6 +254,7 @@ def build_library_catalog(data_dir: pathlib.Path | None = None) -> list["ToolSpe
                 fixed_location_label=str(item.get("fixed_location_label", "")),
                 modes=list(item.get("modes") or []),
                 mode_index=int(item.get("mode_index", 0)),
+                auth_mode=str(item.get("auth_mode", "key") or "key"),
                 has_gear=bool(item.get("has_gear", bool(param_lbl or vk_name))),
                 gear_kind=str(item.get("gear_kind", "standard")),
                 port=item.get("port"),

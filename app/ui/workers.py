@@ -41,3 +41,4 @@ class WorkerBridge(QObject):
     sync_configs_done = Signal(str, str)  # (summary, paths_info)
     env_scan_done = Signal(object)  # (EnvironmentSnapshot)
     setup_action_done = Signal(str, bool, str)  # (action_id, ok, message)
+    dup_scan_done = Signal(object)  # (DuplicateScanReport)

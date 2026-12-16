@@ -1,5 +1,5 @@
 {
-  "version": "1.7.5",
+  "version": "1.8.0",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.7.5 release: adds Superpowers (15 engineering skills), Anthropic Official Skills (20 skills), and Vercel Agent Skills (9 skills) to the Plugins library, adds repo engineering discipline rules (AGENTS.md), AST static quality gate forbidding duplicate methods/functions, and enforces full regression tests inside GitHub Actions before publishing releases."
+  "changelog": "v1.8.0 release: refactors MainWindow into 4 modular controllers (runtime, health, update, host), adds a 100% dynamic cross-editor 2x Token Burn & Duplicate Plugin Detector with safe .bak external MCP cleanup (strictly never modifying protected config.json/settings.json), and expands the official Plugins library to 111 tools with 8 newly verified official MCP servers (WordPress, Firebase, Canva, Flutter/Dart, CodeRabbit, VirusTotal, Google Maps, Gemini API Docs)."
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 162,
+  "catalog_revision": 163,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -4074,6 +4074,395 @@
         "coding_lsp"
       ],
       "options": []
+    },
+    {
+      "id": "wordpress_mcp",
+      "name": "WordPress MCP",
+      "category": "web_browser",
+      "kind": "stdio",
+      "version": "v0.5.6",
+      "repo_url": "https://github.com/Automattic/mcp-wordpress-remote",
+      "schema_tokens": 2200,
+      "summary": "Connects AI assistants to WordPress sites via the official Automattic remote MCP proxy.",
+      "details": "Official Automattic WordPress MCP bridge for managing posts, pages, media, taxonomies, and WordPress site endpoints over REST/MCP.",
+      "when_to_use": "Enable when publishing, editing, or administering WordPress sites directly from your AI editor.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": true,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "WordPress Site API URL",
+      "param_value": "",
+      "param_help": "Base URL of your WordPress MCP/REST endpoint passed via WP_API_URL (e.g. https://example.com).",
+      "param_arg_flag": "",
+      "param_env_var": "WP_API_URL",
+      "vault_key_name": "JWT_TOKEN",
+      "vault_key_required": false,
+      "vault_key_desc": "Optional WordPress JWT / Application Password token (JWT_TOKEN) when browser OAuth is not used",
+      "install_cmd": "npx -y @automattic/mcp-wordpress-remote@0.5.6",
+      "mcp_server_key": "wordpress",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "@automattic/mcp-wordpress-remote@0.5.6"
+      ],
+      "tags": [
+        "web_browser",
+        "automation"
+      ],
+      "options": []
+    },
+    {
+      "id": "firebase_mcp",
+      "name": "Firebase MCP",
+      "category": "cloud_devops",
+      "kind": "stdio",
+      "version": "v15.40.0",
+      "repo_url": "https://github.com/firebase/firebase-tools",
+      "schema_tokens": 2600,
+      "summary": "Official Firebase MCP server for Firestore, Auth, Hosting, Crashlytics, and Security Rules.",
+      "details": "Runs the official Firebase CLI MCP server (`firebase-tools mcp`) using your existing `firebase login` or Google Application Default Credentials with zero extra API keys.",
+      "when_to_use": "Enable when building or debugging Firebase apps, Firestore security rules, Auth, App Hosting, or Crashlytics.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": false,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y firebase-tools@15.40.0 mcp",
+      "mcp_server_key": "firebase",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "firebase-tools@15.40.0",
+        "mcp"
+      ],
+      "tags": [
+        "cloud_devops",
+        "database",
+        "free_local"
+      ],
+      "options": []
+    },
+    {
+      "id": "canva_mcp",
+      "name": "Canva MCP",
+      "category": "design_ui",
+      "kind": "stdio",
+      "version": "v0.18.3",
+      "repo_url": "https://www.canva.dev/docs/connect/",
+      "schema_tokens": 2400,
+      "summary": "Official Canva remote MCP server for creating, searching, resizing, and exporting designs.",
+      "details": "Connects to Canva's official hosted MCP endpoint (`https://mcp.canva.com/mcp`) via pinned `mcp-remote` with browser OAuth 2.1 consent.",
+      "when_to_use": "Enable when generating, auditing, resizing, or exporting Canva designs and brand assets.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "auth_mode": "oauth",
+      "has_gear": true,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y mcp-remote@0.18.3 https://mcp.canva.com/mcp",
+      "mcp_server_key": "canva",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "mcp-remote@0.18.3",
+        "https://mcp.canva.com/mcp"
+      ],
+      "tags": [
+        "design_ui",
+        "automation"
+      ],
+      "options": []
+    },
+    {
+      "id": "flutter_dart_mcp",
+      "name": "Flutter / Dart MCP",
+      "category": "coding_dev",
+      "kind": "stdio",
+      "version": "v1.2.2",
+      "repo_url": "https://github.com/dart-lang/ai",
+      "schema_tokens": 2300,
+      "summary": "Official Dart & Flutter SDK built-in MCP server for static analysis, hot reload, widget trees, and tests.",
+      "details": "Uses the built-in `dart mcp-server` bundled inside Dart/Flutter SDKs to inspect live widget trees, run `dart analyze`, resolve pub packages, and trigger hot reload.",
+      "when_to_use": "Enable when developing or debugging Flutter mobile, web, or desktop projects with Dart/Flutter SDK installed.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": false,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "dart mcp-server",
+      "mcp_server_key": "dart-mcp-server",
+      "mcp_command": "dart",
+      "mcp_args": [
+        "mcp-server"
+      ],
+      "tags": [
+        "coding_lsp",
+        "testing_qa",
+        "free_local"
+      ],
+      "options": []
+    },
+    {
+      "id": "coderabbit_mcp",
+      "name": "CodeRabbit MCP",
+      "category": "git_vcs",
+      "kind": "stdio",
+      "version": "v0.18.3",
+      "repo_url": "https://docs.coderabbit.ai/tools/mcp-server",
+      "schema_tokens": 1900,
+      "summary": "Official CodeRabbit remote MCP server for AI pull-request reviews, comments, and resolution tracking.",
+      "details": "Connects to CodeRabbit's official hosted MCP endpoint (`https://mcp.coderabbit.ai/`) via pinned `mcp-remote` using browser OAuth 2.1 authentication.",
+      "when_to_use": "Enable when fetching CodeRabbit PR review threads, verifying fixes, or triaging automated code reviews.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "auth_mode": "oauth",
+      "has_gear": true,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y mcp-remote@0.18.3 https://mcp.coderabbit.ai/",
+      "mcp_server_key": "coderabbit",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "mcp-remote@0.18.3",
+        "https://mcp.coderabbit.ai/"
+      ],
+      "tags": [
+        "git_repo",
+        "security",
+        "testing_qa"
+      ],
+      "options": []
+    },
+    {
+      "id": "virustotal_mcp",
+      "name": "VirusTotal MCP",
+      "category": "security_qa",
+      "kind": "stdio",
+      "version": "v0.18.3",
+      "repo_url": "https://docs.virustotal.com/",
+      "schema_tokens": 1800,
+      "summary": "Official VirusTotal threat intelligence MCP for inspecting file hashes, URLs, domains, and IP addresses.",
+      "details": "Connects to VirusTotal's official hosted MCP endpoint (`https://ai.virustotal.com/mcp`) via pinned `mcp-remote` with browser OAuth 2.1 sign-in.",
+      "when_to_use": "Enable during security investigations to query VirusTotal reputation reports for hashes, URLs, domains, or IPs.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "auth_mode": "oauth",
+      "has_gear": true,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y mcp-remote@0.18.3 https://ai.virustotal.com/mcp",
+      "mcp_server_key": "virustotal",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "mcp-remote@0.18.3",
+        "https://ai.virustotal.com/mcp"
+      ],
+      "tags": [
+        "security",
+        "docs_search"
+      ],
+      "options": []
+    },
+    {
+      "id": "google_maps_mcp",
+      "name": "Google Maps Platform MCP",
+      "category": "web_browser",
+      "kind": "stdio",
+      "version": "v0.18.3",
+      "repo_url": "https://developers.google.com/maps/ai/code-assist",
+      "schema_tokens": 1700,
+      "summary": "Official Google Maps Platform Code Assist MCP for current Maps, Places, and Routes API docs & snippets.",
+      "details": "Connects to Google's official Maps Code Assist MCP endpoint (`https://mapscodeassist.googleapis.com/mcp`) via pinned `mcp-remote`, replacing the deprecated legacy npm server.",
+      "when_to_use": "Enable when integrating Google Maps JavaScript/Android/iOS SDKs, Places API, or Routes API.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": false,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y mcp-remote@0.18.3 https://mapscodeassist.googleapis.com/mcp",
+      "mcp_server_key": "google-maps-platform-code-assist",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "mcp-remote@0.18.3",
+        "https://mapscodeassist.googleapis.com/mcp"
+      ],
+      "tags": [
+        "docs_search",
+        "web_browser",
+        "free_local"
+      ],
+      "options": []
+    },
+    {
+      "id": "gemini_api_docs_mcp",
+      "name": "Gemini API Docs MCP",
+      "category": "ai_memory",
+      "kind": "stdio",
+      "version": "v0.18.3",
+      "repo_url": "https://ai.google.dev/gemini-api/docs",
+      "schema_tokens": 1600,
+      "summary": "Official Gemini API documentation MCP for current SDK references, model specs, and structured output guides.",
+      "details": "Connects to Google's official Gemini API Docs MCP endpoint (`https://gemini-api-docs-mcp.dev`) via pinned `mcp-remote` so agents consult live SDK docs instead of stale memory.",
+      "when_to_use": "Enable when building applications with the Google GenAI SDK, Gemini models, multimodal APIs, or Live API.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": false,
+        "CUR": false
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": false,
+      "gear_kind": "standard",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "npx -y mcp-remote@0.18.3 https://gemini-api-docs-mcp.dev",
+      "mcp_server_key": "gemini-api-docs",
+      "mcp_command": "npx",
+      "mcp_args": [
+        "-y",
+        "mcp-remote@0.18.3",
+        "https://gemini-api-docs-mcp.dev"
+      ],
+      "tags": [
+        "docs_search",
+        "coding_lsp",
+        "free_local"
+      ],
+      "options": []
     }
   ],
   "tr_text": {
@@ -4591,6 +4980,49 @@
       "details": "Cursor, Claude Code, Codex ve Antigravity arasında ortak geliştirici tercih hafızası paylaşılmasını sağlayan resmi Mem0 sunucusudur.",
       "when_to_use": "Farklı cihaz ve editörler arasında bulut senkronlu kodlama hafızası istediğinizde açın.",
       "vault_key_desc": "Mem0 Bulut API anahtarı (m0-...)"
+    },
+    "wordpress_mcp": {
+      "summary": "Resmi Automattic uzak MCP köprüsü üzerinden yapay zeka asistanlarını WordPress sitelerinize bağlar.",
+      "details": "Yazı, sayfa, medya, kategori ve site yönetimini REST/MCP üzerinden gerçekleştiren resmi Automattic WordPress MCP sunucusudur.",
+      "when_to_use": "WordPress içeriklerini, eklentilerini veya site ayarlarını doğrudan AI editörünüzden yönetirken açın.",
+      "param_label": "WordPress Site API URL",
+      "param_help": "WP_API_URL ortam değişkeniyle iletilen WordPress MCP/REST ana adresi (örn. https://example.com).",
+      "vault_key_desc": "Tarayıcı OAuth kullanılmadığında isteğe bağlı WordPress JWT / Uygulama Parolası (JWT_TOKEN)"
+    },
+    "firebase_mcp": {
+      "summary": "Firestore, Auth, Hosting, Crashlytics ve Güvenlik Kuralları için resmi Firebase MCP sunucusu.",
+      "details": "Ek API anahtarı gerektirmeden mevcut `firebase login` veya Google ADC oturumunuzla resmi `firebase-tools mcp` sunucusunu çalıştırır.",
+      "when_to_use": "Firebase uygulamaları, Firestore güvenlik kuralları, kimlik doğrulama, App Hosting veya Crashlytics üzerinde çalışırken açın."
+    },
+    "canva_mcp": {
+      "summary": "Canva tasarımlarını oluşturmak, aramak, boyutlandırmak ve dışa aktarmak için resmi uzak MCP sunucusu.",
+      "details": "Sabit sürümlü `mcp-remote` ve tarayıcı OAuth 2.1 onayıyla resmi Canva MCP ucuna (`https://mcp.canva.com/mcp`) bağlanır.",
+      "when_to_use": "Canva tasarımları, sosyal medya görselleri veya marka şablonları üretip düzenlerken açın."
+    },
+    "flutter_dart_mcp": {
+      "summary": "Statik analiz, hot reload, widget ağacı inceleme ve testler için resmi Dart & Flutter SDK yerleşik MCP sunucusu.",
+      "details": "Dart/Flutter SDK içinde yerleşik gelen `dart mcp-server` komutuyla canlı widget ağacını inceler, `dart analyze` çalıştırır ve pub bağımlılıklarını çözer.",
+      "when_to_use": "Dart/Flutter SDK kurulu ortamda Flutter mobil, web veya masaüstü uygulamaları geliştirip hata ayıklarken açın."
+    },
+    "coderabbit_mcp": {
+      "summary": "Yapay zeka destekli pull-request incelemeleri, yorum dizileri ve çözüm takibi için resmi CodeRabbit uzak MCP sunucusu.",
+      "details": "Sabit sürümlü `mcp-remote` ve tarayıcı OAuth 2.1 girişiyle resmi CodeRabbit MCP ucuna (`https://mcp.coderabbit.ai/`) bağlanır.",
+      "when_to_use": "CodeRabbit PR inceleme yorumlarını çekmek, düzeltmeleri doğrulamak veya kod inceleme bulgularını yönetmek için açın."
+    },
+    "virustotal_mcp": {
+      "summary": "Dosya hash'leri, URL'ler, alan adları ve IP adreslerini sorgulayan resmi VirusTotal tehdit istihbaratı MCP sunucusu.",
+      "details": "Sabit sürümlü `mcp-remote` ve tarayıcı OAuth 2.1 oturumuyla resmi VirusTotal MCP ucuna (`https://ai.virustotal.com/mcp`) bağlanır.",
+      "when_to_use": "Güvenlik incelemelerinde şüpheli hash, URL, domain veya IP adreslerinin VirusTotal raporlarını kontrol ederken açın."
+    },
+    "google_maps_mcp": {
+      "summary": "Güncel Google Maps, Places ve Routes API dokümanları ve kod örnekleri için resmi Maps Code Assist MCP sunucusu.",
+      "details": "Kapatılacak eski npm paketinin yerine geçen resmi Google Maps Code Assist MCP ucuna (`https://mapscodeassist.googleapis.com/mcp`) sabit `mcp-remote` ile bağlanır.",
+      "when_to_use": "Google Maps JavaScript/Android/iOS SDK, Places API veya Routes API entegrasyonu geliştirirken açın."
+    },
+    "gemini_api_docs_mcp": {
+      "summary": "Güncel Google GenAI SDK referansları, model özellikleri ve yapılandırılmış çıktı rehberleri için resmi Gemini API Docs MCP.",
+      "details": "Ajanların eski eğitim verisi yerine canlı SDK dokümanlarına erişmesi için resmi `https://gemini-api-docs-mcp.dev` ucuna sabit `mcp-remote` ile bağlanır.",
+      "when_to_use": "Google GenAI SDK, Gemini modelleri, çok modlu API'ler veya Live API ile uygulama geliştirirken açın."
     }
   }
 }

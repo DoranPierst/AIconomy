@@ -1,11 +1,10 @@
-"""System tray, settings backup/restore, remote catalog refresh, and SHA-256 self-updater mixin."""
+"""System tray, settings backup/restore, and config sync mixin (updater delegated to UpdateController)."""
 from __future__ import annotations
 
 import copy
 import json
 import pathlib
 import threading
-import time
 from typing import Any
 
 from PySide6.QtGui import QAction
@@ -13,7 +12,6 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QSy
 
 from ...catalog import PROFILES, build_default_catalog, default_projects_map, profile_title
 from ...i18n import normalize_language, tr
-from ...library_catalog import build_library_catalog, refresh_remote_catalog
 from ...mcp_config import (
     sync_blender_skills_on_disk,
     sync_caveman_on_disk,
@@ -22,14 +20,6 @@ from ...mcp_config import (
 )
 from ...processes import resolve_disk_location
 from ...storage import _atomic_write_text
-from ...updater import (
-    UpdateCheckResult,
-    check_for_app_updates,
-    get_current_app_version,
-    parse_semver,
-    resolve_effective_app_repo,
-)
-from ..dialogs import AppUpdateDialog
 from ..theme import create_app_icon
 from ..workers import safe_emit
 
@@ -159,65 +149,7 @@ class TrayUpdaterMixin:
         self.log_table.detach_filter()
         super().closeEvent(event)
 
-    # --- CONFIG SYNC, REMOTE CATALOG & IMPORT / EXPORT ---
-    def _handle_refresh_remote_catalog(self) -> None:
-        if getattr(self, "_remote_catalog_busy", False):
-            return
-        self._remote_catalog_busy = True
-        data_dir_snap = self.data_dir
-        lang_snap = self.lang
-
-        def worker() -> None:
-            ok, updated, msg = False, False, ""
-            try:
-                ok, updated, msg = refresh_remote_catalog(data_dir_snap, lang=lang_snap)
-            finally:
-                safe_emit(self.bridge.remote_catalog_done, ok, updated, msg)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_remote_catalog_done(self, ok: bool, updated: bool, msg: str) -> None:
-        self._remote_catalog_busy = False
-        self.logs.add("INFO" if ok else "WARN", "AIconomy", msg)
-        self._refresh_logs_tab()
-        self.set_status(msg)
-        if updated:
-            by_id = {t.id: t for t in self.tools}
-            for new_t in build_library_catalog(self.data_dir):
-                existing = by_id.get(new_t.id)
-                if existing is None:
-                    self.tools.append(new_t)
-                    self.default_ids.add(new_t.id)
-                elif new_t.id in self.default_ids:
-                    # Refresh upstream metadata/commands while preserving user's workspace/enabled/client choices
-                    existing.name = new_t.name
-                    existing.version = new_t.version
-                    existing.repo_url = new_t.repo_url
-                    existing.schema_tokens = new_t.schema_tokens
-                    existing.summary = new_t.summary
-                    existing.details = new_t.details
-                    existing.when_to_use = new_t.when_to_use
-                    existing.install_cmd = new_t.install_cmd
-                    existing.mcp_server_key = new_t.mcp_server_key
-                    existing.mcp_command = new_t.mcp_command
-                    existing.mcp_args = list(new_t.mcp_args)
-                    existing.param_label = new_t.param_label
-                    existing.param_help = new_t.param_help
-                    existing.param_arg_flag = new_t.param_arg_flag
-                    existing.param_env_var = new_t.param_env_var
-                    existing.vault_key_required = new_t.vault_key_required
-                    if new_t.vault_key_name:
-                        existing.vault_key_name = new_t.vault_key_name
-                    existing.vault_key_desc = new_t.vault_key_desc
-                    existing.has_gear = new_t.has_gear
-            self._save_state()
-            self._rebuild_kind_filter_combo()
-            self._rebuild_tag_filter_combo()
-            self._rebuild_plugin_filter_combos()
-            self._update_tab_titles()
-            self._refresh_table()
-            self._refresh_plugins_tab()
-
+    # --- CONFIG SYNC & IMPORT / EXPORT ---
     def _handle_sync_configs(self) -> None:
         if getattr(self, "_sync_cfg_busy", False):
             return
@@ -379,92 +311,3 @@ class TrayUpdaterMixin:
         self._refresh_table()
         self._refresh_plugins_tab()
         self.run_health_scan()
-
-    # --- APP SELF-UPDATER (OFFICIAL REPO + SHA-256) ---
-    def _apply_app_update_visual_state(self, res: UpdateCheckResult) -> None:
-        if res.ok and res.has_update:
-            self.btn_do_app_upd.setText(tr(self.lang, "ver_btn_update", remote=res.remote_version))
-            self.btn_do_app_upd.setObjectName("warnBtn")
-            self.app_update_banner_lbl.setText(
-                tr(self.lang, "banner_app_update", local=res.local_version, remote=res.remote_version)
-            )
-            if res.release_notes_url:
-                self.app_update_notes_lbl.setText(
-                    f"<a style='color:#93c5fd; font-weight:600;' href='{res.release_notes_url}'>{tr(self.lang, 'banner_release_notes')}</a>"
-                )
-            self.app_update_banner.show()
-        elif res.ok:
-            self.btn_do_app_upd.setText(tr(self.lang, "ver_btn", ver=res.local_version))
-            self.btn_do_app_upd.setObjectName("ghostBtn")
-            self.app_update_banner.hide()
-
-        self.style().unpolish(self.btn_do_app_upd)
-        self.style().polish(self.btn_do_app_upd)
-
-    def _run_startup_app_update_check(self) -> None:
-        repo = resolve_effective_app_repo()
-        last_ts = float(self.meta.get("last_app_check_ts", 0.0) or 0.0)
-        cached_remote = str(self.meta.get("cached_app_remote_ver", "") or "")
-        if cached_remote and (time.time() - last_ts) < 1800:
-            if parse_semver(cached_remote) <= parse_semver(get_current_app_version()):
-                return
-        tok = self.vault.get_secret("GITHUB_TOKEN")
-        self._startup_app_check = True
-        lang_snap = self.lang
-
-        def worker() -> None:
-            res = check_for_app_updates(repo, tok, lang=lang_snap)
-            safe_emit(self.bridge.app_check_done, res)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _handle_quick_check_app_update(self) -> None:
-        if self.latest_app_check and self.latest_app_check.has_update:
-            self._open_app_update_dialog(self.latest_app_check)
-            return
-        repo = resolve_effective_app_repo()
-        self.set_status(tr(self.lang, "msg_app_checking"))
-        tok = self.vault.get_secret("GITHUB_TOKEN")
-        self._silent_app_check = True
-        lang_snap = self.lang
-
-        def worker() -> None:
-            res = check_for_app_updates(repo, tok, lang=lang_snap)
-            safe_emit(self.bridge.app_check_done, res)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_bg_app_check_done(self, res: UpdateCheckResult) -> None:
-        self.latest_app_check = res
-        if res.ok and res.remote_version:
-            self.meta["last_app_check_ts"] = time.time()
-            self.meta["cached_app_remote_ver"] = res.remote_version
-            self._save_state()
-        self._apply_app_update_visual_state(res)
-
-        if self._startup_app_check:
-            self._startup_app_check = False
-            if res.ok and res.has_update:
-                self.set_status(
-                    tr(self.lang, "msg_app_update_found", local=res.local_version, remote=res.remote_version)
-                )
-            return
-
-        if not self._silent_app_check:
-            return
-        self._silent_app_check = False
-        if res.has_update:
-            self.set_status(
-                tr(self.lang, "msg_app_update_found", local=res.local_version, remote=res.remote_version)
-            )
-            self._open_app_update_dialog(res)
-        elif res.ok:
-            self.set_status(tr(self.lang, "msg_app_up_to_date", ver=res.local_version))
-        else:
-            self.set_status(res.message)
-
-    def _open_app_update_dialog(self, initial_res: UpdateCheckResult | None = None) -> None:
-        self._silent_app_check = False
-        self._startup_app_check = False
-        dlg = AppUpdateDialog(self, initial_res)
-        dlg.exec()

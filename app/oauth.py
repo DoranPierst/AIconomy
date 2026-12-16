@@ -15,7 +15,7 @@ from .mcp_bridge import _prepare_windows_batch_invocation
 from .security import build_isolated_child_env, resolve_executable_no_cwd
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-MCP_REMOTE_NPX_SPEC = "mcp-remote@0.16.7"
+MCP_REMOTE_NPX_SPEC = "mcp-remote@0.18.3"
 SNYK_NPX_SPEC = "snyk@1.1309.0"
 RAILWAY_NPX_SPEC = "@railway/cli@5.75.0"
 
@@ -73,6 +73,21 @@ OAUTH_TOOL_SPECS: dict[str, OAuthSupportSpec] = {
         kind="remote_mcp",
         provider_label="Stripe OAuth",
         remote_mcp_url="https://mcp.stripe.com",
+    ),
+    "canva_mcp": OAuthSupportSpec(
+        kind="remote_mcp",
+        provider_label="Canva OAuth",
+        remote_mcp_url="https://mcp.canva.com/mcp",
+    ),
+    "coderabbit_mcp": OAuthSupportSpec(
+        kind="remote_mcp",
+        provider_label="CodeRabbit OAuth",
+        remote_mcp_url="https://mcp.coderabbit.ai/",
+    ),
+    "virustotal_mcp": OAuthSupportSpec(
+        kind="remote_mcp",
+        provider_label="VirusTotal OAuth",
+        remote_mcp_url="https://ai.virustotal.com/mcp",
     ),
     # Official CLI Browser OAuth sign-in flows
     "github_mcp": OAuthSupportSpec(

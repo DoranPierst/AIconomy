@@ -85,6 +85,42 @@ PYPI_PACKAGE_MAP: dict[str, str] = {
 }
 
 
+def resolve_dart_executable() -> str:
+    """Resolve `dart` from PATH, `DART_SDK`, `FLUTTER_ROOT`, or a `flutter` SDK installation."""
+    direct = resolve_executable_no_cwd("dart")
+    if direct:
+        return direct
+    candidates: list[pathlib.Path] = []
+    dart_sdk = os.environ.get("DART_SDK", "").strip()
+    if dart_sdk:
+        candidates.append(pathlib.Path(dart_sdk) / "bin" / ("dart.exe" if os.name == "nt" else "dart"))
+    flutter_roots: list[pathlib.Path] = []
+    fl_env = os.environ.get("FLUTTER_ROOT", "").strip()
+    if fl_env:
+        flutter_roots.append(pathlib.Path(fl_env))
+    fl_exe = resolve_executable_no_cwd("flutter")
+    if fl_exe:
+        fl_bin = pathlib.Path(fl_exe).resolve().parent
+        flutter_roots.append(fl_bin.parent)
+    home = pathlib.Path.home()
+    for base in (home / "flutter", home / "dev" / "flutter", pathlib.Path(r"C:\flutter"), pathlib.Path(r"C:\src\flutter")):
+        flutter_roots.append(base)
+    for root in flutter_roots:
+        if os.name == "nt":
+            candidates.append(root / "bin" / "cache" / "dart-sdk" / "bin" / "dart.exe")
+            candidates.append(root / "bin" / "dart.bat")
+        else:
+            candidates.append(root / "bin" / "cache" / "dart-sdk" / "bin" / "dart")
+            candidates.append(root / "bin" / "dart")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return ""
+
+
 def _extract_npm_package_name(tool: ToolSpec) -> str:
     """Resolve the canonical npm package name for any catalog or custom npx/npm tool."""
     if tool.id in NPM_PACKAGE_MAP:
@@ -614,6 +650,12 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
             notes_url = tool.repo_url if tool.repo_url.startswith("http") else ""
             resolved_remote = True
 
+        elif tool.mcp_command == "dart":
+            # Built-in Dart/Flutter SDK MCP server (`dart mcp-server`): avoid false-positive monorepo tags (e.g. skills-v1.1.0)
+            remote_ver = local_ver
+            notes_url = tool.repo_url if tool.repo_url.startswith("http") else ""
+            resolved_remote = True
+
         elif npm_pkg:
             encoded_pkg = npm_pkg.replace("/", "%2F")
             req = urllib.request.Request(
@@ -1081,6 +1123,28 @@ def update_single_tool(
             )
             return False, "", msg, f"{found_path}\n{tool.repo_url}"
 
+        if tool.mcp_command == "dart":
+            dart_exe = resolve_dart_executable()
+            if not dart_exe:
+                msg = (
+                    "Dart / Flutter SDK bulunamadı. Lütfen Dart 3.9+ veya Flutter SDK kurup PATH'e ekleyin."
+                    if is_tr
+                    else "Dart / Flutter SDK not found. Install Dart 3.9+ or Flutter SDK and add it to PATH."
+                )
+                return False, "", msg, "dart mcp-server"
+            ver_out = ""
+            try:
+                proc = _run_isolated_cmd([dart_exe, "--version"], timeout=15)
+                ver_out = (proc.stdout + "\n" + proc.stderr).strip()
+            except Exception:
+                ver_out = dart_exe
+            msg = (
+                f"Dart/Flutter SDK yerleşik `dart mcp-server` doğrulandı: {dart_exe}"
+                if is_tr
+                else f"Verified built-in Dart/Flutter SDK `dart mcp-server`: {dart_exe}"
+            )
+            return True, tool.version, msg, ver_out or dart_exe
+
         cmd_chk = (tool.install_cmd or "").strip()
         if tool.mcp_command in ("npx", "uvx") or cmd_chk.startswith(("npx ", "npm ", "uvx ", "uv ", "git clone ")):
             return install_library_tool(tool, active_skills, lang=lang, upgrade_to_latest=True)
@@ -1162,6 +1226,10 @@ def install_library_tool(
             return update_single_tool(tool, active_skills, install_if_missing=True, lang=lang)
 
         cmd_text = tool.install_cmd.strip()
+
+        # 0. Built-in Dart / Flutter SDK MCP server (`dart mcp-server`)
+        if tool.mcp_command == "dart":
+            return update_single_tool(tool, active_skills, install_if_missing=True, lang=lang)
 
         # 1. Node / npm / npx MCP packages
         if tool.mcp_command == "npx" or cmd_text.startswith(("npx ", "npm ")):
