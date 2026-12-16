@@ -377,7 +377,8 @@ class ToolSpec:
     modes: list[str] = field(default_factory=list)
     mode_index: int = 0
     has_gear: bool = False
-    gear_kind: str = "standard"  # standard | skills94
+    gear_kind: str = "standard"  # standard | skills94 | skill_pack
+    disabled_subskills: list[str] = field(default_factory=list)
     port: int | None = None
     health_url: str | None = None
     param_label: str = ""
@@ -490,6 +491,8 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             clients={"AGY": True, "CDX": True, "CLD": True, "CUR": True},
             scope_selectable=True,
             project_scope="GLOBAL",
+            has_gear=True,
+            gear_kind="skill_pack",
             install_cmd="git clone https://github.com/obra/superpowers.git",
             tags=["coding_lsp", "security", "free_local"],
         ),
@@ -508,6 +511,8 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             clients={"AGY": True, "CDX": True, "CLD": True, "CUR": True},
             scope_selectable=True,
             project_scope="GLOBAL",
+            has_gear=True,
+            gear_kind="skill_pack",
             install_cmd="git clone https://github.com/anthropics/skills.git",
             tags=["coding_lsp", "web_browser", "free_local"],
         ),
@@ -526,6 +531,8 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
             clients={"AGY": True, "CDX": True, "CLD": True, "CUR": True},
             scope_selectable=True,
             project_scope="GLOBAL",
+            has_gear=True,
+            gear_kind="skill_pack",
             install_cmd="git clone https://github.com/vercel-labs/agent-skills.git",
             tags=["web_browser", "coding_lsp", "free_local"],
         ),
@@ -834,6 +841,9 @@ def build_default_catalog(data_dir: pathlib.Path | None = None) -> list[ToolSpec
     for t in all_tools:
         if supports_oauth(t.id):
             t.has_gear = True
+        if t.kind == "skill_pack" and t.id != "blender_skills" and not t.mcp_server_key:
+            t.has_gear = True
+            t.gear_kind = "skill_pack"
     return all_tools
 
 

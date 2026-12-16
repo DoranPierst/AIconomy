@@ -515,6 +515,20 @@ class ToolsTabMixin:
                 sk_btn.setToolTip(tr(self.lang, "row_gear_tip", name=t.name))
                 sk_btn.clicked.connect(lambda _=False, tool_obj=t: self.open_gear(tool_obj))
                 nm_l.addWidget(sk_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+            elif t.gear_kind == "skill_pack" and t.kind == "skill_pack" and not t.mcp_server_key:
+                from ...mcp_config import discover_custom_skill_pack_items
+
+                pack_items = discover_custom_skill_pack_items(t.id)
+                if pack_items:
+                    dis_sub = {str(s).strip() for s in (getattr(t, "disabled_subskills", None) or []) if str(s).strip()}
+                    on_cnt = sum(1 for it in pack_items if it["id"] not in dis_sub)
+                    sk_btn = QPushButton(tr(self.lang, "skills_btn", on=on_cnt, tot=len(pack_items)))
+                    sk_btn.setFixedHeight(19)
+                    sk_btn.setStyleSheet(mode_btn_style)
+                    sk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    sk_btn.setToolTip(tr(self.lang, "row_gear_tip", name=t.name))
+                    sk_btn.clicked.connect(lambda _=False, tool_obj=t: self.open_gear(tool_obj))
+                    nm_l.addWidget(sk_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
             elif len(t.modes) > 1:
                 modes_loc = localized_tool_modes(t, self.lang)
                 cur_m = modes_loc[max(0, min(t.mode_index, len(modes_loc) - 1))]

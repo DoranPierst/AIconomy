@@ -3279,7 +3279,23 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
-            # 5. Permanent remove: with backup (Yes) vs without backup (No), never touching config.json
+            # 5. Permanent remove: read-only file inside plugin dir MUST be removed cleanly on first attempt
+            import stat as _stat
+
+            ro_file = p_alpha / "locked_readonly.txt"
+            ro_file.write_text("readonly-content", encoding="utf-8")
+            os.chmod(ro_file, _stat.S_IREAD)
+
+            # Grouping check: adding 2 more shared skills across the exact same pair still yields ONE grouped card!
+            for extra_sk in ("shared-uv", "shared-creds"):
+                for p_dir in (p_alpha, p_beta):
+                    (p_dir / "skills" / extra_sk).mkdir(parents=True, exist_ok=True)
+                    (p_dir / "skills" / extra_sk / "SKILL.md").write_text(f"---\nname: {extra_sk}\n---\n", encoding="utf-8")
+            rep_grouped = scan_duplicate_configs_and_bloat([], home_dir=home, lang="tr")
+            self.assertEqual(len(rep_grouped.intra_bloat_issues), 1)
+            self.assertIn("3 Ortak Yetenek", rep_grouped.intra_bloat_issues[0].title)
+            self.assertEqual(rep_grouped.intra_bloat_issues[0].wasted_tokens_est, 3 * 180)
+
             ok_rm1, _mrm1, rm_bak = remove_native_plugin_dir(p_alpha, create_backup=True, lang="tr")
             self.assertTrue(ok_rm1)
             self.assertFalse(p_alpha.exists())
@@ -3291,6 +3307,82 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertFalse(p_beta.exists())
             self.assertEqual(rm_nobak, "")
             self.assertEqual(cfg_json.read_bytes(), cfg_bytes_before)
+
+    def test_v183_dynamic_skill_pack_gear_filtering_and_tokens(self) -> None:
+        """Verify dynamic SKILL.md discovery, selective AGY/Agents sync, token scaling, StateStore persistence, and SkillPackDialog."""
+        from PySide6.QtWidgets import QApplication
+        from app.mcp_config import discover_custom_skill_pack_items, sync_custom_skill_tools_on_disk
+        from app.tokens import compute_token_breakdown
+        from app.ui.dialogs.skill_pack import SkillPackDialog
+
+        catalog = build_default_catalog()
+        by_id = {t.id: t for t in catalog}
+        for sid in ("superpowers", "anthropic_skills", "vercel_agent_skills"):
+            self.assertTrue(by_id[sid].has_gear, f"{sid} must have gear icon")
+            self.assertEqual(by_id[sid].gear_kind, "skill_pack")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            home = pathlib.Path(td) / "home"
+            agents_root = home / ".agents"
+            agy_root = home / ".gemini" / "config" / "skills"
+            sp_repo = agents_root / "skills" / "superpowers"
+            for sub, desc in (
+                ("writing-plans", "Write implementation plans before coding"),
+                ("test-driven-development", "Always write failing tests first"),
+                ("systematic-debugging", "Root-cause debugging workflow"),
+            ):
+                d = sp_repo / "skills" / sub
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(
+                    f"---\nname: {sub}\ndescription: {desc}\n---\n# {sub}\n",
+                    encoding="utf-8",
+                )
+
+            items = discover_custom_skill_pack_items("superpowers", agents_root=agents_root)
+            self.assertEqual([it["id"] for it in items], ["systematic-debugging", "test-driven-development", "writing-plans"])
+            self.assertIn("Root-cause", items[0]["description"])
+
+            sp = by_id["superpowers"]
+            sp.in_workspace = True
+            sp.installed = True
+            sp.enabled = True
+            sp.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+            sp.disabled_subskills = ["systematic-debugging", "writing-plans"]
+
+            # Selective sync mirrors ONLY test-driven-development into AGY and ~/.agents/skills while keeping git repo clean in skills_disabled/
+            sync_custom_skill_tools_on_disk([sp], agents_root=agents_root, agy_skills_root=agy_root, runtime_active=True)
+            self.assertTrue((agy_root / "superpowers__test-driven-development" / "SKILL.md").is_file())
+            self.assertFalse((agy_root / "superpowers__writing-plans").exists())
+            self.assertFalse((agy_root / "superpowers__systematic-debugging").exists())
+            self.assertTrue((agents_root / "skills" / "superpowers__test-driven-development" / "SKILL.md").is_file())
+            self.assertFalse((agents_root / "skills" / "superpowers__writing-plans").exists())
+            self.assertTrue((agents_root / "skills_disabled" / "superpowers").is_dir())
+
+            # Token budget scales proportionally (1/3 of 675 = 225)
+            tb = compute_token_breakdown([sp], 0, {}, installed_clients={"AGY"}, home_dir=home)
+            self.assertEqual(tb.active_tokens, round(sp.schema_tokens / 3))
+
+            # StateStore persists disabled_subskills cleanly across reload
+            sf = pathlib.Path(td) / "state.json"
+            vault = WindowsDpapiVault(pathlib.Path(td) / "vault.json")
+            st = StateStore(sf, vault=vault)
+            st.save([sp], set(), {}, {sp.id})
+            fresh_sp = next(t for t in build_default_catalog() if t.id == "superpowers")
+            st.load_into([fresh_sp], vault=vault)
+            self.assertEqual(fresh_sp.disabled_subskills, ["systematic-debugging", "writing-plans"])
+
+            # Headless Qt SkillPackDialog toggles & saves disabled_subskills
+            app = QApplication.instance() or QApplication([])
+            dlg = SkillPackDialog(None, sp, items, sp.disabled_subskills, lang="tr")
+            try:
+                self.assertEqual(dlg.draft_active, {"test-driven-development"})
+                dlg.btn_all_on.click()
+                self.assertEqual(len(dlg.draft_active), 3)
+                dlg._on_toggled("writing-plans", False)
+                dlg._on_save()
+                self.assertEqual(dlg.saved_disabled, ["writing-plans"])
+            finally:
+                dlg.close()
 
 
 if __name__ == "__main__":

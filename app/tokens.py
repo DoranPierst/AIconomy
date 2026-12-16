@@ -319,6 +319,17 @@ def compute_token_breakdown(
         is_measured = False
         if t.id == "blender_skills":
             nominal = sk_clamped * BLENDER_SKILL_INDEX_TOKENS
+        elif t.kind == "skill_pack" and not t.mcp_server_key and getattr(t, "disabled_subskills", None):
+            from .mcp_config import discover_custom_skill_pack_items
+
+            eff_home = home_dir or pathlib.Path.home()
+            pack_items = discover_custom_skill_pack_items(t.id, agents_root=eff_home / ".agents")
+            if pack_items:
+                dis_set = {str(s).strip() for s in t.disabled_subskills if str(s).strip()}
+                on_cnt = sum(1 for it in pack_items if it["id"] not in dis_set)
+                nominal = int(round(int(t.schema_tokens) * (on_cnt / max(1, len(pack_items)))))
+            else:
+                nominal = int(t.schema_tokens)
         else:
             ck = schema_cache_key(t)
             cached_val = tok_cache.get(ck)

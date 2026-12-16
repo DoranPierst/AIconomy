@@ -787,6 +787,12 @@ class StateStore:
                         for opt in t.options:
                             if opt.key in opt_map:
                                 opt.enabled = bool(opt_map[opt.key])
+                    raw_dis_sub = tdata.get("disabled_subskills")
+                    if isinstance(raw_dis_sub, list):
+                        t.disabled_subskills = sorted({str(s).strip() for s in raw_dis_sub if str(s).strip()})
+                    if t.kind == "skill_pack" and t.id != "blender_skills" and not t.mcp_server_key:
+                        t.has_gear = True
+                        t.gear_kind = "skill_pack"
                 elif tdata.get("_custom"):
                     try:
                         raw_name = str(tdata.get("name") or "").strip()
@@ -836,7 +842,20 @@ class StateStore:
                             fixed_location_label=str(tdata.get("fixed_location_label", "")),
                             modes=raw_modes,
                             mode_index=safe_midx,
-                            has_gear=bool(tdata.get("has_gear", False)),
+                            has_gear=bool(
+                                tdata.get("has_gear", False)
+                                or (normalize_tool_kind(str(tdata.get("kind", ""))) == "skill_pack" and not str(tdata.get("mcp_server_key", "")))
+                            ),
+                            gear_kind=(
+                                "skill_pack"
+                                if normalize_tool_kind(str(tdata.get("kind", ""))) == "skill_pack" and not str(tdata.get("mcp_server_key", ""))
+                                else str(tdata.get("gear_kind", "standard") or "standard")
+                            ),
+                            disabled_subskills=(
+                                sorted({str(s).strip() for s in tdata.get("disabled_subskills", []) if str(s).strip()})
+                                if isinstance(tdata.get("disabled_subskills"), list)
+                                else []
+                            ),
                             param_label=str(tdata.get("param_label", "")),
                             param_value=str(tdata.get("param_value", "")),
                             param_help=str(tdata.get("param_help", "")),
@@ -901,6 +920,8 @@ class StateStore:
                     "param_value": safe_pv,
                     "options": {o.key: o.enabled for o in t.options},
                 }
+                if getattr(t, "disabled_subskills", None):
+                    entry["disabled_subskills"] = sorted({str(s).strip() for s in t.disabled_subskills if str(s).strip()})
                 if t.vault_key_name.startswith("AICONOMY_PARAM_"):
                     entry["vault_key_name"] = t.vault_key_name
                 if t.id not in default_ids:

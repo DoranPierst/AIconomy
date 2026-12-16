@@ -9,6 +9,7 @@ from .manage_profiles import ManageProfilesDialog
 from .profile_wizard import ProfileWizardDialog
 from .settings import SettingsDialog
 from .setup_wizard import SetupWizardDialog
+from .skill_pack import SkillPackDialog
 from .token_breakdown import TokenBreakdownDialog
 from .tool_info import ToolInfoDialog
 from .tool_settings import ToolGearDialog
@@ -23,6 +24,7 @@ __all__ = [
     "ProfileWizardDialog",
     "SettingsDialog",
     "SetupWizardDialog",
+    "SkillPackDialog",
     "TokenBreakdownDialog",
     "ToolGearDialog",
     "ToolInfoDialog",

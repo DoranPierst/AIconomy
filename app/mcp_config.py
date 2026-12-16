@@ -284,14 +284,68 @@ def _copy_single_skill_to_agy(
     _atomic_write_text(dst_dir / _AGY_SKILL_MARKER, marker_txt)
 
 
+def _parse_skill_md_frontmatter(skill_md: pathlib.Path) -> tuple[str, str]:
+    """Extract (name, description) from SKILL.md YAML frontmatter if present."""
+    try:
+        txt = skill_md.read_text(encoding="utf-8", errors="ignore")[:2500]
+    except OSError:
+        return "", ""
+    name = ""
+    desc = ""
+    if txt.lstrip().startswith("---"):
+        parts = txt.lstrip().split("---", 2)
+        if len(parts) >= 3:
+            fm = parts[1]
+            m_n = re.search(r"(?m)^\s*name\s*:\s*['\"]?([^'\"\r\n]+?)['\"]?\s*$", fm)
+            if m_n:
+                name = m_n.group(1).strip()
+            m_d = re.search(r"(?m)^\s*description\s*:\s*['\"]?([^'\"\r\n]+?)['\"]?\s*$", fm)
+            if m_d:
+                desc = m_d.group(1).strip()
+    return name, desc
+
+
+def discover_custom_skill_pack_items(
+    tool_id: str,
+    *,
+    agents_root: pathlib.Path | None = None,
+) -> list[dict[str, str]]:
+    """Dynamically discover all SKILL.md sub-skills inside a cloned custom skill pack (zero hardcoding)."""
+    root = agents_root or (pathlib.Path.home() / ".agents")
+    active_dir = root / "skills" / tool_id
+    disabled_dir = root / "skills_disabled" / tool_id
+    src_dir = active_dir if active_dir.is_dir() else (disabled_dir if disabled_dir.is_dir() else None)
+    if src_dir is None:
+        return []
+    if (src_dir / "SKILL.md").is_file():
+        fm_name, fm_desc = _parse_skill_md_frontmatter(src_dir / "SKILL.md")
+        sid = _sanitize_skill_folder_name(tool_id)
+        return [{"id": sid, "name": fm_name or tool_id, "description": fm_desc}]
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for skill_md in sorted(src_dir.rglob("SKILL.md")):
+        if ".git" in skill_md.parts or "skills_disabled" in skill_md.relative_to(src_dir).parts:
+            continue
+        sub_id = _sanitize_skill_folder_name(skill_md.parent.name)
+        if not sub_id or sub_id in seen:
+            continue
+        seen.add(sub_id)
+        fm_name, fm_desc = _parse_skill_md_frontmatter(skill_md)
+        out.append({"id": sub_id, "name": fm_name or sub_id, "description": fm_desc})
+    return out
+
+
 def _mirror_skill_dir_to_agy(
     src_dir: pathlib.Path,
     agy_skills_root: pathlib.Path,
     mirror_prefix: str,
     owner_id: str = "",
+    excluded_subskills: set[str] | None = None,
 ) -> int:
     """Mirror one or more SKILL.md folders from ``src_dir`` into a target skills directory."""
     eff_owner = owner_id or mirror_prefix
+    excl = {s.strip() for s in (excluded_subskills or set()) if s and s.strip()}
     if owner_id:
         _clean_managed_skills_in_dir(agy_skills_root, owner_id=eff_owner)
     else:
@@ -300,6 +354,8 @@ def _mirror_skill_dir_to_agy(
         return 0
     prefix_clean = _sanitize_skill_folder_name(mirror_prefix)
     if (src_dir / "SKILL.md").is_file():
+        if prefix_clean in excl:
+            return 0
         dst_f = agy_skills_root / prefix_clean
         if dst_f.exists() and not (dst_f / _AGY_SKILL_MARKER).is_file() and prefix_clean != "caveman":
             return 0
@@ -313,6 +369,8 @@ def _mirror_skill_dir_to_agy(
             continue
         skill_dir = skill_md.parent
         sub_name = _sanitize_skill_folder_name(skill_dir.name)
+        if sub_name in excl:
+            continue
         target_name = f"{prefix_clean}__{sub_name}"
         if target_name in seen_names:
             continue
@@ -628,6 +686,7 @@ def sync_custom_skill_tools_on_disk(
                     if disabled_dir.exists():
                         _force_rmtree(disabled_dir)
                     shutil.move(str(active_dir), str(disabled_dir))
+                _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
                 _remove_agy_skill_mirrors(agy_root, t.id)
                 if projects_map:
                     for p_str in projects_map.values():
@@ -636,7 +695,10 @@ def sync_custom_skill_tools_on_disk(
                 messages.append(f"{t.name}: {'devre dışı' if is_tr else 'disabled'}")
                 continue
 
-            if want_agents and is_global_scope:
+            disabled_sub = {str(s).strip() for s in (getattr(t, "disabled_subskills", None) or []) if str(s).strip()}
+
+            if want_agents and is_global_scope and not disabled_sub:
+                _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
                 if not active_dir.is_dir() and disabled_dir.is_dir():
                     active_dir.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(disabled_dir), str(active_dir))
@@ -648,9 +710,22 @@ def sync_custom_skill_tools_on_disk(
                         _force_rmtree(disabled_dir)
                     shutil.move(str(active_dir), str(disabled_dir))
                 master_dir = disabled_dir
+                if want_agents and is_global_scope and disabled_sub:
+                    # Keep the git repo pristine in skills_disabled/ while mirroring ONLY active sub-skills into ~/.agents/skills/
+                    _mirror_skill_dir_to_agy(
+                        master_dir,
+                        root / "skills",
+                        t.id,
+                        owner_id=t.id,
+                        excluded_subskills=disabled_sub,
+                    )
+                else:
+                    _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
 
             if want_agy and is_global_scope:
-                mirrored = _mirror_skill_dir_to_agy(master_dir, agy_root, t.id)
+                mirrored = _mirror_skill_dir_to_agy(
+                    master_dir, agy_root, t.id, excluded_subskills=disabled_sub
+                )
                 messages.append(
                     f"{t.name}: AGY ({mirrored} skill)" if is_tr else f"{t.name}: AGY ({mirrored} skill(s))"
                 )
@@ -670,13 +745,21 @@ def sync_custom_skill_tools_on_disk(
                         mirrored_proj = 0
                         if want_agy:
                             mirrored_proj = _mirror_skill_dir_to_agy(
-                                master_dir, p_target / ".agent" / "skills", t.id, owner_id=t.id
+                                master_dir,
+                                p_target / ".agent" / "skills",
+                                t.id,
+                                owner_id=t.id,
+                                excluded_subskills=disabled_sub,
                             )
                         if want_agents:
                             mirrored_proj = max(
                                 mirrored_proj,
                                 _mirror_skill_dir_to_agy(
-                                    master_dir, p_target / ".agents" / "skills", t.id, owner_id=t.id
+                                    master_dir,
+                                    p_target / ".agents" / "skills",
+                                    t.id,
+                                    owner_id=t.id,
+                                    excluded_subskills=disabled_sub,
                                 ),
                             )
                         messages.append(

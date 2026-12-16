@@ -855,6 +855,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dup_msg_removed_aiconomy": "Removed '{name}' from AIconomy panel.",
         "dup_msg_bulk_done": "Bulk action complete: {ok}/{tot} succeeded.",
         "dup_msg_no_selection": "Select at least one plugin first.",
+        "skpack_title": "{name} — Selective Skills",
+        "skpack_desc": "Choose which individual skills from '{name}' are active. Unchecked skills are excluded from AI client directories to save context tokens.",
+        "skpack_empty": "This skill pack is not installed on disk yet. Install it from the Plugins tab first.",
+        "skpack_summary": "Active: {on} / {tot} skills · Estimated load: ~{tok}",
+        "skpack_saved_status": "{name} updated ({on}/{tot} skills active).",
         "log_src_dup": "Duplicate Detector",
     },
     "tr": {
@@ -1702,6 +1707,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dup_msg_removed_aiconomy": "'{name}' AIconomy panelinden kaldırıldı.",
         "dup_msg_bulk_done": "Toplu işlem tamamlandı: {ok}/{tot} başarılı.",
         "dup_msg_no_selection": "Önce en az bir eklenti seçin.",
+        "skpack_title": "{name} — Seçmeli Yetenekler",
+        "skpack_desc": "'{name}' paketinden hangi yeteneklerin aktif olacağını seçin. İşareti kaldırılan yetenekler AI editör klasörlerinden çıkarılır ve bağlam tokenı tasarrufu sağlar.",
+        "skpack_empty": "Bu yetenek paketi henüz diskte kurulu değil. Önce Eklentiler sekmesinden kurun.",
+        "skpack_summary": "Aktif: {on} / {tot} yetenek · Tahmini yük: ~{tok}",
+        "skpack_saved_status": "{name} güncellendi ({on}/{tot} yetenek aktif).",
         "log_src_dup": "Çift-Kayıt Dedektörü",
     },
 }

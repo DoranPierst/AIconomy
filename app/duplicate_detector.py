@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import time
 import tomllib
 import urllib.parse
@@ -1085,24 +1086,48 @@ def scan_duplicate_configs_and_bloat(
 
         native_skill_counts[ed] = total_skills
 
+        # Group duplicate skills that share the exact same set of active sources into one clean card
+        grouped_skills: dict[tuple[str, ...], list[str]] = {}
         for sname, srcs in sorted(skill_sources.items()):
             if len(srcs) < 2:
                 continue
+            src_key = tuple(sorted(srcs))
+            grouped_skills.setdefault(src_key, []).append(sname)
+
+        for src_key, snames in sorted(grouped_skills.items()):
+            srcs = list(src_key)
             occ = len(srcs)
-            est_tok = (occ - 1) * DEFAULT_SKILL_ESTIMATED_TOKENS
-            title = (
-                f"[{ed}] Editör İçi {occ}x Tekrarlanan Yetenek: {sname}"
-                if is_tr
-                else f"[{ed}] {occ}x Duplicated Editor Skill: {sname}"
-            )
-            detail = (
-                f"'{sname}' yeteneği {occ} farklı kaynakta aktif: {', '.join(srcs)}."
-                if is_tr
-                else f"Skill '{sname}' is loaded from {occ} active sources: {', '.join(srcs)}."
-            )
+            n_sk = len(snames)
+            est_tok = n_sk * (occ - 1) * DEFAULT_SKILL_ESTIMATED_TOKENS
+            shown_names = ", ".join(snames[:4]) + (f" +{n_sk - 4}" if n_sk > 4 else "")
+            if n_sk == 1:
+                sname = snames[0]
+                issue_id = f"cat3_skill:{ed}:{sname}"
+                title = (
+                    f"[{ed}] Editör İçi {occ}x Tekrarlanan Yetenek: {sname}"
+                    if is_tr
+                    else f"[{ed}] {occ}x Duplicated Editor Skill: {sname}"
+                )
+                detail = (
+                    f"'{sname}' yeteneği {occ} farklı kaynakta aktif: {', '.join(srcs)}."
+                    if is_tr
+                    else f"Skill '{sname}' is loaded from {occ} active sources: {', '.join(srcs)}."
+                )
+            else:
+                issue_id = f"cat3_skills:{ed}:{'+'.join(srcs)}"
+                title = (
+                    f"[{ed}] Editör İçi {occ}x Tekrarlanan {n_sk} Ortak Yetenek ({shown_names})"
+                    if is_tr
+                    else f"[{ed}] {occ}x Duplicated {n_sk} Shared Editor Skills ({shown_names})"
+                )
+                detail = (
+                    f"{n_sk} ortak yetenek ({shown_names}) aynı {occ} kaynakta tekrarlanıyor: {', '.join(srcs)}."
+                    if is_tr
+                    else f"{n_sk} shared skills ({shown_names}) are duplicated across the same {occ} sources: {', '.join(srcs)}."
+                )
             issues.append(
                 DuplicateIssue(
-                    issue_id=f"cat3_skill:{ed}:{sname}",
+                    issue_id=issue_id,
                     category="intra_editor_bloat",
                     severity="medium",
                     editor=ed,
@@ -1110,7 +1135,7 @@ def scan_duplicate_configs_and_bloat(
                     detail=detail,
                     wasted_tokens_est=est_tok,
                     native_plugin_dir=ed_plugins_dir_str,
-                    duplicate_sources=list(srcs),
+                    duplicate_sources=srcs,
                     occurrence_count=occ,
                     native_plugin_targets=[_plugin_target_dict(ed_plug_by_id[s]) for s in srcs if s in ed_plug_by_id],
                 )
@@ -1614,6 +1639,55 @@ def backup_native_plugin_dir(
         return False, (f"Yedekleme hatası: {exc}" if is_tr else f"Backup error: {exc}"), ""
 
 
+def _rmtree_robust(target: pathlib.Path, retries: int = 3) -> None:
+    """Remove a directory tree cleanly on Windows even when read-only files or brief Defender locks exist."""
+    def _clear_ro(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target, onexc=_clear_ro)
+        except TypeError:
+            # Python < 3.12 compatibility fallback
+            shutil.rmtree(target, onerror=_clear_ro)
+        except OSError as exc:
+            last_err = exc
+        if not target.exists():
+            return
+        if attempt < retries - 1:
+            time.sleep(0.18 * (attempt + 1))
+    if target.exists():
+        # Final direct attempt to surface the real OS error if still locked
+        try:
+            shutil.rmtree(target, onexc=_clear_ro)
+        except TypeError:
+            shutil.rmtree(target, onerror=_clear_ro)
+        if target.exists() and last_err is not None:
+            raise last_err
+
+
+def _move_dir_robust(src: pathlib.Path, dest: pathlib.Path, retries: int = 3) -> None:
+    """Move a directory with short retries across transient Windows Defender / editor file locks."""
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.move(str(src), str(dest))
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt < retries - 1:
+                time.sleep(0.18 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
 def disable_native_plugin_to_backup(
     plugin_dir: str | pathlib.Path,
     *,
@@ -1632,11 +1706,11 @@ def disable_native_plugin_to_backup(
     try:
         disabled_root.mkdir(parents=True, exist_ok=True)
         dest = _unique_backup_dest(disabled_root, src.name)
-        shutil.move(str(src), str(dest))
+        _move_dir_robust(src, dest)
         msg = (
-            f"'{src.name}' agent içinde devre dışı bırakıldı (yedek: {dest.parent.name}/{dest.name}). Tek tıkla geri yükleyebilirsiniz."
+            f"'{src.name}' editörde devre dışı bırakıldı (yedek: {dest.parent.name}/{dest.name}). Tek tıkla geri yükleyebilirsiniz."
             if is_tr
-            else f"Disabled '{src.name}' in agent (moved to {dest.parent.name}/{dest.name}). You can restore it with 1 click."
+            else f"Disabled '{src.name}' in editor (moved to {dest.parent.name}/{dest.name}). You can restore it with 1 click."
         )
         return True, msg, str(dest)
     except Exception as exc:
@@ -1710,7 +1784,7 @@ def restore_disabled_native_plugin(
         )
     try:
         plugins_root.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
+        _move_dir_robust(src, dest)
         msg = (
             f"'{orig_name}' geri yüklendi ({dest})."
             if is_tr
@@ -1742,7 +1816,7 @@ def remove_native_plugin_dir(
         if not ok_b or not backup_path or not pathlib.Path(backup_path).is_dir():
             return False, msg_b, ""
     try:
-        shutil.rmtree(src)
+        _rmtree_robust(src)
         if backup_path:
             b_obj = pathlib.Path(backup_path)
             msg = (

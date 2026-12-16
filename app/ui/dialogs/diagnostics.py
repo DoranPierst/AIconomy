@@ -68,6 +68,7 @@ class DiagnosticsDialog(QDialog):
         self._running = False
         self._run_gen = 0
         self._dup_scanning = False
+        self._dup_rescan_pending = False
         self._dup_home_dir: pathlib.Path | None = None
         self._dup_selected_dirs: dict[str, dict[str, object]] = {}
         self._dup_row_cbs: dict[str, list[QCheckBox]] = {}
@@ -275,12 +276,14 @@ class DiagnosticsDialog(QDialog):
         self.diag_tabs.setTabText(self.TAB_DUPLICATES, self._qt_tab_label(raw_lbl))
 
     def run_duplicate_scan(self, home_dir: pathlib.Path | None = None) -> None:
-        if self._dup_scanning:
-            return
         if home_dir is not None:
             self._dup_home_dir = home_dir
+        if self._dup_scanning:
+            self._dup_rescan_pending = True
+            return
         eff_home = home_dir if home_dir is not None else self._dup_home_dir
         self._dup_scanning = True
+        self._dup_rescan_pending = False
         self.btn_dup_rescan.setEnabled(False)
         self.dup_summary_lbl.setText(tr(self.lang, "dup_scanning"))
         tools_snap = copy.deepcopy(self.main_win.tools)
@@ -306,6 +309,9 @@ class DiagnosticsDialog(QDialog):
         self.btn_dup_rescan.setEnabled(True)
         self.main_win._on_duplicate_scan_done(report)
         self.render_duplicate_report(report)
+        if self._dup_rescan_pending and self.isVisible():
+            self._dup_rescan_pending = False
+            self.run_duplicate_scan()
 
     def render_duplicate_report(self, report: DuplicateScanReport) -> None:
         """Render all detected duplicate & token-bloat issues as clean, actionable cards."""

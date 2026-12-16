@@ -2,6 +2,18 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.3] - 2026-12-16
+
+Dynamic selective Skill Pack configuration (`⚙`) for all skill packs, grouped shared duplicate skill cards, and Windows-robust plugin removal.
+
+- **Dynamic Selective Skill Pack Gear (`app/ui/dialogs/skill_pack.py`, `app/mcp_config.py`, `app/tokens.py`, `app/catalog.py`, `app/storage.py`, `app/ui/tabs/tools_tab.py`, `app/ui/main_window.py`):**
+  - Enabled the gear icon (`⚙`) and live `{on} / {tot}` skill pill on **Superpowers**, **Anthropic Official Skills**, **Vercel Agent Skills**, and any custom GitHub-added `skill_pack` (zero hardcoded skill lists).
+  - `discover_custom_skill_pack_items()` reads YAML frontmatter `name` & `description` from every `SKILL.md` on disk; unchecked skills are persisted in `ToolSpec.disabled_subskills`, excluded from AGY/Codex/project mirrors while keeping the Git repo clean, and reflected immediately in active/saved token budgets.
+- **Grouped Duplicate Skill Cards & Robust Windows Deletion (`app/duplicate_detector.py`, `app/ui/dialogs/diagnostics.py`):**
+  - Grouped multiple duplicated skills sharing the exact same set of active editor plugins into a single clean card (e.g., `3x Tekrarlanan 3 Ortak Yetenek`) instead of repeating identical plugin rows across multiple cards.
+  - Added `_rmtree_robust()` (clearing Windows read-only attributes + 3x transient lock retries) and `_move_dir_robust()` so deleting/disabling plugins completes cleanly on the first attempt without partial remnants.
+  - Added `_dup_rescan_pending` queueing in `DiagnosticsDialog` so back-to-back rescans are never dropped.
+
 ## [1.8.2] - 2026-12-16
 
 Unified, uncluttered Duplicates & Token Bloat UI with 2-step choice + optional `.backup` confirmation, multi-select bulk actions, and plain Turkish terminology.

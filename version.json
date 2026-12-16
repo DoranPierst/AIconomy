@@ -1,5 +1,5 @@
 {
-  "version": "1.8.2",
+  "version": "1.8.3",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.2 release: simplifies and unifies the Diagnostics -> Duplicates & Token Bloat UI with consistent card/badge/button alignment, plain Turkish terminology ('Editör Eklentisi' instead of 'native'), clean 'Keep AIconomy / Keep {Editor}' 2-step choice dialogs (Disable, Remove with optional .backup confirmation, Backup Only), multi-select checkboxes + Bulk Action support across AGY/Claude/Cursor, and Restore All."
+  "changelog": "v1.8.3 release: adds a 100% dynamic selective Skill Pack Gear dialog for Superpowers, Anthropic Official Skills, Vercel Agent Skills, and any GitHub-added skill pack (per-skill checkboxes, live token scaling, and selective AGY/Codex mirroring); groups shared duplicate editor skills into a single clean card; fixes partial plugin deletion on Windows read-only/locked files with robust retry + rescan queueing."
 }

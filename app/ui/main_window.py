@@ -56,6 +56,7 @@ from .dialogs import (
     BlenderSkillsDialog,
     DiagnosticsDialog,
     SettingsDialog,
+    SkillPackDialog,
     TokenBreakdownDialog,
     ToolGearDialog,
 )
@@ -873,6 +874,34 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                     disk_msg,
                 )
                 self._set_config_status(tr(self.lang, "msg_skills_saved", on=len(self.active_skills), detail=disk_msg))
+                self._refresh_table()
+                self._refresh_logs_tab()
+                self._sync_live_environment_async(target_tools=[tool])
+        elif tool.gear_kind == "skill_pack":
+            from ..mcp_config import discover_custom_skill_pack_items
+
+            items = discover_custom_skill_pack_items(tool.id)
+            dlg = SkillPackDialog(self, tool, items, getattr(tool, "disabled_subskills", []), lang=self.lang)
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved_disabled is not None:
+                tool.disabled_subskills = list(dlg.saved_disabled)
+                on_cnt = max(0, len(items) - len(tool.disabled_subskills))
+                tool.enabled = on_cnt > 0
+                is_rt_running = bool(self.runtime_started and self._runtime_state == "running")
+                if not tool.enabled:
+                    tool.health_state = "off"
+                    tool.last_ping = tr(self.lang, "st_disabled")
+                elif is_rt_running:
+                    tool.health_state = "ok"
+                    tool.last_ping = tr(self.lang, "st_ready")
+                else:
+                    tool.health_state = "idle"
+                    tool.last_ping = tr(self.lang, "st_stopped_standby")
+                self._save_state()
+                self._apply_runtime_button_visuals()
+                self._rebuild_tray_menu()
+                status_msg = tr(self.lang, "skpack_saved_status", name=tool.name, on=on_cnt, tot=len(items))
+                self.logs.add("INFO", tool.name, status_msg, f"{on_cnt}/{len(items)}")
+                self._set_config_status(status_msg)
                 self._refresh_table()
                 self._refresh_logs_tab()
                 self._sync_live_environment_async(target_tools=[tool])
