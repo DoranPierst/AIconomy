@@ -1,5 +1,5 @@
 {
-  "version": "1.8.3",
+  "version": "1.8.4",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.3 release: adds a 100% dynamic selective Skill Pack Gear dialog for Superpowers, Anthropic Official Skills, Vercel Agent Skills, and any GitHub-added skill pack (per-skill checkboxes, live token scaling, and selective AGY/Codex mirroring); groups shared duplicate editor skills into a single clean card; fixes partial plugin deletion on Windows read-only/locked files with robust retry + rescan queueing."
+  "changelog": "v1.8.4 release: cuts standalone AIconomy.exe size by 41.4% (46.94 MB -> 27.52 MB) via single-source AIconomy.spec pruning; eliminates 2x Antigravity skill duplication when AGY+CDX are both active and cleans orphan skill mirrors on uninstall; expands dynamic conflict detection (external MCP config <-> active AIconomy, stopped-mode skills_disabled, agy-node, server.json, live conflict banner refresh); adds NTFS USN/ChangeTime-coherent vault/package/SKILL.md caches, non-blocking CLI OAuth checks, search debouncing, local WA_Hover tracking, and lazy Plugins tab cards; unifies PyInstaller _MEI child-env isolation and slims MainWindow to 888 lines."
 }

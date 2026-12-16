@@ -2,6 +2,24 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.4] - 2026-12-16
+
+41% smaller single-source `AIconomy.exe` build, NTFS USN/ChangeTime-coherent caches, smooth non-blocking UI & lazy card rendering, 2x Antigravity skill deduplication, expanded dynamic conflict detection, and codebase dead-code cleanup.
+
+- **41.4% Smaller Standalone Build & Cold-Start Speedup (`AIconomy.spec`, `main.py`, `build_exe.bat`, `.github/workflows/release.yml`):**
+  - Consolidated packaging into tracked `AIconomy.spec` (preserving `PySide6.QtNetwork` IPC while pruning unused `opengl32sw.dll`, `Qt6Quick`/`Qml`/`Pdf`/`OpenGL`/`Svg`/`VirtualKeyboard` binaries, `.qm` translations, and non-runtime assets), shrinking `AIconomy.exe` from `46.94 MB` to **`27.52 MB`**.
+  - Deferred heavy UI/dialog imports past single-instance mutex and splash display, made `library_catalog` initialization lazy, and switched the 111-card Plugins tab to on-demand lazy construction.
+- **UI Fluidity & NTFS USN/ChangeTime-Coherent Caching (`app/security.py`, `app/storage.py`, `app/tokens.py`, `app/oauth.py`, `app/mcp_bridge.py`, `app/ui/widgets.py`, `app/ui/tabs/`):**
+  - Added deterministic Win32 `FILE_BASIC_INFO.ChangeTime` + NTFS `FSCTL_READ_FILE_USN_DATA` `Usn` + `100ms` racy-window signatures for DPAPI vault reads (`~120` reads/cycle -> `1` metadata check), `npm`/`uv` package probes, `SKILL.md` frontmatter discovery, and bridge binary SHA-256 verification.
+  - Made UI-thread CLI OAuth checks (`gh`, `az`, `gcloud`) non-blocking with generation-versioned background probes, added `120ms`/`150ms` search debouncing, replaced global `QApplication` mouse filtering with local `WA_Hover` row tracking, cached status/action pixmaps, and collapsed `stop_all_managed_services()` into a single `psutil` pass.
+- **2x AGY Skill Deduplication & 100% Dynamic Coverage (`app/mcp_config.py`, `app/duplicate_detector.py`, `app/plugins.py`, `app/catalog.py`, `app/ui/controllers/`):**
+  - Prevented duplicate 2x Antigravity skill loading when `AGY` + `CDX` are enabled together (`blender_skills` and selective `skill_pack` mirrors), cleaned orphan `~/.agents/skills/<id>__*` mirrors on uninstall, and excluded `template/SKILL.md` scaffolding.
+  - Expanded `duplicate_detector` to catch external MCP config (`mcp_config.json`/`.claude.json`/`.cursor/mcp.json`/`config.toml`) <-> active AIconomy overlaps, read `skills_disabled` + `disabled_subskills` in stopped mode, recognize `agy-node` and `server.json`, protect Claude `plugins/cache` directories with CLI guidance, and auto-refresh the top conflict banner on `flush_live_sync()`.
+  - Preserved OAuth (`azure_mcp`, `gcloud_run_mcp`) and `skill_pack` gear metadata across remote catalog updates, scaled custom GitHub `skill_pack` tokens dynamically by `skill_count`, and read local manifest versions across all cloned skill packs.
+- **Child-Process Isolation & Dead-Code Cleanup (`app/security.py`, `app/processes.py`, `app/ui/main_window.py`, `app/i18n.py`):**
+  - Unified PyInstaller `_MEI*`/`_PYI_*`/`QT_PLUGIN_PATH` scrubbing into `build_isolated_child_env()`, enforced `without_pyinstaller_dll_dir()` + `close_fds=True` across external launches, and replaced remaining `shutil.which()` calls with `resolve_executable_no_cwd()`.
+  - Removed legacy `app/system_ops.py` and `app/main_window.py` shims, unused methods/fields/imports, 18 orphan EN/TR i18n keys, unused icon branches, and dead QSS selectors, slimming `MainWindow` from `1,215` to **`888` lines**.
+
 ## [1.8.3] - 2026-12-16
 
 Dynamic selective Skill Pack configuration (`⚙`) for all skill packs, grouped shared duplicate skill cards, and Windows-robust plugin removal.
