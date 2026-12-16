@@ -2,6 +2,17 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.2] - 2026-12-16
+
+Unified, uncluttered Duplicates & Token Bloat UI with 2-step choice + optional `.backup` confirmation, multi-select bulk actions, and plain Turkish terminology.
+
+- **Unified Card Layout & Plain Terminology (`app/ui/dialogs/diagnostics.py`, `app/i18n.py`, `app/duplicate_detector.py`):**
+  - Unified badge height (`22px`), row layout, and right-aligned button sizing (`130px x 26px`) across all conflict and bloat cards; removed redundant per-card "Open Plugin Folder" and duplicate "Backup" clutter.
+  - Replaced technical `"native"` wording in Turkish with plain `"Editör Eklentisi"` (`AGY` / `Claude` / `Cursor`) and fixed the `"~23K tok token"` duplicate unit label.
+- **2-Step Choice Flow & Multi-Select Bulk Actions (`app/duplicate_detector.py`, `app/ui/dialogs/diagnostics.py`):**
+  - **Keep AIconomy vs Keep {Editor}:** Choosing **Keep AIconomy** (or clicking **Action...** on any editor plugin row) opens a clean 2-step flow: **Disable** (moves to sibling `plugins_disabled/*.backup`), **Remove** (asks *"Create `.backup` before removing? Yes / No"*), or **Backup Only**. Choosing **Keep {Editor}** removes the AIconomy panel copy with an optional `aiconomy-state.json.backup` snapshot.
+  - **Bulk Action & Restore All:** Added multi-select checkboxes on editor plugin rows + top-bar **Bulk Action (N)...** + **Select All / Clear** in **Manage All**, plus **Restore All (N)** for quarantined `.backup` plugins.
+
 ## [1.8.1] - 2026-12-16
 
 Eliminates PyInstaller `_MEI*` temp cleanup warnings on self-update and upgrades the Duplicates & Token Bloat tab with 1-click Agent Disable (`.backup`), Backup, and Restore controls.

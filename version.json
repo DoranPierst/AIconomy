@@ -1,5 +1,5 @@
 {
-  "version": "1.8.1",
+  "version": "1.8.2",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.1 release: eliminates the PyInstaller 'Failed to remove temporary directory _MEI*' warning on self-update by clearing Windows SetDllDirectoryW during child process launches (Unity, Blender, RenderDoc, TRELLIS, HTTP servers, updater) and waiting for both Python and bootloader PIDs; upgrades Diagnostics -> Duplicates & Token Bloat tab with inline 1-click Disable in Agent (.backup), Backup, Restore, Manage All dialog, and fixes the '&' Qt tab title rendering."
+  "changelog": "v1.8.2 release: simplifies and unifies the Diagnostics -> Duplicates & Token Bloat UI with consistent card/badge/button alignment, plain Turkish terminology ('Editör Eklentisi' instead of 'native'), clean 'Keep AIconomy / Keep {Editor}' 2-step choice dialogs (Disable, Remove with optional .backup confirmation, Backup Only), multi-select checkboxes + Bulk Action support across AGY/Claude/Cursor, and Restore All."
 }

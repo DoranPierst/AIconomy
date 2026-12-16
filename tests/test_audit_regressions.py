@@ -3058,10 +3058,11 @@ class AuditRegressionTests(unittest.TestCase):
                     lbl_texts = [lbl.text() for lbl in dlg.dup_cards_host.findChildren(QLabel)]
                     self.assertTrue(any("&lt;Official&gt;" in txt and "&amp;" in txt for txt in lbl_texts))
 
-                    # Category 3 Open Plugin Folder button actually rendered
+                    # Single top-bar Open Plugin Folder button visible (no per-card clutter) + Action button on Cat 3
+                    self.assertFalse(dlg.btn_dup_open_root.isHidden())
                     btns = dlg.dup_cards_host.findChildren(QPushButton)
                     btn_texts = [b.text() for b in btns]
-                    self.assertTrue(any("Open Plugin Folder" in t or "Eklenti Klasörünü Aç" in t for t in btn_texts))
+                    self.assertIn(tr(dlg.lang, "dup_btn_action"), btn_texts)
 
                     # Click "Safe Clean (.bak)" button and wait for rescan
                     clean_btn = next(b for b in btns if "Safe Clean" in b.text() or "Güvenli Temizle" in b.text())
@@ -3073,16 +3074,20 @@ class AuditRegressionTests(unittest.TestCase):
                     self.assertNotIn("wordpress", json.loads(agy_mcp_cfg.read_text(encoding="utf-8"))["mcpServers"])
                     self.assertFalse(dlg._dup_report.direct_conflicts)
 
-                    # Click "Disable AIconomy Copy" button and verify canva_mcp disabled + Cat 2 resolved
-                    btns2 = dlg.dup_cards_host.findChildren(QPushButton)
-                    dis_btn = next(b for b in btns2 if "Disable AIconomy" in b.text() or "AIconomy Kopyasını Kapat" in b.text())
-                    dis_btn.click()
+                    # Cat 2 card exposes clean "Keep AIconomy" & "Keep AGY" choice; removing AIconomy copy with backup resolves conflict
+                    btns2 = [b.text() for b in dlg.dup_cards_host.findChildren(QPushButton)]
+                    self.assertIn(tr(dlg.lang, "dup_btn_keep_aiconomy"), btns2)
+                    self.assertIn(tr(dlg.lang, "dup_btn_keep_editor", editor="AGY"), btns2)
+                    cat2_issue = dlg._dup_report.aiconomy_conflicts[0]
+                    dlg._remove_aiconomy_tool_copy(cat2_issue, create_backup=True)
                     deadline = _t.monotonic() + 3.0
                     while _t.monotonic() < deadline and (dlg._dup_scanning or (dlg._dup_report and dlg._dup_report.aiconomy_conflicts)):
                         app.processEvents()
                         _t.sleep(0.05)
                     self.assertFalse(cv.enabled)
+                    self.assertFalse(cv.in_workspace)
                     self.assertFalse(dlg._dup_report.aiconomy_conflicts)
+                    self.assertTrue(any(p.name.endswith(".backup") for p in win.data_dir.iterdir()))
                 finally:
                     dlg.close()
             finally:
@@ -3129,11 +3134,12 @@ class AuditRegressionTests(unittest.TestCase):
     def test_v181_pyinstaller_dll_dir_isolation_and_native_plugin_backup_restore(self) -> None:
         """Verify SetDllDirectoryW _MEI isolation, detached updater relauncher, sibling .backup disable/backup/restore, and Qt Tab 1 escaping."""
         import ctypes
-        from PySide6.QtWidgets import QApplication, QPushButton
+        from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
         from app.duplicate_detector import (
             backup_native_plugin_dir,
             disable_native_plugin_to_backup,
             list_disabled_native_plugins,
+            remove_native_plugin_dir,
             restore_disabled_native_plugin,
             scan_duplicate_configs_and_bloat,
         )
@@ -3244,7 +3250,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(list_disabled_native_plugins(home_dir=home), [])
             self.assertEqual(cfg_json.read_bytes(), cfg_bytes_before)
 
-            # 4. Headless Qt DiagnosticsDialog Tab 1 escapes '&' as '&&' and exposes Agent Disable / Backup / Restore buttons
+            # 4. Headless Qt DiagnosticsDialog Tab 1 escapes '&' as '&&', supports checkboxes + bulk label + Action + Restore
             app = QApplication.instance() or QApplication([])
             win = MainWindow(data_dir=pathlib.Path(td) / "data", sync_live_environment=False)
             try:
@@ -3256,8 +3262,11 @@ class AuditRegressionTests(unittest.TestCase):
                     tab_txt = dlg.diag_tabs.tabText(DiagnosticsDialog.TAB_DUPLICATES)
                     self.assertIn("&&", tab_txt, f"Expected Qt-escaped '&&' in tab text, got: {tab_txt!r}")
                     btn_texts = [b.text() for b in dlg.dup_cards_host.findChildren(QPushButton)]
-                    self.assertIn(tr("tr", "dup_btn_disable_agent"), btn_texts)
-                    self.assertIn(tr("tr", "dup_btn_backup_plugin"), btn_texts)
+                    self.assertIn(tr("tr", "dup_btn_action"), btn_texts)
+                    cbs = dlg.dup_cards_host.findChildren(QCheckBox)
+                    self.assertGreaterEqual(len(cbs), 2)
+                    cbs[0].setChecked(True)
+                    self.assertEqual(dlg.btn_dup_bulk.text(), tr("tr", "dup_btn_bulk_cnt", n=1))
 
                     # Render post-disable state and verify 1-click Restore button appears
                     dlg.render_duplicate_report(rep_after)
@@ -3269,6 +3278,19 @@ class AuditRegressionTests(unittest.TestCase):
                 win.force_quit = True
                 win.close()
                 app.processEvents()
+
+            # 5. Permanent remove: with backup (Yes) vs without backup (No), never touching config.json
+            ok_rm1, _mrm1, rm_bak = remove_native_plugin_dir(p_alpha, create_backup=True, lang="tr")
+            self.assertTrue(ok_rm1)
+            self.assertFalse(p_alpha.exists())
+            self.assertTrue(pathlib.Path(rm_bak).is_dir())
+            self.assertEqual(pathlib.Path(rm_bak).parent.name, "plugins_backups")
+
+            ok_rm2, _mrm2, rm_nobak = remove_native_plugin_dir(p_beta, create_backup=False, lang="tr")
+            self.assertTrue(ok_rm2)
+            self.assertFalse(p_beta.exists())
+            self.assertEqual(rm_nobak, "")
+            self.assertEqual(cfg_json.read_bytes(), cfg_bytes_before)
 
 
 if __name__ == "__main__":

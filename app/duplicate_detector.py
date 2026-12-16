@@ -981,15 +981,15 @@ def scan_duplicate_configs_and_bloat(
             seen_cat2.add(dedupe_key)
             est_tok = max(int(getattr(tool, "schema_tokens", 0) or 0), 500)
             title = (
-                f"[{plug.editor}] AIconomy ↔ Native Çakışma: {tool.name} ↔ {plug.display_name}"
+                f"[{plug.editor}] AIconomy ↔ Editör Çakışması: {tool.name} ↔ {plug.display_name}"
                 if is_tr
-                else f"[{plug.editor}] AIconomy ↔ Native Conflict: {tool.name} ↔ {plug.display_name}"
+                else f"[{plug.editor}] AIconomy ↔ Editor Overlap: {tool.name} ↔ {plug.display_name}"
             )
             detail = (
-                f"'{tool.name}' hem AIconomy'de açık hem de {plug.editor} native '{plug.display_name}' eklentisi aktif "
+                f"'{tool.name}' hem AIconomy'de açık hem de {plug.editor} editörünün '{plug.display_name}' eklentisi aktif "
                 f"(eşleşme: {match_reason}). Aynı araç şeması bağlama 2 kez yüklenir."
                 if is_tr
-                else f"'{tool.name}' is enabled in AIconomy while native {plug.editor} plugin '{plug.display_name}' is also "
+                else f"'{tool.name}' is enabled in AIconomy while {plug.editor} editor plugin '{plug.display_name}' is also "
                 f"active (matched by {match_reason}), doubling context token cost."
             )
             issues.append(
@@ -1043,14 +1043,14 @@ def scan_duplicate_configs_and_bloat(
             occ = len(srcs)
             est_tok = (occ - 1) * DEFAULT_MCP_ESTIMATED_TOKENS
             title = (
-                f"[{ed}] Editör İçi {occ}x Tekrarlanan Native MCP: {lbl}"
+                f"[{ed}] Editör İçi {occ}x Tekrarlanan MCP: {lbl}"
                 if is_tr
-                else f"[{ed}] {occ}x Duplicated Native MCP: {lbl}"
+                else f"[{ed}] {occ}x Duplicated Editor MCP: {lbl}"
             )
             detail = (
-                f"'{lbl}' MCP sunucusu {occ} farklı aktif native eklentide tanımlı: {', '.join(srcs)}."
+                f"'{lbl}' MCP sunucusu {occ} farklı aktif editör eklentisinde tanımlı: {', '.join(srcs)}."
                 if is_tr
-                else f"MCP server '{lbl}' is registered across {occ} active native plugins: {', '.join(srcs)}."
+                else f"MCP server '{lbl}' is registered across {occ} active editor plugins: {', '.join(srcs)}."
             )
             issues.append(
                 DuplicateIssue(
@@ -1091,9 +1091,9 @@ def scan_duplicate_configs_and_bloat(
             occ = len(srcs)
             est_tok = (occ - 1) * DEFAULT_SKILL_ESTIMATED_TOKENS
             title = (
-                f"[{ed}] Editör İçi {occ}x Tekrarlanan Skill: {sname}"
+                f"[{ed}] Editör İçi {occ}x Tekrarlanan Yetenek: {sname}"
                 if is_tr
-                else f"[{ed}] {occ}x Duplicated Native Skill: {sname}"
+                else f"[{ed}] {occ}x Duplicated Editor Skill: {sname}"
             )
             detail = (
                 f"'{sname}' yeteneği {occ} farklı kaynakta aktif: {', '.join(srcs)}."
@@ -1121,16 +1121,16 @@ def scan_duplicate_configs_and_bloat(
             extra_cnt = total_skills - skill_threshold
             est_tok = extra_cnt * DEFAULT_SKILL_ESTIMATED_TOKENS
             title = (
-                f"[{ed}] Aşırı Aktif Native Skill Şişmesi ({total_skills} skill > {skill_threshold})"
+                f"[{ed}] Aşırı Aktif Editör Yeteneği ({total_skills} > {skill_threshold})"
                 if is_tr
-                else f"[{ed}] Excessive Active Native Skills ({total_skills} skills > {skill_threshold})"
+                else f"[{ed}] Excessive Active Editor Skills ({total_skills} > {skill_threshold})"
             )
             detail = (
-                f"{ed} içinde {total_skills} aktif native skill tespit edildi (önerilen eşik: {skill_threshold}). "
-                f"Kullanmadığınız native eklentileri editörün Plugins Manager ekranından kapatmanız bağlam penceresini rahatlatır."
+                f"{ed} editöründe {total_skills} aktif eklenti yeteneği tespit edildi (önerilen eşik: {skill_threshold}). "
+                f"Kullanmadığınız editör eklentilerini kapatarak bağlam penceresini rahatlatabilirsiniz."
                 if is_tr
-                else f"Detected {total_skills} active native skills in {ed} (recommended threshold: {skill_threshold}). "
-                f"Disabling unused plugins in your editor's Plugins Manager reduces system-prompt context bloat."
+                else f"Detected {total_skills} active editor plugin skills in {ed} (recommended threshold: {skill_threshold}). "
+                f"Disabling unused editor plugins reduces system-prompt context bloat."
             )
             heaviest = sorted(
                 [p for p in ed_plugins if p.skills or p.mcp_servers],
@@ -1719,3 +1719,71 @@ def restore_disabled_native_plugin(
         return True, msg
     except Exception as exc:
         return False, (f"Geri yükleme hatası: {exc}" if is_tr else f"Restore error: {exc}")
+
+
+def remove_native_plugin_dir(
+    plugin_dir: str | pathlib.Path,
+    *,
+    create_backup: bool = True,
+    lang: str = "en",
+) -> tuple[bool, str, str]:
+    """Permanently remove a user-installed native plugin folder with optional sibling ``.backup`` copy first.
+
+    Applies the same strict security boundary as ``disable_native_plugin_to_backup``: never modifies
+    ``config.json``/``settings.json``, never deletes built-in or AIconomy-managed plugins.
+    """
+    is_tr = lang == "tr"
+    src, err = _validate_native_plugin_dir(plugin_dir, lang=lang)
+    if src is None:
+        return False, err, ""
+    backup_path = ""
+    if create_backup:
+        ok_b, msg_b, backup_path = backup_native_plugin_dir(src, lang=lang)
+        if not ok_b or not backup_path or not pathlib.Path(backup_path).is_dir():
+            return False, msg_b, ""
+    try:
+        shutil.rmtree(src)
+        if backup_path:
+            b_obj = pathlib.Path(backup_path)
+            msg = (
+                f"'{src.name}' kaldırıldı (yedek alındı: {b_obj.parent.name}/{b_obj.name})."
+                if is_tr
+                else f"Removed '{src.name}' (backup saved at {b_obj.parent.name}/{b_obj.name})."
+            )
+        else:
+            msg = (
+                f"'{src.name}' yedek alınmadan kaldırıldı."
+                if is_tr
+                else f"Removed '{src.name}' without backup."
+            )
+        return True, msg, backup_path
+    except Exception as exc:
+        return False, (f"Kaldırma hatası: {exc}" if is_tr else f"Remove error: {exc}"), backup_path
+
+
+def backup_aiconomy_state_file(
+    state_file: str | pathlib.Path,
+    *,
+    lang: str = "en",
+) -> tuple[bool, str, str]:
+    """Create a sibling ``.backup`` snapshot of ``aiconomy-state.json`` in the same folder."""
+    is_tr = lang == "tr"
+    if not state_file:
+        return False, ("Geçersiz durum dosyası yolu." if is_tr else "Invalid state file path."), ""
+    src = pathlib.Path(state_file)
+    if not src.is_file():
+        return False, (f"Durum dosyası bulunamadı: {src}" if is_tr else f"State file not found: {src}"), ""
+    dest = src.with_name(f"{src.name}.backup")
+    if dest.exists():
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        dest = src.with_name(f"{src.stem}_{ts}{src.suffix}.backup")
+    try:
+        shutil.copy2(src, dest)
+        msg = (
+            f"AIconomy ayar yedeği alındı: {dest.name}"
+            if is_tr
+            else f"AIconomy settings backup saved: {dest.name}"
+        )
+        return True, msg, str(dest)
+    except Exception as exc:
+        return False, (f"Yedekleme hatası: {exc}" if is_tr else f"Backup error: {exc}"), ""
