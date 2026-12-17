@@ -2,6 +2,20 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.5] - 2026-12-18
+
+Profile creation confirmation flow (`Save current setup?` Yes / No / Cancel), preserved & normalized user-saved profiles with multi-select deletion, and 2x-deduped AGY skill diagnostics & Auto-Heal alignment.
+
+- **"+ Create Profile" Confirmation Flow & Overwrite Protection (`app/ui/mixins/profiles_mixin.py`, `app/ui/tabs/tools_tab.py`, `app/i18n.py`):**
+  - Clicking **+ Create Profile** now asks **"Do you want to save your current setup as a profile?"** (**Yes** saves the active workspace tool/client/scope/skill layout immediately; **No** opens the 0-based task profile wizard; **Cancel / Esc** aborts cleanly).
+  - Fixed silent profile overwrites when an active custom profile was already selected: `_save_custom_preset()` now suggests a non-colliding name (`... (2)`) when creating new presets and always prompts before overwriting any existing saved profile.
+- **Saved Profiles Visibility, Normalization & Deletion UX (`app/storage.py`, `app/ui/dialogs/manage_profiles.py`, `app/ui/mixins/tray_updater_mixin.py`, `app/ui/main_window.py`):**
+  - Preserved user-added `custom_presets` across settings backup imports (`import_from_file`) so profiles created after an older backup never disappear from **My Saved Profiles**.
+  - Added `normalize_custom_presets()` for legacy/malformed profile entries, reset orphan `active_profile` pointers cleanly to `Custom`, expanded the profile selector popup to `25` visible items, and enhanced `ManageProfilesDialog` (**My Saved Profiles**) with `[Active]` badges, automatic active/first-row selection, multi-select deletion, `Delete` shortcut key, and in-place reload.
+- **2x-Deduped AGY Skill Diagnostics & Auto-Heal Resolution (`app/diagnostics.py`, `app/auto_heal.py`, `app/ui/tabs/logs_tab.py`):**
+  - Aligned global and per-client (`ALL` / `AGY` / `CDX`) diagnostics for **Caveman** and selective/single-root **Skill Packs** with `v1.8.4` 2x Antigravity skill deduplication (`~/.agents/skills` shared top-level loading), eliminating false `"AGY skill mirror missing"` warnings after Auto-Heal.
+  - Updated the **Logs** tab so prior `WARN`/`ERR` rows automatically switch from an active **Fix Issue** button to a **Resolved** badge once a newer successful `Auto-recovery:` entry is recorded for that tool.
+
 ## [1.8.4] - 2026-12-16
 
 41% smaller single-source `AIconomy.exe` build, NTFS USN/ChangeTime-coherent caches, smooth non-blocking UI & lazy card rendering, 2x Antigravity skill deduplication, expanded dynamic conflict detection, and codebase dead-code cleanup.

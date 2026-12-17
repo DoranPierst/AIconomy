@@ -1,5 +1,5 @@
 {
-  "version": "1.8.4",
+  "version": "1.8.5",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.4 release: cuts standalone AIconomy.exe size by 41.4% (46.94 MB -> 27.52 MB) via single-source AIconomy.spec pruning; eliminates 2x Antigravity skill duplication when AGY+CDX are both active and cleans orphan skill mirrors on uninstall; expands dynamic conflict detection (external MCP config <-> active AIconomy, stopped-mode skills_disabled, agy-node, server.json, live conflict banner refresh); adds NTFS USN/ChangeTime-coherent vault/package/SKILL.md caches, non-blocking CLI OAuth checks, search debouncing, local WA_Hover tracking, and lazy Plugins tab cards; unifies PyInstaller _MEI child-env isolation and slims MainWindow to 888 lines."
+  "changelog": "v1.8.5 release: adds a 'Save your current setup?' (Yes / No / Cancel) confirmation prompt on '+ Create Profile' so saving active arrangements vs building 0-based profiles is unambiguous; preserves user-added profiles across settings backup imports, prevents silent profile overwrites with unique name suggestions, normalizes legacy profile schemas, and upgrades My Saved Profiles with active badges, auto-selection, multi-select, and Delete-key support; fixes false 'AGY skill mirror missing' diagnostics & Auto-Heal loops on Caveman and selective skill packs when AGY+CDX 2x deduplication is active, and marks healed log entries as Resolved."
 }
