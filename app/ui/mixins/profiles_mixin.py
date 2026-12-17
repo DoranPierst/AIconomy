@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QInputDialog, QMessageBox
 from ...catalog import PROFILES, ToolSpec, profile_desc, profile_title
 from ...i18n import tr
 from ...processes import resolve_disk_location
+from ...storage import normalize_custom_presets
 from ..dialogs import ManageProfilesDialog, ProfileWizardDialog
 
 
@@ -18,11 +19,8 @@ class ProfilesMixin:
     """Mixin handling profile selector combobox, custom presets, and task-wizard profiles."""
 
     def _get_custom_presets(self) -> dict[str, dict[str, Any]]:
-        raw = self.meta.get("custom_presets")
-        if not isinstance(raw, dict):
-            raw = {}
-            self.meta["custom_presets"] = raw
-        return raw
+        presets, _ = normalize_custom_presets(self.meta)
+        return presets
 
     def get_active_profile_tags(self) -> set[str]:
         """Return the canonical tag IDs associated with the currently selected top profile, if any."""
@@ -50,6 +48,13 @@ class ProfilesMixin:
             return
         cur_active = str(self.meta.get("active_profile", "") or "")
         presets = self._get_custom_presets()
+        is_valid_active = (
+            (cur_active.startswith("builtin:") and cur_active.split(":", 1)[1] in PROFILES)
+            or (cur_active.startswith("custom:") and cur_active.split(":", 1)[1] in presets)
+        )
+        if cur_active and not is_valid_active:
+            cur_active = ""
+            self.meta["active_profile"] = ""
 
         self.profile_cmb.blockSignals(True)
         self.profile_cmb.clear()
@@ -65,9 +70,13 @@ class ProfilesMixin:
 
         if presets:
             self._add_combo_header(self.profile_cmb, tr(self.lang, "profile_sec_custom"))
-            ordered = sorted(presets.items(), key=lambda kv: str(kv[1].get("saved_at", "")), reverse=True)
+            ordered = sorted(
+                presets.items(),
+                key=lambda kv: (str(kv[1].get("saved_at") or ""), kv[0].lower()),
+                reverse=True,
+            )
             for p_name, p_data in ordered:
-                en_cnt = int(p_data.get("enabled_count", 0))
+                en_cnt = int(p_data.get("enabled_count", 0) or 0)
                 self.profile_cmb.addItem(f"  {p_name} ({en_cnt})", f"custom:{p_name}")
 
         self.profile_cmb.insertSeparator(self.profile_cmb.count())
@@ -88,7 +97,7 @@ class ProfilesMixin:
             return
         if data == "__WIZARD__":
             self._rebuild_profile_combo()
-            self.open_profile_wizard()
+            self.open_profile_wizard(ask_save_current=False)
             return
         if data == "__SAVE_AS__":
             self._save_custom_preset()
@@ -186,12 +195,25 @@ class ProfilesMixin:
             self.tabs.setCurrentIndex(1)
             self.update_ctrl.run_library_install(need_download, enable_after=True)
 
-    def _save_custom_preset(self) -> bool:
+    def _save_custom_preset(self, *, parent: Any = None, as_new: bool = False) -> bool:
+        dlg_parent = parent if parent is not None else self
+        presets = self._get_custom_presets()
         cur_active = str(self.meta.get("active_profile", "") or "")
         cur_name = cur_active.split(":", 1)[1] if cur_active.startswith("custom:") else ""
-        default_name = cur_name or next(iter(self.projects_map.keys()), "") or tr(self.lang, "prof_default_name")
+        base_default = (
+            ("" if as_new else cur_name)
+            or next(iter(self.projects_map.keys()), "")
+            or tr(self.lang, "prof_default_name")
+        )
+        default_name = base_default
+        if (as_new or not cur_name) and default_name in presets:
+            n = 2
+            while f"{base_default} ({n})" in presets:
+                n += 1
+            default_name = f"{base_default} ({n})"
+
         name, ok = QInputDialog.getText(
-            self,
+            dlg_parent,
             tr(self.lang, "prof_save_title"),
             tr(self.lang, "prof_save_prompt"),
             text=default_name,
@@ -200,13 +222,16 @@ class ProfilesMixin:
             return False
         name = name.strip()
         if not name:
-            QMessageBox.warning(self, tr(self.lang, "prof_invalid_name_title"), tr(self.lang, "prof_invalid_name_msg"))
+            QMessageBox.warning(
+                dlg_parent,
+                tr(self.lang, "prof_invalid_name_title"),
+                tr(self.lang, "prof_invalid_name_msg"),
+            )
             return False
 
-        presets = self._get_custom_presets()
-        if name in presets and name != cur_name:
+        if name in presets:
             ans = QMessageBox.question(
-                self,
+                dlg_parent,
                 tr(self.lang, "prof_overwrite_title"),
                 tr(self.lang, "prof_overwrite_msg", name=name),
             )
@@ -344,7 +369,43 @@ class ProfilesMixin:
             self.tabs.setCurrentIndex(1)
             self.update_ctrl.run_library_install(need_download, enable_after=True)
 
-    def open_profile_wizard(self) -> None:
+    def _ask_save_current_before_create(self, parent: Any = None) -> str:
+        """Ask whether to save the current setup ('yes'), build a 0-based profile ('no'), or abort ('cancel')."""
+        msg_box = QMessageBox(parent if parent is not None else self)
+        msg_box.setIcon(QMessageBox.Icon.Question)
+        msg_box.setWindowTitle(tr(self.lang, "prof_create_ask_title"))
+        msg_box.setText(f"<b>{tr(self.lang, 'prof_create_ask_hdr')}</b>")
+        msg_box.setInformativeText(tr(self.lang, "prof_create_ask_body"))
+        btn_yes = msg_box.addButton(tr(self.lang, "btn_yes"), QMessageBox.ButtonRole.YesRole)
+        btn_no = msg_box.addButton(tr(self.lang, "btn_no"), QMessageBox.ButtonRole.NoRole)
+        btn_cancel = msg_box.addButton(tr(self.lang, "btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+        msg_box.setDefaultButton(btn_yes)
+        msg_box.setEscapeButton(btn_cancel)
+        msg_box.exec()
+
+        clicked = msg_box.clickedButton()
+        if clicked == btn_yes:
+            return "yes"
+        if clicked == btn_no:
+            return "no"
+        return "cancel"
+
+    def open_profile_wizard(
+        self,
+        _checked: bool = False,
+        *,
+        ask_save_current: bool = True,
+        parent: Any = None,
+    ) -> None:
+        eff_parent = parent if parent is not None else self
+        if ask_save_current:
+            choice = self._ask_save_current_before_create(parent=eff_parent)
+            if choice == "cancel":
+                return
+            if choice == "yes":
+                self._save_custom_preset(parent=eff_parent, as_new=True)
+                return
+
         dlg = ProfileWizardDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_name:
             self.apply_wizard_profile(

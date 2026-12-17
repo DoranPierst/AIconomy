@@ -530,11 +530,13 @@ def detect_background_heal_plans(
             want_agents = bool(t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
             is_global = t.project_scope == "GLOBAL" or not projs or t.project_scope not in projs
             if is_global:
+                expect_agy_rule = (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+                rule_ok = (not expect_agy_rule) or agy_rule.is_file()
                 if want_agents:
-                    agy_ok = active_md.is_file() and agy_rule.is_file() and not agy_md.is_file()
+                    agy_ok = active_md.is_file() and rule_ok and not agy_md.is_file()
                     agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
                 else:
-                    agy_ok = agy_md.is_file() and agy_rule.is_file()
+                    agy_ok = agy_md.is_file() and rule_ok
                     agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
                 agents_drift = (want_agents and not active_md.is_file()) or (not want_agents and active_md.is_file())
             else:

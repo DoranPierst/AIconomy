@@ -4036,6 +4036,288 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_profiles_visibility_deletion_and_create_save_current_prompt(self) -> None:
+        from PySide6.QtCore import QTimer, Qt
+        from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+        from app.ui.dialogs import ManageProfilesDialog
+        from app.ui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # Pre-seed legacy/malformed profile structures on disk to verify normalization
+            seed_state = {
+                "meta": {
+                    "lang": "tr",
+                    "active_profile": "custom:silinmis_eski_profil",
+                    "custom_profiles": {
+                        "LegacyListeProfil": ["serena", "caveman"],
+                    },
+                    "custom_presets": {
+                        "MalformedCountProfil": {
+                            "saved_at": None,
+                            "enabled_count": None,
+                            "tools": {"serena": {"in_workspace": True, "enabled": True}},
+                        },
+                    },
+                },
+                "tools": {
+                    "serena": {"in_workspace": True, "installed": True, "enabled": True},
+                    "caveman": {"in_workspace": True, "installed": True, "enabled": True},
+                },
+            }
+            (base / STATE_FILENAME).write_text(json.dumps(seed_state, ensure_ascii=False), encoding="utf-8")
+
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(data_dir=base, sync_live_environment=False)
+            try:
+                # 1. Orphan active_profile must reset to '' ('Özel') rather than selecting disabled header
+                self.assertEqual(win.meta.get("active_profile"), "")
+                self.assertEqual(win.profile_cmb.itemData(win.profile_cmb.currentIndex()), "")
+                presets = win._get_custom_presets()
+                self.assertIn("LegacyListeProfil", presets)
+                self.assertIn("MalformedCountProfil", presets)
+                self.assertEqual(presets["LegacyListeProfil"]["enabled_count"], 2)
+                self.assertEqual(presets["MalformedCountProfil"]["enabled_count"], 1)
+
+                # Export an older backup BEFORE adding newer user profiles
+                backup_json = base / "older_backup.json"
+                win.export_to_file(backup_json)
+
+                # 2. Clicking '+ Profil Oluştur' (btn_new_profile.click() emits clicked(False)) MUST prompt Yes/No/Cancel
+                wiz_opened = [0]
+
+                class _FakeWizard:
+                    def __init__(self, parent: MainWindow) -> None:
+                        wiz_opened[0] += 1
+                        self.result_name = "SifirdanYeniProfil"
+                        self.result_tool_ids = {"caveman"}
+                        self.result_skills: set[str] = set()
+                        self.result_tags = ["token_saver"]
+
+                    def exec(self) -> int:
+                        return int(QDialog.DialogCode.Accepted)
+
+                # 2a. Cancel -> neither saves current setup nor opens 0-based ProfileWizardDialog
+                with (
+                    mock.patch.object(win, "_ask_save_current_before_create", return_value="cancel") as m_ask,
+                    mock.patch("app.ui.mixins.profiles_mixin.ProfileWizardDialog", _FakeWizard),
+                ):
+                    win.btn_new_profile.click()
+                    self.assertEqual(m_ask.call_count, 1)
+                    self.assertEqual(wiz_opened[0], 0)
+
+                # 2b. Real QMessageBox modal event-loop button wiring: Yes -> 'yes', No -> 'no', Cancel -> 'cancel'
+                seen_choices: list[str] = []
+                for want_text in (tr("tr", "btn_yes"), tr("tr", "btn_no"), tr("tr", "btn_cancel")):
+                    def _click_modal_btn(target_lbl: str = want_text) -> None:
+                        w = QApplication.activeModalWidget()
+                        self.assertIsInstance(w, QMessageBox)
+                        if isinstance(w, QMessageBox):
+                            btn = next(b for b in w.buttons() if b.text() == target_lbl)
+                            btn.click()
+
+                    QTimer.singleShot(0, _click_modal_btn)
+                    seen_choices.append(win._ask_save_current_before_create())
+                self.assertEqual(seen_choices, ["yes", "no", "cancel"])
+
+                # 2c. Yes -> saves current setup; second Yes suggests non-colliding default name & confirms overwrite
+                win.projects_map["project-train-unity"] = str(base)
+                observed_defaults: list[str] = []
+
+                def _fake_get_text_first(_parent: object, _title: str, _label: str, text: str = "") -> tuple[str, bool]:
+                    observed_defaults.append(text)
+                    return ("project-train-unity", True)
+
+                with (
+                    mock.patch.object(win, "_ask_save_current_before_create", return_value="yes"),
+                    mock.patch("app.ui.mixins.profiles_mixin.QInputDialog.getText", side_effect=_fake_get_text_first),
+                ):
+                    win.btn_new_profile.click()
+                self.assertIn("project-train-unity", win._get_custom_presets())
+                self.assertEqual(win.meta.get("active_profile"), "custom:project-train-unity")
+
+                def _fake_get_text_second(_parent: object, _title: str, _label: str, text: str = "") -> tuple[str, bool]:
+                    observed_defaults.append(text)
+                    return (text, True)
+
+                with (
+                    mock.patch.object(win, "_ask_save_current_before_create", return_value="yes"),
+                    mock.patch("app.ui.mixins.profiles_mixin.QInputDialog.getText", side_effect=_fake_get_text_second),
+                ):
+                    win.btn_new_profile.click()
+                self.assertEqual(observed_defaults[-1], "project-train-unity (2)")
+                self.assertIn("project-train-unity (2)", win._get_custom_presets())
+
+                # 2d. No -> launches 0-based ProfileWizardDialog and saves resulting profile
+                with (
+                    mock.patch.object(win, "_ask_save_current_before_create", return_value="no"),
+                    mock.patch("app.ui.mixins.profiles_mixin.ProfileWizardDialog", _FakeWizard),
+                ):
+                    win.btn_new_profile.click()
+                self.assertEqual(wiz_opened[0], 1)
+                self.assertIn("SifirdanYeniProfil", win._get_custom_presets())
+
+                # 3. Importing older backup MUST preserve user profiles added later so they remain visible & deletable
+                win.import_from_file(backup_json)
+                after_imp = set(win._get_custom_presets().keys())
+                for expected_name in (
+                    "LegacyListeProfil",
+                    "MalformedCountProfil",
+                    "project-train-unity",
+                    "project-train-unity (2)",
+                    "SifirdanYeniProfil",
+                ):
+                    self.assertIn(expected_name, after_imp)
+                    self.assertGreaterEqual(win.profile_cmb.findData(f"custom:{expected_name}"), 0)
+
+                # 4. ManageProfilesDialog shows all profiles, auto-selects active/first row, and deletes cleanly
+                win.apply_custom_preset("SifirdanYeniProfil")
+                mdlg = ManageProfilesDialog(win)
+                try:
+                    listed_names = [
+                        str(mdlg.list_w.item(i).data(Qt.ItemDataRole.UserRole) or "")
+                        for i in range(mdlg.list_w.count())
+                    ]
+                    self.assertEqual(set(listed_names), after_imp)
+                    self.assertEqual(mdlg._selected_name(), "SifirdanYeniProfil")
+                    self.assertTrue(mdlg.btn_delete.isEnabled())
+                    self.assertTrue(mdlg.btn_rename.isEnabled())
+                    self.assertTrue(mdlg.btn_apply.isEnabled())
+
+                    # Delete active profile -> clears active_profile to '' and removes from combo & disk
+                    with mock.patch(
+                        "app.ui.dialogs.manage_profiles.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ):
+                        mdlg._delete_selected()
+                    self.assertNotIn("SifirdanYeniProfil", win._get_custom_presets())
+                    self.assertEqual(win.meta.get("active_profile"), "")
+                    self.assertEqual(win.profile_cmb.findData("custom:SifirdanYeniProfil"), -1)
+
+                    # Multi-select delete remaining added profiles
+                    mdlg.list_w.selectAll()
+                    with mock.patch(
+                        "app.ui.dialogs.manage_profiles.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ):
+                        mdlg._delete_selected()
+                    self.assertEqual(win._get_custom_presets(), {})
+                finally:
+                    mdlg.close()
+
+                disk_doc = json.loads((base / STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertEqual(disk_doc["meta"]["custom_presets"], {})
+
+                # 5. Caveman & selective skill_pack 2x-AGY-deduped diagnostics + Auto-Heal end-to-end resolution
+                from app.auto_heal import execute_background_heal_plan
+                from app.diagnostics import test_tool_connection_e2e, test_tool_for_client_e2e
+
+                iso_home = base / "iso_home"
+                (iso_home / ".gemini" / "config").mkdir(parents=True)
+                (iso_home / ".codex").mkdir(parents=True)
+                cv_dir = iso_home / ".agents" / "skills" / "caveman"
+                cv_dir.mkdir(parents=True)
+                (cv_dir / "SKILL.md").write_text("---\nname: caveman\n---\n# Caveman\n", encoding="utf-8")
+
+                cv_tool = next(t for t in win.tools if t.id == "caveman")
+                cv_tool.in_workspace = True
+                cv_tool.installed = True
+                cv_tool.enabled = True
+                cv_tool.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": False}
+
+                ok_sync, _ = sync_caveman_on_disk(
+                    cv_tool,
+                    agents_root=iso_home / ".agents",
+                    agy_skills_root=iso_home / ".gemini" / "config" / "skills",
+                    lang="tr",
+                    runtime_active=True,
+                    projects_map={},
+                    home_dir=iso_home,
+                )
+                self.assertTrue(ok_sync)
+                # Duplicate ~/.gemini/config/skills/caveman MUST be omitted when CDX (.agents/skills) is active
+                self.assertFalse((iso_home / ".gemini" / "config" / "skills" / "caveman" / "SKILL.md").exists())
+                self.assertTrue((iso_home / ".agents" / "skills" / "caveman" / "SKILL.md").is_file())
+
+                ok_all, _ms, msg_all, _raw = test_tool_connection_e2e(
+                    cv_tool, win.vault, {}, lang="tr", home_dir=iso_home
+                )
+                self.assertTrue(ok_all, msg_all)
+                for c_code, exp_badge in (("AGY", "pass"), ("CDX", "pass"), ("CLD", "off_client"), ("CUR", "off_client")):
+                    ok_c, _ms_c, msg_c, _raw_c, badge_c = test_tool_for_client_e2e(
+                        cv_tool, c_code, win.vault, {}, runtime_active=True, lang="tr", home_dir=iso_home
+                    )
+                    self.assertTrue(ok_c, f"{c_code}: {msg_c}")
+                    self.assertEqual(badge_c, exp_badge)
+
+                # Simulate broken AGY rule -> diagnostics detects it -> Auto-Heal fixes it -> diagnostics passes!
+                agy_rule_md = iso_home / ".gemini" / "config" / "plugins" / AGY_CAVEMAN_PLUGIN_DIR / "rules" / "AGENTS.md"
+                agy_rule_md.unlink()
+                ok_broken, _, msg_broken, raw_broken = test_tool_connection_e2e(
+                    cv_tool, win.vault, {}, lang="tr", home_dir=iso_home
+                )
+                self.assertFalse(ok_broken)
+                self.assertIn("AGY skill senkronu eksik", msg_broken)
+
+                win.logs.add("WARN", "Caveman", f"Tanılama başarısız: {msg_broken}", raw_broken)
+                win._refresh_logs_tab()
+                warn_row = next(r for r in win._current_logs if r["tool"] == "Caveman" and r["level"] == "WARN")
+                warn_id = int(warn_row["id"])
+                self.assertIn(warn_id, win._log_heal_plans)
+
+                with mock.patch("pathlib.Path.home", return_value=iso_home):
+                    h_ok, h_sum, h_raw = execute_background_heal_plan(
+                        win._log_heal_plans[warn_id],
+                        win.tools,
+                        win.active_skills,
+                        {},
+                        win.vault,
+                        lang="tr",
+                        runtime_active=True,
+                    )
+                self.assertTrue(h_ok, h_sum)
+                win.logs.add("INFO", "Caveman", tr("tr", "log_auto_heal", note=f" ({h_sum})"), h_raw)
+                win._refresh_logs_tab()
+                # Historical WARN row must now be marked resolved (no longer keeping an active Fix button)
+                self.assertNotIn(warn_id, win._log_heal_plans)
+                ok_fixed, _, msg_fixed, _ = test_tool_connection_e2e(
+                    cv_tool, win.vault, {}, lang="tr", home_dir=iso_home
+                )
+                self.assertTrue(ok_fixed, msg_fixed)
+
+                # Selective skill_pack (AGY+CDX with 1 disabled subskill) must also pass ALL + AGY + CDX diagnostics
+                sp_repo = iso_home / ".agents" / "skills_disabled" / "sel_pack"
+                for sub_nm in ("sub_a", "sub_b"):
+                    (sp_repo / "skills" / sub_nm).mkdir(parents=True)
+                    (sp_repo / "skills" / sub_nm / "SKILL.md").write_text(f"---\nname: {sub_nm}\n---\n", encoding="utf-8")
+                sp_tool = ToolSpec(
+                    id="sel_pack", name="Sel Pack", category="coding_dev", kind="skill_pack",
+                    version="v1.0.0", repo_url="", schema_tokens=300, summary="", details="", when_to_use="",
+                    in_workspace=True, installed=True, enabled=True,
+                    clients={"AGY": True, "CDX": True, "CLD": False, "CUR": False},
+                    disabled_subskills=["sub_b"],
+                )
+                sync_custom_skill_tools_on_disk(
+                    [sp_tool],
+                    agents_root=iso_home / ".agents",
+                    agy_skills_root=iso_home / ".gemini" / "config" / "skills",
+                    lang="tr",
+                    runtime_active=True,
+                )
+                self.assertTrue(test_tool_connection_e2e(sp_tool, win.vault, {}, lang="tr", home_dir=iso_home)[0])
+                self.assertEqual(
+                    test_tool_for_client_e2e(sp_tool, "AGY", win.vault, {}, runtime_active=True, lang="tr", home_dir=iso_home)[4],
+                    "pass",
+                )
+                self.assertEqual(
+                    test_tool_for_client_e2e(sp_tool, "CDX", win.vault, {}, runtime_active=True, lang="tr", home_dir=iso_home)[4],
+                    "pass",
+                )
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

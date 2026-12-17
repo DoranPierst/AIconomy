@@ -625,6 +625,107 @@ class LogDatabase:
         return out
 
 
+def normalize_custom_presets(
+    meta: dict[str, Any],
+    top_raw: dict[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Normalize and merge user profiles across canonical and legacy state keys without dropping any profile."""
+    changed = False
+    sources: list[Any] = []
+    if isinstance(top_raw, dict):
+        for k in ("custom_presets", "custom_profiles", "saved_profiles"):
+            if k in top_raw:
+                sources.append(top_raw.get(k))
+                changed = True
+    for k in ("custom_profiles", "saved_profiles"):
+        if k in meta:
+            sources.append(meta.pop(k, None))
+            changed = True
+    raw_main = meta.get("custom_presets")
+    if not isinstance(raw_main, dict):
+        changed = True
+    sources.append(raw_main)
+
+    normalized: dict[str, dict[str, Any]] = {}
+
+    def _ingest_entry(raw_name: Any, raw_val: Any) -> None:
+        nonlocal changed
+        name = str(raw_name or "").strip()
+        if not name:
+            changed = True
+            return
+        if isinstance(raw_val, list):
+            tools_from_list = {
+                str(tid).strip(): {"in_workspace": True, "enabled": True}
+                for tid in raw_val
+                if str(tid).strip()
+            }
+            normalized[name] = {
+                "name": name,
+                "saved_at": "",
+                "enabled_count": len(tools_from_list),
+                "tools": tools_from_list,
+            }
+            changed = True
+            return
+        if not isinstance(raw_val, dict):
+            changed = True
+            return
+        entry = dict(raw_val)
+        if entry.get("name") != name:
+            entry["name"] = name
+            changed = True
+        raw_ts = entry.get("saved_at")
+        safe_ts = "" if raw_ts is None else str(raw_ts)
+        if raw_ts != safe_ts or "saved_at" not in entry:
+            entry["saved_at"] = safe_ts
+            changed = True
+        raw_tools = entry.get("tools")
+        if isinstance(raw_tools, dict):
+            tools_map = raw_tools
+        elif isinstance(raw_tools, list) or isinstance(entry.get("enable"), list):
+            src_list = raw_tools if isinstance(raw_tools, list) else entry.get("enable", [])
+            tools_map = {
+                str(tid).strip(): {"in_workspace": True, "enabled": True}
+                for tid in src_list
+                if str(tid).strip()
+            }
+            entry["tools"] = tools_map
+            changed = True
+        else:
+            tools_map = {}
+            entry["tools"] = tools_map
+            changed = True
+
+        derived_cnt = sum(1 for tv in tools_map.values() if isinstance(tv, dict) and tv.get("enabled"))
+        raw_cnt = entry.get("enabled_count")
+        if tools_map:
+            safe_cnt = derived_cnt
+        else:
+            try:
+                safe_cnt = max(0, int(raw_cnt)) if raw_cnt is not None else 0
+            except (TypeError, ValueError):
+                safe_cnt = 0
+        if raw_cnt != safe_cnt or not isinstance(raw_cnt, int):
+            entry["enabled_count"] = safe_cnt
+            changed = True
+        normalized[name] = entry
+
+    for src in sources:
+        if isinstance(src, dict):
+            for k, v in src.items():
+                _ingest_entry(k, v)
+        elif isinstance(src, list):
+            changed = True
+            for item in src:
+                if isinstance(item, dict):
+                    nm = item.get("name") or item.get("title") or item.get("id")
+                    _ingest_entry(nm, item)
+
+    meta["custom_presets"] = normalized
+    return normalized, changed
+
+
 class StateStore:
     """Persist tool states, 94 Blender skills, profiles, projects, and user preferences."""
 
@@ -826,7 +927,8 @@ class StateStore:
             if cur_ap in _legacy_prof_map:
                 meta["active_profile"] = _legacy_prof_map[cur_ap]
 
-            scrubbed_any = self.flush_pending_vault_migrations(meta, eff_vault)
+            _norm_presets, presets_migrated = normalize_custom_presets(meta, top_raw=raw)
+            scrubbed_any = self.flush_pending_vault_migrations(meta, eff_vault) or presets_migrated
             by_id = {t.id: t for t in tools}
             tools_raw = raw.get("tools", {})
             if not isinstance(tools_raw, dict):
@@ -986,6 +1088,7 @@ class StateStore:
         self, tools: list[ToolSpec], active_skills: set[str], meta: dict[str, Any], default_ids: set[str]
     ) -> dict[str, Any]:
         with self._store_lock:
+            normalize_custom_presets(meta)
             self.flush_pending_vault_migrations(meta, self.vault)
             by_id_all = {t.id: t for t in tools}
             self._scrub_custom_presets_in_meta(meta, by_id_all, self.vault)

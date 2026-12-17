@@ -261,12 +261,17 @@ class TrayUpdaterMixin:
             not isinstance(raw_doc.get("tools"), dict) and not isinstance(raw_doc.get("meta"), dict)
         ):
             raise ValueError("Invalid AIconomy settings schema (expected 'tools' or 'meta' object).")
+        prev_presets = copy.deepcopy(self._get_custom_presets())
         _atomic_write_text(self.store.state_file, txt)
         if hasattr(self, "clear_plugin_card_cache"):
             self.clear_plugin_card_cache()
         self.tools = build_default_catalog(data_dir=self.data_dir)
         self.default_ids = {t.id for t in self.tools}
         self.active_skills, self.meta = self.store.load_into(self.tools, vault=self.vault)
+        merged_presets = self._get_custom_presets()
+        for p_name, p_data in prev_presets.items():
+            merged_presets.setdefault(p_name, p_data)
+        self.store._scrub_custom_presets_in_meta(self.meta, {t.id: t for t in self.tools}, self.vault)
         self.default_ids = {t.id for t in self.tools if t.id in self.default_ids}
         if not isinstance(self.meta.get("projects"), dict):
             self.meta["projects"] = default_projects_map()

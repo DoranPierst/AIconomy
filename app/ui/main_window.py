@@ -335,6 +335,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
 
         self.profile_cmb = QComboBox()
         self.profile_cmb.setMinimumWidth(230)
+        self.profile_cmb.setMaxVisibleItems(25)
         self.profile_cmb.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.profile_cmb.setCursor(Qt.CursorShape.PointingHandCursor)
         self.profile_cmb.activated.connect(self._on_profile_combo_activated)

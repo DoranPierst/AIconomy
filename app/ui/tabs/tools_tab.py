@@ -184,7 +184,9 @@ class ToolsTabMixin:
 
         self.btn_empty_open_wizard = QPushButton(tr(self.lang, "empty_ws_btn_wizard"))
         self.btn_empty_open_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_empty_open_wizard.clicked.connect(self.open_profile_wizard)
+        self.btn_empty_open_wizard.clicked.connect(
+            lambda: self.open_profile_wizard(ask_save_current=bool(self.workspace_tools()))
+        )
         ew_btns.addWidget(self.btn_empty_open_wizard)
 
         self.btn_empty_open_setup = QPushButton(tr(self.lang, "empty_ws_btn_setup"))

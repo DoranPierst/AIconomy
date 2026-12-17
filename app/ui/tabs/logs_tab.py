@@ -154,6 +154,31 @@ class LogsTabMixin:
         lvl = str(self.log_lvl_cmb.currentData() or "ALL")
         q = self.log_search_inp.text()
         self._current_logs = self.logs.query(level=lvl, search=q)
+        all_for_heal = (
+            self._current_logs
+            if (lvl == "ALL" and not q.strip())
+            else self.logs.query(level="ALL", search="", limit=250)
+        )
+        heal_prefixes = (
+            tr("en", "log_auto_heal", note="").strip(),
+            tr("tr", "log_auto_heal", note="").strip(),
+        )
+        latest_heal_id_by_tool: dict[str, int] = {}
+        for h_row in all_for_heal:
+            if h_row.get("level") == "INFO":
+                h_sum = str(h_row.get("summary") or "").strip()
+                if any(p and h_sum.startswith(p) for p in heal_prefixes):
+                    t_key = str(h_row.get("tool") or "").strip().lower()
+                    if t_key:
+                        latest_heal_id_by_tool[t_key] = max(
+                            latest_heal_id_by_tool.get(t_key, 0), int(h_row["id"])
+                        )
+        is_light = self.meta.get("theme", "dark") == "light"
+        resolved_qss = (
+            "color: #047857; font-size: 10.5px; font-weight: 700;"
+            if is_light
+            else "color: #34d399; font-size: 10.5px; font-weight: 700;"
+        )
         self.log_row_checks.clear()
         self._log_heal_plans.clear()
         self._selected_heal_plan = None
@@ -187,7 +212,13 @@ class LogsTabMixin:
                         item.setForeground(QColor("#f59e0b"))
                 self.log_table.setItem(i, col_i, item)
 
-            plan = classify_log_for_auto_heal(row, self.tools, self.vault, lang=self.lang)
+            tool_key = str(row.get("tool") or "").strip().lower()
+            already_healed = bool(
+                row.get("level") in ("WARN", "ERR")
+                and tool_key
+                and log_id < latest_heal_id_by_tool.get(tool_key, 0)
+            )
+            plan = None if already_healed else classify_log_for_auto_heal(row, self.tools, self.vault, lang=self.lang)
             if plan is not None:
                 self._log_heal_plans[log_id] = plan
                 act_w = QWidget()
@@ -202,6 +233,16 @@ class LogsTabMixin:
                 fix_btn.clicked.connect(lambda _=False, p=plan: self.health_ctrl.run_log_auto_heal(p))
                 act_l.addWidget(fix_btn)
                 self.log_table.setCellWidget(i, 5, act_w)
+            elif already_healed:
+                res_w = QWidget()
+                res_w.setObjectName("cellBox")
+                res_l = QHBoxLayout(res_w)
+                res_l.setContentsMargins(6, 2, 6, 2)
+                res_lbl = QLabel(tr(self.lang, "log_resolved_badge"))
+                res_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                res_lbl.setStyleSheet(resolved_qss)
+                res_l.addWidget(res_lbl)
+                self.log_table.setCellWidget(i, 5, res_w)
             else:
                 blank = QTableWidgetItem("")
                 blank.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
