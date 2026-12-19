@@ -1,5 +1,5 @@
 {
-  "version": "1.8.5",
+  "version": "1.8.6",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.5 release: adds a 'Save your current setup?' (Yes / No / Cancel) confirmation prompt on '+ Create Profile' so saving active arrangements vs building 0-based profiles is unambiguous; preserves user-added profiles across settings backup imports, prevents silent profile overwrites with unique name suggestions, normalizes legacy profile schemas, and upgrades My Saved Profiles with active badges, auto-selection, multi-select, and Delete-key support; fixes false 'AGY skill mirror missing' diagnostics & Auto-Heal loops on Caveman and selective skill packs when AGY+CDX 2x deduplication is active, and marks healed log entries as Resolved."
+  "changelog": "v1.8.6 release: fixes post-update auto-relaunch on Windows by replacing the PowerShell ConsoleHost chain with direct Win32 CreateProcessW relaunching (--post-update-relaunch), pre-rename bootloader PID tracking, single-instance mutex shutdown-race retries, and automatic .exe.old cleanup across Unicode/Turkish folder paths; eliminates the 3-4s blank startup freeze with an instant (<120ms) native C-bootloader splash tracking real DLL extraction (2% -> 54%) and seamless zero-delay handoff to Qt StartupSplashScreen (55% -> 100%); stamps official Windows PE VSVersionInfo metadata with upx=False to reduce antivirus false positives."
 }

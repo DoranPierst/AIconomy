@@ -1197,6 +1197,7 @@ def build_mcp_exec_launcher_entry(t: ToolSpec, vault: WindowsDpapiVault) -> dict
         return {
             "command": exe_str,
             "args": ["--mcp-exec", t.id, "--data-dir", data_dir_str],
+            "env": {"PYINSTALLER_SUPPRESS_SPLASH_SCREEN": "1"},
         }
     main_py = str(pathlib.Path(__file__).resolve().parent.parent / "main.py")
     return {

@@ -18,16 +18,35 @@ from PySide6.QtWidgets import (
 )
 
 from ..i18n import normalize_language, tr
-from ..storage import STATE_FILENAME
-from ..updater import get_current_app_version
-from .theme import create_app_icon
+
+_STATE_FILENAME = "aiconomy-state.json"
+
+
+def _fast_current_app_version() -> str:
+    """Read version.json directly without importing heavy updater/network modules before splash renders."""
+    candidates: list[pathlib.Path] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(pathlib.Path(sys.executable).resolve().parent / "version.json")
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(pathlib.Path(meipass) / "version.json")
+    candidates.append(pathlib.Path(__file__).resolve().parent.parent.parent / "version.json")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                ver = str(json.loads(cand.read_text(encoding="utf-8")).get("version", "")).strip()
+                if ver:
+                    return ver.lstrip("vV")
+            except Exception:
+                pass
+    return "0.0.0"
 
 
 def read_startup_prefs(data_dir: pathlib.Path) -> tuple[str, str]:
     """Quickly read saved (lang, theme) from state JSON before MainWindow initializes."""
     lang = normalize_language("")
     theme = "dark"
-    state_file = data_dir / STATE_FILENAME
+    state_file = data_dir / _STATE_FILENAME
     if state_file.is_file():
         try:
             raw = json.loads(state_file.read_text(encoding="utf-8"))
@@ -60,6 +79,8 @@ def _load_logo_pixmap(size: int = 84) -> QPixmap:
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
+    from .theme import create_app_icon
+
     return create_app_icon().pixmap(size, size)
 
 
@@ -138,7 +159,7 @@ class StartupSplashScreen(QWidget):
         )
         title_row.addWidget(title_lbl)
 
-        ver_lbl = QLabel(f"v{get_current_app_version()}", card)
+        ver_lbl = QLabel(f"v{_fast_current_app_version()}", card)
         ver_lbl.setStyleSheet(
             f"background-color: {ver_bg}; color: {ver_fg}; border: 1px solid {ver_bd}; "
             "border-radius: 5px; padding: 1px 7px; font-family: Consolas, monospace; "
@@ -211,6 +232,8 @@ class StartupSplashScreen(QWidget):
         if step_text:
             self.step_lbl.setText(step_text)
         self.detail_lbl.setText(detail_text or "")
+        if self.isVisible():
+            self.repaint()
         app = QApplication.instance()
         if app is not None:
             app.processEvents()

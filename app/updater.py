@@ -84,7 +84,7 @@ def parse_semver(ver_str: str) -> tuple[Any, ...]:
     if "+" in raw:
         raw = raw.split("+", 1)[0]
     if not raw:
-        return (0, 0, 0, 1, ())
+        return ((0, 0, 0), 1, ())
 
     if "-" in raw:
         core_str, pre_raw = raw.split("-", 1)
@@ -105,12 +105,15 @@ def parse_semver(ver_str: str) -> tuple[Any, ...]:
             core_parts.append(int(digits) if digits else 0)
     while len(core_parts) < 3:
         core_parts.append(0)
+    while len(core_parts) > 3 and core_parts[-1] == 0:
+        core_parts.pop()
+    core_tuple = tuple(core_parts)
 
     if inline_pre and not pre_raw:
         pre_raw = ".".join(inline_pre)
 
     if not pre_raw:
-        return (*core_parts, 1, ())
+        return (core_tuple, 1, ())
 
     pre_tokens: list[tuple[int, int, str]] = []
     for tok in re.findall(r"\d+|[A-Za-z]+", pre_raw):
@@ -120,7 +123,7 @@ def parse_semver(ver_str: str) -> tuple[Any, ...]:
             norm_tok = tok.lower()
             alias = {"a": "alpha", "b": "beta", "c": "rc", "pre": "rc"}.get(norm_tok, norm_tok)
             pre_tokens.append((1, 0, alias))
-    return (*core_parts, 0, tuple(pre_tokens))
+    return (core_tuple, 0, tuple(pre_tokens))
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -460,8 +463,9 @@ def perform_exe_atomic_swap(
 
     On Windows NTFS, an executing `.exe` cannot be deleted or overwritten in place, but CAN be
     atomically renamed (`os.replace(current_exe, old_exe)`) while still running, allowing `new_exe`
-    to take its place immediately before exit. If a non-NTFS volume blocks in-process rename, falls
-    back to an env-var-driven PowerShell swapper with zero path-quoting/codepage hazards.
+    to take its place immediately before exit. Relaunches the swapped ``current_exe`` directly via
+    Win32 ``CreateProcessW`` (no PowerShell ``-EncodedCommand`` or ``DETACHED_PROCESS`` ConsoleHost
+    failures, 100% compatible with Bitdefender/Defender and Unicode/Turkish directory paths).
     """
     old_exe = current_exe.with_suffix(".exe.old")
     if old_exe.exists():
@@ -469,6 +473,25 @@ def perform_exe_atomic_swap(
             old_exe.unlink(missing_ok=True)
         except OSError:
             old_exe = current_exe.with_name(f"{current_exe.name}.{os.getpid()}.old")
+
+    boot_pid = ""
+    if spawn_relauncher:
+        try:
+            import psutil
+
+            ppid_val = os.getppid()
+            if ppid_val and ppid_val != os.getpid():
+                parent_proc = psutil.Process(ppid_val)
+                p_name = (parent_proc.name() or "").lower()
+                if p_name in {current_exe.name.lower(), old_exe.name.lower()}:
+                    boot_pid = str(ppid_val)
+                elif getattr(sys, "frozen", False):
+                    with contextlib.suppress(Exception):
+                        p_exe = pathlib.Path(parent_proc.exe()).resolve()
+                        if p_exe in {current_exe.resolve(), old_exe.resolve()}:
+                            boot_pid = str(ppid_val)
+        except Exception:
+            boot_pid = ""
 
     swapped_in_proc = False
     if current_exe.exists():
@@ -490,90 +513,52 @@ def perform_exe_atomic_swap(
     if spawn_relauncher:
         from .host_apps import clean_desktop_launch_env, without_pyinstaller_dll_dir
 
-        boot_pid = ""
-        try:
-            import psutil
-
-            ppid_val = os.getppid()
-            if ppid_val and ppid_val != os.getpid():
-                p_name = (psutil.Process(ppid_val).name() or "").lower()
-                if p_name == current_exe.name.lower():
-                    boot_pid = str(ppid_val)
-        except Exception:
-            boot_pid = ""
-
         env = clean_desktop_launch_env(
             {
                 "AICONOMY_CUR_EXE": str(current_exe),
                 "AICONOMY_NEW_EXE": str(new_exe),
                 "AICONOMY_OLD_EXE": str(old_exe),
+                "AICONOMY_WORK_DIR": str(current_exe.parent),
                 "AICONOMY_PARENT_PID": str(os.getpid()),
                 "AICONOMY_BOOT_PID": boot_pid,
             }
         )
-        scrub_ps = (
-            "Get-ChildItem Env: | Where-Object { $_.Name -match '^(_MEI|_PYI_)' } | "
-            "ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) -ErrorAction SilentlyContinue }; "
-        )
-        wait_pids_ps = (
-            "$pids = @([int]$env:AICONOMY_PARENT_PID); "
-            "if ($env:AICONOMY_BOOT_PID -match '^\\d+$') { $pids += [int]$env:AICONOMY_BOOT_PID }; "
-            "for ($i = 0; $i -lt 50; $i++) { "
-            "  $alive = $false; "
-            "  foreach ($pidItem in $pids) { "
-            "    if (Get-Process -Id $pidItem -ErrorAction SilentlyContinue) { $alive = $true; break } "
-            "  }; "
-            "  if (-not $alive) { break }; "
-            "  Start-Sleep -Milliseconds 250 "
-            "}; "
-            "Start-Sleep -Milliseconds 400; "
-        )
-        if swapped_in_proc:
-            ps_script = (
-                wait_pids_ps
-                + "Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
-                + scrub_ps
-                + "Start-Process -FilePath $env:AICONOMY_CUR_EXE -WorkingDirectory (Split-Path -Parent $env:AICONOMY_CUR_EXE)"
-            )
-        else:
-            ps_script = (
-                wait_pids_ps
-                + "$swapped = $false; "
-                "for ($t = 0; $t -lt 20; $t++) { "
-                "  try { "
-                "    if (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE) { "
-                "      Move-Item -LiteralPath $env:AICONOMY_CUR_EXE -Destination $env:AICONOMY_OLD_EXE -Force -ErrorAction Stop "
-                "    } "
-                "    Move-Item -LiteralPath $env:AICONOMY_NEW_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction Stop; "
-                "    $swapped = $true; "
-                "    break "
-                "  } catch { "
-                "    if ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
-                "      Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
-                "    } "
-                "    Start-Sleep -Milliseconds 500 "
-                "  } "
-                "} "
-                "if ($swapped) { "
-                "  Remove-Item -LiteralPath $env:AICONOMY_OLD_EXE -Force -ErrorAction SilentlyContinue; "
-                + scrub_ps
-                + "  Start-Process -FilePath $env:AICONOMY_CUR_EXE -WorkingDirectory (Split-Path -Parent $env:AICONOMY_CUR_EXE) "
-                "} elseif ((-not (Test-Path -LiteralPath $env:AICONOMY_CUR_EXE)) -and (Test-Path -LiteralPath $env:AICONOMY_OLD_EXE)) { "
-                "  Move-Item -LiteralPath $env:AICONOMY_OLD_EXE -Destination $env:AICONOMY_CUR_EXE -Force -ErrorAction SilentlyContinue "
-                "}"
-            )
-        detach_flags = NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        new_pg_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         with without_pyinstaller_dll_dir():
-            subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
-                cwd=str(current_exe.parent),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=detach_flags,
-            )
+            if swapped_in_proc:
+                subprocess.Popen(
+                    [str(current_exe), "--post-update-relaunch"],
+                    cwd=str(current_exe.parent),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=new_pg_flag,
+                )
+            else:
+                cmd_exe = (
+                    str(pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
+                    if os.name == "nt"
+                    else "cmd.exe"
+                )
+                fallback_cmd = (
+                    'ping -n 3 127.0.0.1 >nul & '
+                    'move /y "%AICONOMY_CUR_EXE%" "%AICONOMY_OLD_EXE%" >nul 2>nul & '
+                    'move /y "%AICONOMY_NEW_EXE%" "%AICONOMY_CUR_EXE%" >nul 2>nul && '
+                    'del /f /q "%AICONOMY_OLD_EXE%" >nul 2>nul & '
+                    'start "" /d "%AICONOMY_WORK_DIR%" "%AICONOMY_CUR_EXE%" --post-update-relaunch'
+                )
+                subprocess.Popen(
+                    [cmd_exe, "/d", "/c", fallback_cmd],
+                    cwd=str(current_exe.parent),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=NO_WINDOW | new_pg_flag,
+                )
     return swapped_in_proc, old_exe
 
 
@@ -782,29 +767,33 @@ def apply_self_update(
 def restart_running_python_app() -> None:
     """Spawn a detached relauncher that waits for this process (and its single-instance mutex) to exit cleanly."""
     helper = (
-        "import json, os, subprocess, sys, time\n"
+        "import json, os, subprocess, time\n"
         "ppid = int(os.environ['AICONOMY_PARENT_PID'])\n"
         "argv = json.loads(os.environ['AICONOMY_RELAUNCH_ARGV'])\n"
         "cwd = os.environ.get('AICONOMY_RELAUNCH_CWD') or None\n"
         "try:\n"
         "    import psutil\n"
-        "    for _ in range(60):\n"
+        "    for _ in range(300):\n"
         "        if not psutil.pid_exists(ppid):\n"
         "            break\n"
-        "        time.sleep(0.2)\n"
+        "        time.sleep(0.15)\n"
         "except Exception:\n"
         "    time.sleep(1.5)\n"
         "subprocess.Popen(argv, cwd=cwd)\n"
     )
     from .host_apps import clean_desktop_launch_env, without_pyinstaller_dll_dir
 
+    relaunch_argv = [sys.executable, *sys.argv]
+    if "--post-update-relaunch" not in relaunch_argv:
+        relaunch_argv.append("--post-update-relaunch")
     env = clean_desktop_launch_env(
         {
             "AICONOMY_PARENT_PID": str(os.getpid()),
-            "AICONOMY_RELAUNCH_ARGV": json.dumps([sys.executable, *sys.argv]),
+            "AICONOMY_RELAUNCH_ARGV": json.dumps(relaunch_argv),
             "AICONOMY_RELAUNCH_CWD": str(get_source_root()),
         }
     )
+    relaunch_flags = NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     with without_pyinstaller_dll_dir():
         subprocess.Popen(
             [sys.executable, "-c", helper],
@@ -813,5 +802,5 @@ def restart_running_python_app() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            creationflags=NO_WINDOW,
+            creationflags=relaunch_flags,
         )

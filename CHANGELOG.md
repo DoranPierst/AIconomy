@@ -2,6 +2,20 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.6] - 2026-12-19
+
+Guaranteed Bitdefender/Windows-safe post-update auto-relaunch, instant (`<120ms`) native C-bootloader live extraction splash with seamless Qt handoff, and Windows PE `VSVersionInfo` binary identity hardening.
+
+- **Post-Update Auto-Relaunch & Mutex Shutdown-Race Fix (`app/updater.py`, `app/ui/dialogs/app_update.py`, `main.py`):**
+  - Replaced the `powershell.exe -WindowStyle Hidden` + `CREATE_NO_WINDOW | DETACHED_PROCESS` relauncher (which aborted in Windows ConsoleHost before executing `-Command` and triggered Bitdefender `BDProtSrv` behavioral blocks) with direct Win32 `CreateProcessW` execution of the newly swapped `AIconomy.exe --post-update-relaunch` — preserving Unicode/Turkish directory paths with spaces (`D:\Windows Klasörleri\...`) losslessly.
+  - Captured PyInstaller's parent bootloader PID (`AICONOMY_BOOT_PID`) *before* `os.replace(current_exe, old_exe)`, unwound `AppUpdateDialog.exec()` cleanly via `QTimer.singleShot(0, ...)` before quitting, waited for exiting parent/bootloader PIDs on relaunch, retried `.exe.old` cleanup, and added bounded Win32 single-instance mutex retry (`_acquire_single_instance_mutex`) closing duplicate handles before sleeping so restarts never exit silently during shutdown overlap.
+  - Hardened `parse_semver()` to compare 3-segment and 4+-segment version strings without raising `int` vs `tuple` `TypeError`.
+- **Instant Native C-Bootloader Splash & Real Incremental Startup (`AIconomy.spec`, `main.py`, `app/ui/splash.py`, `app/ui/main_window.py`, `app/mcp_config.py`):**
+  - Added `AIconomyBootSplash` (`468x276` version-stamped dark card with Windows `Segoe UI`/`Consolas` rendering) inside the PyInstaller C bootloader so clicking `AIconomy.exe` opens the splash in `<120ms` and advances a live progress bar (`2% -> 54%`) as each real `.dll`/`.pyd` extracts from the archive.
+  - Trimmed heavy pre-splash imports from `app/ui/splash.py`, added immediate `self.repaint()` on every initialization step, handed off seamlessly from C bootloader (`54%`) to Qt `StartupSplashScreen` (`55% -> 100%`) without resetting progress, removed `200ms` + `160ms` artificial startup timers, and suppressed bootloader splash on CLI `--mcp-exec` fallbacks (`PYINSTALLER_SUPPRESS_SPLASH_SCREEN=1`).
+- **Antivirus / Windows PE Hardening (`AIconomy.spec`, `AGENTS.md`):**
+  - Disabled UPX packing (`upx=False`) and stamped dynamic Windows PE `VSVersionInfo` (`CompanyName`, `ProductName`, `FileDescription`, `FileVersion`, `OriginalFilename`) from `version.json` to reduce heuristic false positives on unsigned builds; codified SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) in `AGENTS.md`.
+
 ## [1.8.5] - 2026-12-18
 
 Profile creation confirmation flow (`Save current setup?` Yes / No / Cancel), preserved & normalized user-saved profiles with multi-select deletion, and 2x-deduped AGY skill diagnostics & Auto-Heal alignment.

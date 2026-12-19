@@ -14,6 +14,12 @@ import sys
 
 # Ultra-fast pre-Qt RAM secret bridge for stdio MCP servers
 if len(sys.argv) >= 3 and sys.argv[1] == "--mcp-exec":
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        pyi_splash.close()
+    except Exception:
+        pass
     from app.mcp_bridge import run_mcp_exec_cli
 
     raise SystemExit(run_mcp_exec_cli(sys.argv[2:]))
@@ -26,6 +32,7 @@ import json
 import os
 import pathlib
 import shutil
+import time
 
 import psutil
 from typing import TYPE_CHECKING
@@ -65,20 +72,46 @@ def _app_root_dir() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent
 
 
-def _cleanup_old_exe_swap() -> None:
+def _wait_for_relaunch_parent_pids(max_wait_s: float = 30.0) -> None:
+    """Wait for exiting pre-update Python & PyInstaller bootloader PIDs passed via clean relaunch env."""
+    wait_pids: set[int] = set()
+    self_pids = {os.getpid(), os.getppid()}
+    for env_key in ("AICONOMY_PARENT_PID", "AICONOMY_BOOT_PID", "AICONOMY_CUR_EXE", "AICONOMY_NEW_EXE", "AICONOMY_OLD_EXE", "AICONOMY_WORK_DIR"):
+        raw = (os.environ.pop(env_key, "") or "").strip()
+        if env_key in ("AICONOMY_PARENT_PID", "AICONOMY_BOOT_PID") and raw.isdigit():
+            pid_val = int(raw)
+            if pid_val > 0 and pid_val not in self_pids:
+                wait_pids.add(pid_val)
+    if not wait_pids:
+        return
+    deadline = time.monotonic() + max(0.5, float(max_wait_s))
+    while time.monotonic() < deadline:
+        alive = {p for p in wait_pids if psutil.pid_exists(p)}
+        if not alive:
+            break
+        wait_pids = alive
+        time.sleep(0.12)
+
+
+def _cleanup_old_exe_swap(retry_attempts: int = 1) -> None:
     """Remove leftover ``AIconomy.exe.old`` files left behind after an atomic NTFS self-update swap."""
     if not getattr(sys, "frozen", False):
         return
-    try:
-        cur_exe = pathlib.Path(sys.executable).resolve()
-        old_swap = cur_exe.with_suffix(".exe.old")
-        if old_swap.is_file():
-            old_swap.unlink(missing_ok=True)
-        for cand in cur_exe.parent.glob(f"{cur_exe.name}.*.old"):
-            with contextlib.suppress(OSError):
-                cand.unlink(missing_ok=True)
-    except OSError:
-        pass
+    cur_exe = pathlib.Path(sys.executable).resolve()
+    targets = [cur_exe.with_suffix(".exe.old"), *cur_exe.parent.glob(f"{cur_exe.name}.*.old")]
+    for attempt in range(max(1, int(retry_attempts))):
+        remaining: list[pathlib.Path] = []
+        for cand in targets:
+            try:
+                if cand.is_file():
+                    cand.unlink(missing_ok=True)
+            except OSError:
+                remaining.append(cand)
+        if not remaining:
+            break
+        targets = remaining
+        if attempt + 1 < retry_attempts:
+            time.sleep(0.12)
 
 
 def resolve_data_dir(root_dir: pathlib.Path) -> pathlib.Path:
@@ -105,17 +138,86 @@ def resolve_data_dir(root_dir: pathlib.Path) -> pathlib.Path:
     return data_dir
 
 
-def _activate_running_instance() -> bool:
+def _is_bootloader_splash_alive() -> bool:
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        return bool(pyi_splash.is_alive())
+    except Exception:
+        return False
+
+
+def _close_bootloader_splash() -> None:
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        if pyi_splash.is_alive():
+            pyi_splash.close()
+    except Exception:
+        pass
+
+
+def _activate_running_instance(timeout_ms: int = 1200) -> bool:
     """Asks an already running instance to show its window. Returns True on success."""
     sock = QLocalSocket()
     sock.connectToServer(SERVER_NAME)
-    if not sock.waitForConnected(1200):
+    if not sock.waitForConnected(timeout_ms):
         return False
     sock.write(b"activate\n")
     sock.flush()
     sock.waitForBytesWritten(500)
     sock.disconnectFromServer()
     return True
+
+
+def _acquire_single_instance_mutex(kernel32: ctypes.WinDLL, *, is_relaunch: bool = False) -> tuple[int, bool]:
+    """Acquire named Win32 single-instance mutex with bounded retry for post-update/shutdown races."""
+    mutex = int(kernel32.CreateMutexW(None, False, MUTEX_NAME) or 0)
+    last_err = ctypes.get_last_error()
+    if last_err != 183:  # Not ERROR_ALREADY_EXISTS
+        legacy = kernel32.OpenMutexW(0x00100000, False, LEGACY_MUTEX_NAME)  # SYNCHRONIZE
+        if legacy:
+            kernel32.CloseHandle(legacy)
+            _terminate_stale_instances()
+        return mutex, True
+
+    if not is_relaunch and _activate_running_instance(timeout_ms=1200):
+        if mutex:
+            kernel32.CloseHandle(mutex)
+        return 0, False
+
+    if _terminate_stale_instances() > 0:
+        return mutex, True
+
+    # Previous instance may be mid-shutdown (QLocalServer closed, mutex about to release).
+    # Close our duplicate handle BEFORE sleeping so Windows destroys the named mutex as soon as the exiting instance closes its handle.
+    max_attempts = 100 if is_relaunch else 8
+    sleep_s = 0.15 if is_relaunch else 0.25
+    for _ in range(max_attempts):
+        if mutex:
+            kernel32.CloseHandle(mutex)
+            mutex = 0
+        time.sleep(sleep_s)
+        mutex = int(kernel32.CreateMutexW(None, False, MUTEX_NAME) or 0)
+        last_err = ctypes.get_last_error()
+        if last_err != 183:
+            return mutex, True
+        if not is_relaunch and _activate_running_instance(timeout_ms=350):
+            if mutex:
+                kernel32.CloseHandle(mutex)
+            return 0, False
+
+    if _activate_running_instance(timeout_ms=800):
+        if mutex:
+            kernel32.CloseHandle(mutex)
+        return 0, False
+    if mutex:
+        kernel32.CloseHandle(mutex)
+    return 0, False
 
 
 def _terminate_stale_instances() -> int:
@@ -308,35 +410,25 @@ def handle_ipc_message(
 
 
 def main() -> int:
-    _cleanup_old_exe_swap()
+    is_relaunch = "--post-update-relaunch" in sys.argv[1:]
+    if is_relaunch:
+        _wait_for_relaunch_parent_pids()
+    _cleanup_old_exe_swap(retry_attempts=15 if is_relaunch else 1)
     if os.name == "nt":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         except Exception:
             pass
 
-    app = QApplication(sys.argv)
+    qt_argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--post-update-relaunch"]]
+    app = QApplication(qt_argv)
     app.setApplicationName("AIconomy")
 
     kernel32 = _win32_kernel32()
-    mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    last_err = ctypes.get_last_error()
-    if last_err == 183:  # ERROR_ALREADY_EXISTS
-        if _activate_running_instance():
-            if mutex:
-                kernel32.CloseHandle(mutex)
-            return 0
-        if _terminate_stale_instances() == 0:
-            # Another modern AIconomy instance owns the mutex; never force-kill it or steal its pipe!
-            if mutex:
-                kernel32.CloseHandle(mutex)
-            return 0
-    else:
-        # Builds before 1.3.4 used a different mutex name and have no activation server.
-        legacy = kernel32.OpenMutexW(0x00100000, False, LEGACY_MUTEX_NAME)  # SYNCHRONIZE
-        if legacy:
-            kernel32.CloseHandle(legacy)
-            _terminate_stale_instances()
+    mutex, should_continue = _acquire_single_instance_mutex(kernel32, is_relaunch=is_relaunch)
+    if not should_continue:
+        _close_bootloader_splash()
+        return 0
 
     server = QLocalServer()
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -347,14 +439,27 @@ def main() -> int:
 
     from app.i18n import tr
     from app.ui.splash import StartupSplashScreen, read_startup_prefs
+
+    boot_splash_active = _is_bootloader_splash_alive()
+    init_lang, init_theme = read_startup_prefs(data_dir)
+    splash = StartupSplashScreen(lang=init_lang, theme=init_theme)
+
+    def _report_splash(pct: int, step_text: str, detail_text: str = "") -> None:
+        if boot_splash_active:
+            eff_pct = 100 if pct >= 100 else min(98, 55 + int(round(max(0, pct) * 0.44)))
+        else:
+            eff_pct = pct
+        splash.set_progress(eff_pct, step_text, detail_text)
+
+    _report_splash(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
+    splash.show()
+    splash.repaint()
+    app.processEvents()
+    _close_bootloader_splash()
+
     from app.ui.theme import create_app_icon
 
     app.setWindowIcon(create_app_icon())
-    init_lang, init_theme = read_startup_prefs(data_dir)
-    splash = StartupSplashScreen(lang=init_lang, theme=init_theme)
-    splash.show()
-    app.processEvents()
-    splash.set_progress(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
 
     from app.ui.main_window import MainWindow
 
@@ -368,7 +473,8 @@ def main() -> int:
         startup_shown = True
         w_obj = win_holder[0]
         eff_l = getattr(w_obj, "lang", init_lang)
-        splash.set_progress(100, tr(eff_l, "splash_step_ready"), tr(eff_l, "splash_det_ready"))
+        _report_splash(100, tr(eff_l, "splash_step_ready"), tr(eff_l, "splash_det_ready"))
+        _close_bootloader_splash()
 
         def _finish_swap() -> None:
             w_obj.show()
@@ -377,11 +483,11 @@ def main() -> int:
             splash.close()
             splash.deleteLater()
 
-        QTimer.singleShot(160, _finish_swap)
+        QTimer.singleShot(0, _finish_swap)
 
     win = MainWindow(
         data_dir=data_dir,
-        progress_cb=splash.set_progress,
+        progress_cb=_report_splash,
         on_startup_ready=_reveal_main_window,
     )
     win_holder.append(win)

@@ -237,8 +237,8 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.tick_timer.timeout.connect(self.health_ctrl.on_second_tick)
         self.tick_timer.start(1000)
 
-        # Passive startup: never auto-start services on open; probe live state first
-        QTimer.singleShot(200, self, self.runtime_ctrl.run_initial_runtime_probe)
+        # Passive startup: never auto-start services on open; probe live state immediately on event-loop start
+        QTimer.singleShot(0, self, self.runtime_ctrl.run_initial_runtime_probe)
         QTimer.singleShot(550, self, self.host_ctrl.run_env_readiness_scan)
         QTimer.singleShot(900, self, lambda: self.run_plugin_update_check(manual=False))
         QTimer.singleShot(1400, self, self.update_ctrl.run_startup_app_update_check)

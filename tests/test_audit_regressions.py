@@ -4318,6 +4318,164 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_post_update_relaunch_turkish_paths_and_startup_splash_handoff(self) -> None:
+        import time as _t
+        from PySide6.QtWidgets import QApplication
+        import main as main_mod
+        from app.mcp_config import build_mcp_exec_launcher_entry
+        from app.ui.dialogs.app_update import AppUpdateDialog
+        from app.ui.main_window import MainWindow
+        from app.updater import parse_semver, perform_exe_atomic_swap
+
+        self.assertLess(parse_semver("1.8.5"), parse_semver("1.8.5.1"))
+        self.assertEqual(parse_semver("1.8.6"), parse_semver("1.8.6.0"))
+        self.assertLess(parse_semver("1.8.6"), parse_semver("1.9.0"))
+
+        # 1. Direct Win32 CreateProcessW relaunch (no PowerShell -EncodedCommand / DETACHED_PROCESS ConsoleHost abort)
+        with tempfile.TemporaryDirectory() as td:
+            tr_dir = pathlib.Path(td) / "Windows Klasörleri" / "Downloads [Test]"
+            tr_dir.mkdir(parents=True, exist_ok=True)
+            cur_exe = tr_dir / "AIconomy.exe"
+            new_exe = tr_dir / "AIconomy.exe.new"
+            cur_exe.write_bytes(b"MZ_OLD_V184")
+            new_exe.write_bytes(b"MZ_NEW_V186")
+
+            fake_parent_proc = mock.Mock()
+            fake_parent_proc.name.return_value = "AIconomy.exe"
+            polluted_env = {
+                "_MEIPASS": r"C:\Temp\_MEI_STALE",
+                "_MEIPASS2": r"C:\Temp\_MEI_STALE",
+                "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI_STALE",
+                "_PYI_SPLASH_IPC": "54321",
+                "QT_PLUGIN_PATH": r"C:\Temp\_MEI_STALE\PySide6\plugins",
+                "PATH": r"C:\Temp\_MEI_STALE;C:\Windows\System32",
+            }
+            with (
+                mock.patch.dict(os.environ, polluted_env, clear=False),
+                mock.patch("os.getpid", return_value=42424),
+                mock.patch("os.getppid", return_value=41414),
+                mock.patch("psutil.Process", return_value=fake_parent_proc),
+                mock.patch("subprocess.Popen") as m_pop,
+            ):
+                swapped, old_path = perform_exe_atomic_swap(cur_exe, new_exe, spawn_relauncher=True)
+
+            self.assertTrue(swapped)
+            self.assertEqual(cur_exe.read_bytes(), b"MZ_NEW_V186")
+            self.assertEqual(old_path.read_bytes(), b"MZ_OLD_V184")
+            self.assertTrue(m_pop.called)
+            spawn_argv = m_pop.call_args.args[0]
+            spawn_kw = m_pop.call_args.kwargs
+            self.assertEqual(spawn_argv, [str(cur_exe), "--post-update-relaunch"])
+            self.assertEqual(pathlib.Path(spawn_kw["cwd"]).resolve(), tr_dir.resolve())
+            self.assertTrue(spawn_kw.get("close_fds"))
+            passed_env = spawn_kw.get("env") or {}
+            self.assertEqual(passed_env.get("AICONOMY_PARENT_PID"), "42424")
+            self.assertEqual(passed_env.get("AICONOMY_BOOT_PID"), "41414")
+            for leak_k in ("_MEIPASS", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_SPLASH_IPC", "QT_PLUGIN_PATH"):
+                self.assertNotIn(leak_k, passed_env)
+            self.assertNotIn("_MEI_STALE", passed_env.get("PATH", ""))
+            # Must NEVER combine DETACHED_PROCESS (0x08) with CREATE_NO_WINDOW (0x08000000)
+            cflags = int(spawn_kw.get("creationflags") or 0)
+            self.assertEqual(cflags & 0x00000008, 0)
+
+            # Verify new instance waits for parent + bootloader PIDs, scrubs relaunch env, and cleans .exe.old
+            alive_checks = [True, True, False, False]
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "AICONOMY_PARENT_PID": "42424",
+                        "AICONOMY_BOOT_PID": "41414",
+                        "AICONOMY_OLD_EXE": str(old_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("psutil.pid_exists", side_effect=lambda _p: alive_checks.pop(0) if alive_checks else False),
+                mock.patch("time.sleep"),
+            ):
+                main_mod._wait_for_relaunch_parent_pids(max_wait_s=5.0)
+                self.assertNotIn("AICONOMY_PARENT_PID", os.environ)
+                self.assertNotIn("AICONOMY_BOOT_PID", os.environ)
+                self.assertNotIn("AICONOMY_OLD_EXE", os.environ)
+
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", str(cur_exe)),
+            ):
+                main_mod._cleanup_old_exe_swap(retry_attempts=3)
+            self.assertFalse(old_path.exists())
+
+        # 2. Single-instance mutex shutdown-race retry (must close duplicate handle before sleeping & acquire cleanly)
+        closed_handles: list[int] = []
+        create_calls = [0]
+        err_seq = [183, 183, 0]
+        fake_create_err = [0]
+
+        def _fake_create_mutex(_sec: object, _own: bool, _name: str) -> int:
+            idx = min(create_calls[0], len(err_seq) - 1)
+            create_calls[0] += 1
+            fake_create_err[0] = err_seq[idx]
+            return 400 + create_calls[0]
+
+        fake_k32 = mock.Mock()
+        fake_k32.CreateMutexW.side_effect = _fake_create_mutex
+        fake_k32.OpenMutexW.return_value = 0
+        fake_k32.CloseHandle.side_effect = lambda h: (closed_handles.append(int(h)), True)[1]
+
+        with (
+            mock.patch("ctypes.get_last_error", side_effect=lambda: fake_create_err[0]),
+            mock.patch.object(main_mod, "_activate_running_instance", return_value=False),
+            mock.patch.object(main_mod, "_terminate_stale_instances", return_value=0),
+            mock.patch("time.sleep"),
+        ):
+            mtx_h, cont = main_mod._acquire_single_instance_mutex(fake_k32, is_relaunch=True)
+        self.assertTrue(cont)
+        self.assertEqual(mtx_h, 403)
+        self.assertEqual(closed_handles, [401, 402])
+
+        # 3. Frozen --mcp-exec fallback suppresses bootloader splash; AppUpdateDialog unwinds modal loop cleanly
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ready_fired = [0]
+            win = MainWindow(
+                data_dir=base,
+                sync_live_environment=False,
+                on_startup_ready=lambda: ready_fired.__setitem__(0, ready_fired[0] + 1),
+            )
+            try:
+                t_sample = win.tools[0]
+                with (
+                    mock.patch("app.mcp_bridge.ensure_fast_bridge_binary", return_value=None),
+                    mock.patch.object(sys, "frozen", True, create=True),
+                ):
+                    entry = build_mcp_exec_launcher_entry(t_sample, win.vault)
+                self.assertEqual(entry.get("env"), {"PYINSTALLER_SUPPRESS_SPLASH_SCREEN": "1"})
+
+                deadline = _t.monotonic() + 3.0
+                while _t.monotonic() < deadline and ready_fired[0] == 0:
+                    app.processEvents()
+                    _t.sleep(0.02)
+                self.assertEqual(ready_fired[0], 1)
+
+                quit_called = [0]
+                with mock.patch("app.ui.dialogs.app_update.check_for_app_updates") as m_chk:
+                    from app.updater import UpdateCheckResult
+
+                    m_chk.return_value = UpdateCheckResult(True, False, "1.8.5", "1.8.5", "", "", "", "", False, "ok")
+                    dlg = AppUpdateDialog(win, initial_result=m_chk.return_value)
+                    dlg.show()
+                    app.processEvents()
+                    with mock.patch.object(win, "_quit_app", side_effect=lambda: quit_called.__setitem__(0, quit_called[0] + 1)):
+                        dlg._on_applied(True, "swap_exe", "v9.9.9 ok")
+                        app.processEvents()
+                    self.assertEqual(quit_called[0], 1)
+                    dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

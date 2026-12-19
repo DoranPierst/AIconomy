@@ -288,12 +288,12 @@ class AppUpdateDialog(QDialog):
             return
         if mode == "swap_exe":
             self.accept()
-            self.main_win._quit_app()
+            QTimer.singleShot(0, self.main_win._quit_app)
             return
         if mode == "restart_py":
             self.accept()
             self.main_win._save_state()
             restart_running_python_app()
-            self.main_win._quit_app()
+            QTimer.singleShot(0, self.main_win._quit_app)
             return
         QMessageBox.information(self, tr(self.lang, "upd_done_title"), msg)
