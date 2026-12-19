@@ -37,6 +37,7 @@ _CONFIG_LOCK = threading.RLock()
 
 AGY_SCOPED_MCP_PLUGIN_DIR = "aiconomy-scoped"
 AGY_CAVEMAN_PLUGIN_DIR = "aiconomy-caveman"
+AGY_ACTIVE_SKILLS_PLUGIN_DIR = "aiconomy-active-skills"
 
 CODEX_BEGIN_TAG = "# >>> BEGIN AICONOMY >>>"
 CODEX_END_TAG = "# <<< END AICONOMY <<<"
@@ -48,21 +49,35 @@ CAVEMAN_END_TAG = "<!-- END AICONOMY CAVEMAN MODE -->"
 CAVEMAN_RULE_BEGIN_TAG = "<!-- BEGIN AICONOMY CAVEMAN RULE -->"
 CAVEMAN_RULE_END_TAG = "<!-- END AICONOMY CAVEMAN RULE -->"
 
+SKILL_RULE_BEGIN_PREFIX = "<!-- BEGIN AICONOMY SKILL RULE: "
+SKILL_RULE_END_PREFIX = "<!-- END AICONOMY SKILL RULE: "
+
 _CAVEMAN_MODE_DIRECTIVES: dict[int, str] = {
     0: (
         "## Active AIconomy Mode: Lite (-35%)\n"
-        "Keep natural, readable full sentences while cutting greetings, filler, apologies, and closing recaps. "
-        "Keep all explanations clear and concise."
+        "- Keep clean grammatical sentences; cut ALL greetings, pleasantries, hedging, filler, and closing recaps.\n"
+        "- Lead with the direct answer or action in sentence 1; max 1 short paragraph or compact bullet list.\n"
+        "- Bad: \"Sure! Great question. Let's look into why this happens. In summary, check your token.\"\n"
+        "- Good: \"Token expired in `auth.py`. Refresh credentials before retrying.\""
     ),
     1: (
         "## Active AIconomy Mode: Full (-65%)\n"
-        "Apply standard Caveman compression: answer first, zero ceremony, short direct sentences (max 20 words), "
-        "articles optional when unambiguous, 100% of code/paths/negations verbatim."
+        "- Classic Caveman structure: `[thing] [action] [reason]. [next step].`\n"
+        "- Drop articles (`a`/`an`/`the`), filler words (`just`/`really`/`basically`/`actually`/`simply`), and redundant pronouns.\n"
+        "- Prefer short direct verbs (`fix` not `implement a solution for`, `use` not `leverage`).\n"
+        "- Hard cap: **max 20 words per sentence/bullet**, one idea per line, active voice, imperative.\n"
+        "- Bad: \"I took a look at your configuration and it seems the reason it fails is a missing port env var.\"\n"
+        "- Good: \"Missing `PORT` env var breaks server startup. Set `PORT=8080` in `.env`.\""
     ),
     2: (
         "## Active AIconomy Mode: Ultra (-75%)\n"
-        "Maximum telegraphic compression: terse fragments, bullet-level density, zero prose transitions, "
-        "minimum words per fact while keeping every code block, flag, path, number, and negation exact."
+        "- Maximum `ultracave` telegraphic compression: **grammar stripped — payload only**.\n"
+        "- Terse fragments & bullet/table density; drop articles, copulas (`is`/`are`/`was`/`were`), prose transitions, and conjunctions when order/arrows (`->`) survive.\n"
+        "- **One word when one word is enough** (`Yes.` / `Evet.` / `Done.` / `Tamam.`).\n"
+        "- Hard cap: **max 12–15 words per fragment/bullet** (excluding verbatim code/paths/commands); state each fact ONCE, never restate.\n"
+        "- Tool runs: one short line in, one short line out; zero mid-run narration.\n"
+        "- Bad: \"Caveman zaten açık görünüyor, istersen diğer paketler için de yeni bir pin özelliği ekleyebiliriz.\"\n"
+        "- Good: \"`Caveman` diskte aktif (`Ultra -75%`). Ek pin gereksiz — açık tüm skill'ler otomatik tetiklenir.\""
     ),
 }
 
@@ -71,14 +86,16 @@ def _build_caveman_rule_markdown(mode_idx: int) -> str:
     m_idx = max(0, min(int(mode_idx), 2))
     directive = _CAVEMAN_MODE_DIRECTIVES[m_idx]
     return (
-        "# AIconomy Caveman Response Rule\n\n"
-        "Apply this communication style automatically in every response unless the user explicitly says "
-        "`stop caveman` or `normal mode`:\n"
-        "- Answer first. Cut greetings, hedging, pleasantries, filler, and closing recaps.\n"
-        "- Keep every technical fact, command, code block, file path, flag, number, error, and negation "
-        "(`not`/`never`/`no`/`only`/`değil`/`yok`/`asla`) 100% exact and verbatim.\n"
-        "- Reply in the user's language; compress phrasing, never accuracy. Use full clear sentences for "
-        "security warnings, irreversible confirmations, persisted files/docs, and questions to the user.\n\n"
+        "# AIconomy Caveman Response Rule (ALWAYS ON — Turn 1)\n\n"
+        "**MANDATORY:** Enforce this style automatically from message #1 in EVERY reply (do NOT wait for `/caveman`). "
+        "Deactivate ONLY if the user explicitly writes `stop caveman` or `normal mode`.\n\n"
+        "## Non-Negotiable Rules\n"
+        "- **Answer first:** First token is the answer/outcome. Zero greetings, pleasantries, hedging (`I think`/`might`/`sanırım`/`belki`), throat-clearing (`Let's check...`/`Hemen bakalım...`), or closing recaps (`Hope this helps`/`Başka sorun varsa...`).\n"
+        "- **100% Exact Technical Fidelity:** Keep every technical fact, command, code block, file path, URL, version, flag, number, error string, and negation (`not`/`never`/`no`/`only`/`none`/`değil`/`yok`/`asla`/`hiç`/`yalnızca`) 100% exact and verbatim.\n"
+        "- **User's Language, Never Cave-Roleplay:** Reply in the user's language. NEVER announce Caveman (`caveman mode on`, `Caveman:`) or fake cave-speak (`ugh`, `me fix`).\n"
+        "- **Bounded Tool Runs:** Emit zero commentary between routine tool calls; state intent briefly only before multi-file edits or destructive commands.\n"
+        "- **Scoped Auto-Clarity (Line-Scoped Only):** Use normal full grammar **ONLY on the specific sentence** delivering a security warning, irreversible destructive confirmation, persisted file/doc body, or direct clarifying question — keep all preceding/surrounding explanation bullets strictly compressed (NEVER drop Caveman for the whole reply just because it ends with a question).\n"
+        "- **Pre-Send Check:** If line 1 announces what you are about to do, delete line 1. If the last line summarizes what you just said, delete the last line.\n\n"
         f"{directive}"
     )
 
@@ -156,6 +173,317 @@ def _sync_cursor_caveman_mdc(rules_dir: pathlib.Path, block_body: str | None) ->
     existing = mdc_path.read_text(encoding="utf-8", errors="replace") if mdc_path.is_file() else ""
     if mdc_txt != existing:
         _atomic_write_text(mdc_path, mdc_txt)
+
+
+def skill_rule_tags(tool_id: str) -> tuple[str, str]:
+    clean_id = _sanitize_skill_folder_name(tool_id)
+    return (
+        f"{SKILL_RULE_BEGIN_PREFIX}{clean_id} -->",
+        f"{SKILL_RULE_END_PREFIX}{clean_id} -->",
+    )
+
+
+def _strip_skill_md_frontmatter(md_text: str) -> str:
+    stripped = md_text.lstrip()
+    if stripped.startswith("---"):
+        parts = stripped.split("---", 2)
+        if len(parts) >= 3:
+            body = parts[2]
+        else:
+            body = md_text
+    else:
+        body = md_text
+    body = re.sub(
+        rf"\n*{re.escape(CAVEMAN_BEGIN_TAG)}.*?{re.escape(CAVEMAN_END_TAG)}\s*",
+        "",
+        body,
+        flags=re.DOTALL,
+    )
+    return body.strip()
+
+
+def _build_skill_tool_always_on_rule(
+    tool_id: str,
+    tool_name: str,
+    kind: str,
+    active_items: list[dict[str, str]],
+    single_rule_md: pathlib.Path | None = None,
+) -> str | None:
+    """Build an Always-On rule block so enabled rules/skill packs activate automatically in every chat."""
+    if not active_items:
+        return None
+    if single_rule_md is not None and single_rule_md.is_file() and (kind == "rule" or len(active_items) == 1):
+        try:
+            raw_md = single_rule_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_md = ""
+        body = _strip_skill_md_frontmatter(raw_md)
+        if body and len(body) <= 4000:
+            return (
+                f"# AIconomy Active Rule: {tool_name} (`{tool_id}` — ALWAYS ON)\n\n"
+                f"Apply this enabled rule automatically in every conversation turn without waiting for a slash command:\n\n"
+                f"{body}"
+            )
+
+    names = [str(it.get("name") or it.get("id") or "").strip() for it in active_items]
+    names = [n for n in names if n]
+    if not names:
+        return None
+    priority = [n for n in names if n.startswith("using-") or n.endswith("-director")]
+    ordered = priority + [n for n in names if n not in priority]
+    shown = ordered[:24]
+    extra_cnt = len(ordered) - len(shown)
+    skills_csv = ", ".join(f"`{n}`" for n in shown)
+    if extra_cnt > 0:
+        skills_csv += f" (+{extra_cnt} more active)"
+    router_hint = (
+        f"- Priority entry skill(s): {', '.join(f'`{p}`' for p in priority)} — apply its workflow routing discipline from turn 1.\n"
+        if priority
+        else ""
+    )
+    return (
+        f"# AIconomy Active Skill Pack: {tool_name} (`{tool_id}` — ALWAYS ON)\n\n"
+        f"- **Status:** Enabled & started in AIconomy (`{len(ordered)}` active skill(s): {skills_csv}).\n"
+        f"- **Auto-Activation (No Slash Command Needed):** Proactively check these active skills on EVERY turn. "
+        f"Whenever the user's task touches a matching domain, immediately load that skill's `SKILL.md` and follow its workflow automatically without waiting for `/skill` invocation.\n"
+        f"{router_hint}".rstrip()
+    )
+
+
+def _sync_keyed_skill_markdown_block(md_path: pathlib.Path, tool_id: str, block_body: str | None) -> bool:
+    """Insert/update or remove ONLY `tool_id`'s keyed Always-On skill block, preserving user & sibling blocks."""
+    begin_tag, end_tag = skill_rule_tags(tool_id)
+    pattern = re.compile(
+        rf"\n*{re.escape(begin_tag)}.*?{re.escape(end_tag)}\s*",
+        flags=re.DOTALL,
+    )
+    if block_body is None:
+        if not md_path.is_file():
+            return False
+        raw = md_path.read_text(encoding="utf-8", errors="replace")
+        if begin_tag not in raw:
+            return bool(raw.strip())
+        cleaned = pattern.sub("\n", raw).strip()
+        if cleaned:
+            _atomic_write_text(md_path, cleaned + "\n")
+            return True
+        try:
+            md_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    existing = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+    stamped = f"{begin_tag}\n{block_body.strip()}\n{end_tag}\n"
+    if begin_tag in existing and end_tag in existing:
+        replaced = pattern.sub(f"\n\n{stamped}", existing).strip() + "\n"
+        new_txt = replaced
+    else:
+        base = existing.rstrip()
+        new_txt = f"{base}\n\n{stamped}" if base else stamped
+    if new_txt != existing:
+        _atomic_write_text(md_path, new_txt)
+    return True
+
+
+def _strip_all_skill_markdown_blocks(md_path: pathlib.Path) -> None:
+    """Remove all AIconomy keyed skill blocks from a project markdown file when cleaning a removed project."""
+    if not md_path.is_file():
+        return
+    raw = md_path.read_text(encoding="utf-8", errors="replace")
+    if SKILL_RULE_BEGIN_PREFIX not in raw:
+        return
+    pattern = re.compile(
+        rf"\n*{re.escape(SKILL_RULE_BEGIN_PREFIX)}[A-Za-z0-9._-]+ -->.*?{re.escape(SKILL_RULE_END_PREFIX)}[A-Za-z0-9._-]+ -->\s*",
+        flags=re.DOTALL,
+    )
+    cleaned = pattern.sub("\n", raw).strip()
+    if cleaned:
+        _atomic_write_text(md_path, cleaned + "\n")
+    else:
+        try:
+            md_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _sync_agy_active_skills_rule_bundle(
+    plugins_root: pathlib.Path,
+    tool_id: str,
+    block_body: str | None,
+) -> None:
+    """Maintain composable per-tool Always-On blocks inside `<plugins_root>/aiconomy-active-skills/rules/AGENTS.md`."""
+    bundle_dir = plugins_root / AGY_ACTIVE_SKILLS_PLUGIN_DIR
+    rules_md = bundle_dir / "rules" / "AGENTS.md"
+    marker = bundle_dir / _AGY_SKILL_MARKER
+    if block_body is None:
+        if rules_md.is_file():
+            still_has_content = _sync_keyed_skill_markdown_block(rules_md, tool_id, None)
+            if not still_has_content and bundle_dir.is_dir():
+                _force_rmtree(bundle_dir)
+        elif bundle_dir.is_dir() and (marker.is_file() or bundle_dir.name == AGY_ACTIVE_SKILLS_PLUGIN_DIR):
+            if not any(bundle_dir.rglob("AGENTS.md")):
+                _force_rmtree(bundle_dir)
+        return
+
+    (bundle_dir / "rules").mkdir(parents=True, exist_ok=True)
+    plugin_json = (
+        json.dumps(
+            {
+                "name": AGY_ACTIVE_SKILLS_PLUGIN_DIR,
+                "displayName": "AIconomy Active Skills Rules",
+                "description": "Always-on activation rules for enabled skill packs and rules managed by AIconomy.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
+    pjson_path = bundle_dir / "plugin.json"
+    if not pjson_path.is_file() or pjson_path.read_text(encoding="utf-8", errors="replace") != plugin_json:
+        _atomic_write_text(pjson_path, plugin_json)
+    if not marker.is_file():
+        _atomic_write_text(marker, "managed-by-aiconomy:active_skills\n")
+    _sync_keyed_skill_markdown_block(rules_md, tool_id, block_body)
+
+
+def _sync_cursor_skill_mdc(
+    rules_dir: pathlib.Path,
+    tool_id: str,
+    tool_name: str,
+    block_body: str | None,
+) -> None:
+    clean_id = _sanitize_skill_folder_name(tool_id)
+    mdc_path = rules_dir / f"aiconomy-skill-{clean_id}.mdc"
+    if block_body is None:
+        if mdc_path.is_file():
+            try:
+                mdc_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
+    begin_tag, end_tag = skill_rule_tags(tool_id)
+    safe_desc = re.sub(r"[\r\n]+", " ", tool_name or clean_id).strip()
+    mdc_txt = (
+        "---\n"
+        f"description: AIconomy Always-On skill rule ({safe_desc})\n"
+        "alwaysApply: true\n"
+        "---\n\n"
+        f"{begin_tag}\n{block_body.strip()}\n{end_tag}\n"
+    )
+    existing = mdc_path.read_text(encoding="utf-8", errors="replace") if mdc_path.is_file() else ""
+    if mdc_txt != existing:
+        _atomic_write_text(mdc_path, mdc_txt)
+
+
+def has_skill_tool_always_on_rule(
+    tool_id: str,
+    client_code: str,
+    *,
+    home: pathlib.Path,
+    agy_plugins_root: pathlib.Path | None = None,
+    is_proj: bool = False,
+    proj_root: pathlib.Path | None = None,
+) -> tuple[bool, pathlib.Path]:
+    """Return `(exists_on_disk, expected_rule_path)` for `tool_id`'s Always-On rule block on `client_code`."""
+    clean_id = _sanitize_skill_folder_name(tool_id)
+    begin_tag, _end_tag = skill_rule_tags(tool_id)
+    if is_proj and proj_root is not None:
+        if client_code == "AGY":
+            rule_path = proj_root / ".agents" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR / "rules" / "AGENTS.md"
+        elif client_code == "CDX":
+            rule_path = proj_root / "AGENTS.md"
+        elif client_code == "CLD":
+            rule_path = proj_root / "CLAUDE.md"
+        else:
+            rule_path = proj_root / ".cursor" / "rules" / f"aiconomy-skill-{clean_id}.mdc"
+    else:
+        plug_root = agy_plugins_root or (home / ".gemini" / "config" / "plugins")
+        if client_code == "AGY":
+            rule_path = plug_root / AGY_ACTIVE_SKILLS_PLUGIN_DIR / "rules" / "AGENTS.md"
+        elif client_code == "CDX":
+            rule_path = home / ".codex" / "AGENTS.md"
+        elif client_code == "CLD":
+            rule_path = home / ".claude" / "CLAUDE.md"
+        else:
+            rule_path = home / ".cursor" / "rules" / f"aiconomy-skill-{clean_id}.mdc"
+    exists = bool(
+        rule_path.is_file()
+        and begin_tag in rule_path.read_text(encoding="utf-8", errors="ignore")
+    )
+    return exists, rule_path
+
+
+def _sync_skill_tool_always_on_rules(
+    *,
+    tool_id: str,
+    tool_name: str,
+    home: pathlib.Path,
+    agy_plugins_root: pathlib.Path,
+    installed_clients: set[str],
+    want_agy: bool,
+    want_cdx: bool,
+    want_cld: bool,
+    want_cur: bool,
+    is_global_scope: bool,
+    proj_scope: str,
+    projects_map: dict[str, str] | None,
+    rule_body: str | None,
+) -> None:
+    """Write or cleanly remove `tool_id`'s Always-On rule block across AGY, CDX, CLD, and CUR."""
+    eff_body = rule_body if (rule_body and rule_body.strip()) else None
+
+    if want_agy and eff_body and is_global_scope and ("AGY" in installed_clients or agy_plugins_root.parent.is_dir()):
+        _sync_agy_active_skills_rule_bundle(agy_plugins_root, tool_id, eff_body)
+    else:
+        _sync_agy_active_skills_rule_bundle(agy_plugins_root, tool_id, None)
+
+    cdx_global_md = home / ".codex" / "AGENTS.md"
+    if want_cdx and eff_body and is_global_scope and ("CDX" in installed_clients or cdx_global_md.parent.is_dir()):
+        _sync_keyed_skill_markdown_block(cdx_global_md, tool_id, eff_body)
+    else:
+        _sync_keyed_skill_markdown_block(cdx_global_md, tool_id, None)
+
+    cld_global_md = home / ".claude" / "CLAUDE.md"
+    if want_cld and eff_body and is_global_scope and ("CLD" in installed_clients or cld_global_md.parent.is_dir()):
+        _sync_keyed_skill_markdown_block(cld_global_md, tool_id, eff_body)
+    else:
+        _sync_keyed_skill_markdown_block(cld_global_md, tool_id, None)
+
+    cur_global_rules = home / ".cursor" / "rules"
+    if want_cur and eff_body and is_global_scope and ("CUR" in installed_clients or (home / ".cursor").is_dir()):
+        _sync_cursor_skill_mdc(cur_global_rules, tool_id, tool_name, eff_body)
+    else:
+        _sync_cursor_skill_mdc(cur_global_rules, tool_id, tool_name, None)
+
+    if not projects_map:
+        return
+    for p_key, p_str in projects_map.items():
+        p_root = pathlib.Path(p_str)
+        if not p_root.is_dir():
+            continue
+        is_target_proj = (not is_global_scope) and (p_key == proj_scope)
+        _sync_agy_active_skills_rule_bundle(
+            p_root / ".agents" / "plugins",
+            tool_id,
+            eff_body if (is_target_proj and want_agy) else None,
+        )
+        _sync_keyed_skill_markdown_block(
+            p_root / "AGENTS.md",
+            tool_id,
+            eff_body if (is_target_proj and want_cdx) else None,
+        )
+        _sync_keyed_skill_markdown_block(
+            p_root / "CLAUDE.md",
+            tool_id,
+            eff_body if (is_target_proj and want_cld) else None,
+        )
+        _sync_cursor_skill_mdc(
+            p_root / ".cursor" / "rules",
+            tool_id,
+            tool_name,
+            eff_body if (is_target_proj and want_cur) else None,
+        )
 
 
 def _dedupe_yaml_frontmatter_keys(md_text: str) -> str:
@@ -730,18 +1058,33 @@ def sync_custom_skill_tools_on_disk(
     lang: str = "en",
     runtime_active: bool = True,
     projects_map: dict[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
 ) -> list[str]:
-    """Sync Git-cloned custom skill packs / rules across global or project-scoped AGY and Agents directories."""
+    """Sync Git-cloned custom skill packs / rules (plus Always-On activation rules) across global or project-scoped AGY and Agents directories."""
     with _CONFIG_LOCK:
         is_tr = lang == "tr"
-        root = agents_root or (pathlib.Path.home() / ".agents")
+        if home_dir is not None:
+            home = home_dir
+        elif agents_root is not None:
+            home = agents_root.parent
+        else:
+            home = pathlib.Path.home()
+
+        root = agents_root or (home / ".agents")
         if agy_skills_root is not None:
             agy_root = agy_skills_root
-        elif agents_root is not None:
+            if agy_skills_root.parent.name == "config":
+                agy_plugins_root = agy_skills_root.parent / "plugins"
+            else:
+                agy_plugins_root = home / ".gemini" / "config" / "plugins"
+        elif agents_root is not None and home_dir is None:
             agy_root = agents_root / "_agy_skills"
+            agy_plugins_root = home / ".gemini" / "config" / "plugins"
         else:
-            agy_root = pathlib.Path.home() / ".gemini" / "config" / "skills"
+            agy_root = home / ".gemini" / "config" / "skills"
+            agy_plugins_root = home / ".gemini" / "config" / "plugins"
 
+        installed_clients = detect_installed_ai_clients(home)
         messages: list[str] = []
         for t in tools:
             if t.id in ("blender_skills", "caveman"):
@@ -759,6 +1102,21 @@ def sync_custom_skill_tools_on_disk(
                 _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
                 _remove_agy_skill_mirrors(root / "skills", t.id)
                 _remove_agy_skill_mirrors(agy_root, t.id)
+                _sync_skill_tool_always_on_rules(
+                    tool_id=t.id,
+                    tool_name=t.name,
+                    home=home,
+                    agy_plugins_root=agy_plugins_root,
+                    installed_clients=installed_clients,
+                    want_agy=False,
+                    want_cdx=False,
+                    want_cld=False,
+                    want_cur=False,
+                    is_global_scope=True,
+                    proj_scope="GLOBAL",
+                    projects_map=projects_map,
+                    rule_body=None,
+                )
                 if projects_map:
                     for p_str in projects_map.values():
                         _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
@@ -767,10 +1125,10 @@ def sync_custom_skill_tools_on_disk(
 
             want_on = bool(runtime_active and getattr(t, "in_workspace", True) and t.enabled)
             want_agy = bool(want_on and t.clients.get("AGY", False))
-            want_agents = bool(
-                want_on
-                and (t.clients.get("CDX", False) or t.clients.get("CLD", False) or t.clients.get("CUR", False))
-            )
+            want_cdx = bool(want_on and t.clients.get("CDX", False))
+            want_cld = bool(want_on and t.clients.get("CLD", False))
+            want_cur = bool(want_on and t.clients.get("CUR", False))
+            want_agents = bool(want_cdx or want_cld or want_cur)
             proj_scope = str(getattr(t, "project_scope", "GLOBAL") or "GLOBAL")
             is_global_scope = (
                 not getattr(t, "scope_selectable", True)
@@ -787,6 +1145,21 @@ def sync_custom_skill_tools_on_disk(
                     shutil.move(str(active_dir), str(disabled_dir))
                 _clean_managed_skills_in_dir(root / "skills", owner_id=t.id)
                 _remove_agy_skill_mirrors(agy_root, t.id)
+                _sync_skill_tool_always_on_rules(
+                    tool_id=t.id,
+                    tool_name=t.name,
+                    home=home,
+                    agy_plugins_root=agy_plugins_root,
+                    installed_clients=installed_clients,
+                    want_agy=False,
+                    want_cdx=False,
+                    want_cld=False,
+                    want_cur=False,
+                    is_global_scope=True,
+                    proj_scope=proj_scope,
+                    projects_map=projects_map,
+                    rule_body=None,
+                )
                 if projects_map:
                     for p_str in projects_map.values():
                         _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=t.id)
@@ -879,6 +1252,32 @@ def sync_custom_skill_tools_on_disk(
                             if is_tr
                             else f"{t.name}: {proj_scope} ({mirrored_proj} skill(s))"
                         )
+
+            all_items = discover_custom_skill_pack_items(t.id, agents_root=root)
+            active_items = [it for it in all_items if it.get("id") not in disabled_sub]
+            single_md = (master_dir / "SKILL.md") if (master_dir / "SKILL.md").is_file() else None
+            rule_body = _build_skill_tool_always_on_rule(
+                t.id,
+                t.name,
+                t.kind,
+                active_items,
+                single_rule_md=single_md,
+            )
+            _sync_skill_tool_always_on_rules(
+                tool_id=t.id,
+                tool_name=t.name,
+                home=home,
+                agy_plugins_root=agy_plugins_root,
+                installed_clients=installed_clients,
+                want_agy=want_agy,
+                want_cdx=want_cdx,
+                want_cld=want_cld,
+                want_cur=want_cur,
+                is_global_scope=is_global_scope,
+                proj_scope=proj_scope,
+                projects_map=projects_map,
+                rule_body=rule_body,
+            )
         return messages
 
 
@@ -1024,10 +1423,22 @@ def cleanup_removed_project_configs(proj_dir: pathlib.Path | str, tools: list[To
                     pass
         _sync_agy_scoped_mcp_plugin(proj_dir, {})
         _sync_agy_caveman_rule_bundle(proj_dir / ".agents" / "plugins", None)
+        act_skills_bundle = proj_dir / ".agents" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR
+        if act_skills_bundle.is_dir():
+            _force_rmtree(act_skills_bundle)
         _strip_project_codex_block_if_present(proj_dir / ".codex" / "config.toml")
         _sync_marked_markdown_block(proj_dir / "AGENTS.md", None)
         _sync_marked_markdown_block(proj_dir / "CLAUDE.md", None)
+        _strip_all_skill_markdown_blocks(proj_dir / "AGENTS.md")
+        _strip_all_skill_markdown_blocks(proj_dir / "CLAUDE.md")
         _sync_cursor_caveman_mdc(proj_dir / ".cursor" / "rules", None)
+        cur_rules_dir = proj_dir / ".cursor" / "rules"
+        if cur_rules_dir.is_dir():
+            for mdc_file in list(cur_rules_dir.glob("aiconomy-skill-*.mdc")):
+                try:
+                    mdc_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         _clean_managed_skills_in_dir(proj_dir / ".agent" / "skills")
         _clean_managed_skills_in_dir(proj_dir / ".agents" / "skills")
 
@@ -1042,11 +1453,13 @@ def sync_blender_skills_on_disk(
     runtime_active: bool = True,
     home_dir: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
-    """Sync active Blender skills per client (AGY vs CDX/CLD/CUR) or into the selected project's .agents/skills folder."""
+    """Sync active Blender skills (plus Always-On activation rules) per client (AGY vs CDX/CLD/CUR) or into the selected project."""
     with _CONFIG_LOCK:
         is_tr = lang == "tr"
         home = home_dir or pathlib.Path.home()
-        target_root = home / ".gemini" / "config" / "plugins" / "blender-skills"
+        agy_plugins_root = home / ".gemini" / "config" / "plugins"
+        installed_clients = detect_installed_ai_clients(home)
+        target_root = agy_plugins_root / "blender-skills"
         skills_dir = target_root / "skills"
         disabled_dir = target_root / "skills_disabled"
         agents_skills_root = home / ".agents" / "skills"
@@ -1054,6 +1467,21 @@ def sync_blender_skills_on_disk(
         if not skills_dir.is_dir() and not disabled_dir.is_dir():
             _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
             _clean_managed_skills_in_dir(agents_skills_root, owner_id="blender_skills")
+            _sync_skill_tool_always_on_rules(
+                tool_id="blender_skills",
+                tool_name="Blender Skills",
+                home=home,
+                agy_plugins_root=agy_plugins_root,
+                installed_clients=installed_clients,
+                want_agy=False,
+                want_cdx=False,
+                want_cld=False,
+                want_cur=False,
+                is_global_scope=True,
+                proj_scope="GLOBAL",
+                projects_map=projects_map,
+                rule_body=None,
+            )
             if projects_map:
                 for p_str in projects_map.values():
                     _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="blender_skills")
@@ -1071,9 +1499,10 @@ def sync_blender_skills_on_disk(
         eff_enabled = bool(plugin_enabled and runtime_active)
         c_map = clients if clients is not None else {"AGY": True}
         want_agy = bool(eff_enabled and c_map.get("AGY", False))
-        want_agents = bool(
-            eff_enabled and (c_map.get("CDX", False) or c_map.get("CLD", False) or c_map.get("CUR", False))
-        )
+        want_cdx = bool(eff_enabled and c_map.get("CDX", False))
+        want_cld = bool(eff_enabled and c_map.get("CLD", False))
+        want_cur = bool(eff_enabled and c_map.get("CUR", False))
+        want_agents = bool(want_cdx or want_cld or want_cur)
 
         is_global_scope = project_scope == "GLOBAL" or not projects_map or project_scope not in projects_map
         # When want_agents is also active globally, ~/.agents/skills/blender-skills__* already serves AGY (prevents 2x load)
@@ -1096,11 +1525,12 @@ def sync_blender_skills_on_disk(
         _clean_managed_skills_in_dir(agents_skills_root, prefix="blender-skills__")
         _clean_managed_skills_in_dir(agents_skills_root, owner_id="blender_skills")
         all_pool = {f.name: f for f in list(skills_dir.iterdir()) + list(disabled_dir.iterdir()) if f.is_dir()}
-        if want_agents and is_global_scope and active_skills:
+        eff_active_names = sorted(name for name in active_skills if name in all_pool and name != "references")
+        if want_agents and is_global_scope and eff_active_names:
             agents_skills_root.mkdir(parents=True, exist_ok=True)
-            for name in sorted(active_skills):
+            for name in eff_active_names:
                 src_f = all_pool.get(name)
-                if src_f is not None and name != "references":
+                if src_f is not None:
                     _copy_single_skill_to_agy(
                         src_f,
                         agents_skills_root / f"blender-skills__{name}",
@@ -1120,6 +1550,29 @@ def sync_blender_skills_on_disk(
                 if is_global_scope or p_key != project_scope or not want_agents:
                     _clean_managed_skills_in_dir(p_root / ".agents" / "skills", owner_id="blender_skills")
 
+        bs_rule_items = [{"id": nm, "name": nm} for nm in eff_active_names] if (want_agy or want_agents) else []
+        bs_rule_body = _build_skill_tool_always_on_rule(
+            "blender_skills",
+            "Blender Skills",
+            "skill_pack",
+            bs_rule_items,
+        )
+        _sync_skill_tool_always_on_rules(
+            tool_id="blender_skills",
+            tool_name="Blender Skills",
+            home=home,
+            agy_plugins_root=agy_plugins_root,
+            installed_clients=installed_clients,
+            want_agy=want_agy,
+            want_cdx=want_cdx,
+            want_cld=want_cld,
+            want_cur=want_cur,
+            is_global_scope=is_global_scope,
+            proj_scope=project_scope,
+            projects_map=projects_map,
+            rule_body=bs_rule_body,
+        )
+
         if not is_global_scope and projects_map:
             proj_dir = pathlib.Path(projects_map[project_scope])
             if proj_dir.is_dir():
@@ -1129,11 +1582,11 @@ def sync_blender_skills_on_disk(
                 ]
                 for should_write, bucket_dir in target_buckets:
                     _clean_managed_skills_in_dir(bucket_dir, owner_id="blender_skills")
-                    if should_write and active_skills:
+                    if should_write and eff_active_names:
                         bucket_dir.mkdir(parents=True, exist_ok=True)
-                        for name in sorted(active_skills):
+                        for name in eff_active_names:
                             src_f = all_pool.get(name)
-                            if src_f is None or name == "references":
+                            if src_f is None:
                                 continue
                             dst_f = bucket_dir / name
                             if dst_f.exists() and not (dst_f / _AGY_SKILL_MARKER).is_file():
@@ -1144,7 +1597,7 @@ def sync_blender_skills_on_disk(
                             dst_ref = bucket_dir / "references"
                             if not dst_ref.exists() or (dst_ref / _AGY_SKILL_MARKER).is_file():
                                 _copy_single_skill_to_agy(all_pool["references"], dst_ref, owner_id="blender_skills")
-                cnt = len(active_skills) if (want_agy or want_agents) else 0
+                cnt = len(eff_active_names) if (want_agy or want_agents) else 0
                 msg = (
                     f"'{project_scope}' projesine senkronlandı ({cnt} skill)."
                     if is_tr
@@ -1152,7 +1605,7 @@ def sync_blender_skills_on_disk(
                 )
                 return True, msg
 
-        eff_cnt = len(active_skills) if (want_agy or want_agents) else 0
+        eff_cnt = len(eff_active_names) if (want_agy or want_agents) else 0
         msg = (
             f"Global senkronizasyon tamamlandı ({moved} taşındı, {eff_cnt} aktif)."
             if is_tr

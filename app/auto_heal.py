@@ -11,6 +11,7 @@ from .catalog import ToolSpec
 from .host_apps import launch_host_app_for_tool
 from .mcp_config import (
     discover_custom_skill_pack_items,
+    has_skill_tool_always_on_rule,
     sync_blender_skills_on_disk,
     sync_caveman_on_disk,
     sync_custom_skill_tools_on_disk,
@@ -539,7 +540,10 @@ def detect_background_heal_plans(
             is_global = t.project_scope == "GLOBAL" or not projs or t.project_scope not in projs
             if is_global:
                 expect_agy_rule = (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
-                rule_ok = (not expect_agy_rule) or agy_rule.is_file()
+                rule_ok = (not expect_agy_rule) or (
+                    agy_rule.is_file()
+                    and "Pre-Send Check" in agy_rule.read_text(encoding="utf-8", errors="ignore")
+                )
                 if want_agents:
                     agy_ok = active_md.is_file() and rule_ok and not agy_md.is_file()
                     agy_drift = (want_agy and not agy_ok) or (not want_agy and (agy_md.is_file() or agy_rule.is_file()))
@@ -609,16 +613,21 @@ def detect_background_heal_plans(
                 if disc_items and all(it["id"] in dis_sub_set for it in disc_items):
                     all_subskills_off = True
             if is_global:
+                expect_agy_rule = (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+                agy_rule_exists, _ = has_skill_tool_always_on_rule(t.id, "AGY", home=home)
                 if all_subskills_off:
-                    agy_drift = has_global_agy
+                    agy_drift = has_global_agy or agy_rule_exists
                     agents_drift = act_dir.is_dir() or has_global_agents
                 else:
                     is_single_root = (act_dir / "SKILL.md").is_file() or (dis_dir / "SKILL.md").is_file()
                     agents_covers_agy = want_agents and (has_disabled_sub or is_single_root)
+                    agy_rule_drift = (want_agy and expect_agy_rule and not agy_rule_exists) or (
+                        not want_agy and agy_rule_exists
+                    )
                     if agents_covers_agy:
-                        agy_drift = has_global_agy
+                        agy_drift = has_global_agy or agy_rule_drift
                     else:
-                        agy_drift = (want_agy and not has_global_agy) or (not want_agy and has_global_agy)
+                        agy_drift = (want_agy and not has_global_agy) or (not want_agy and has_global_agy) or agy_rule_drift
                     if want_agents and has_disabled_sub:
                         agents_drift = act_dir.is_dir() or not has_global_agents
                     else:
@@ -629,11 +638,20 @@ def detect_background_heal_plans(
                     continue
                 p_has_agy = _has_dir_skill_mirror(p_root / ".agent" / "skills", t.id)
                 p_has_agents = _has_dir_skill_mirror(p_root / ".agents" / "skills", t.id)
+                g_agy_rule_exists, _ = has_skill_tool_always_on_rule(t.id, "AGY", home=home)
+                p_agy_rule_exists, _ = has_skill_tool_always_on_rule(
+                    t.id, "AGY", home=home, is_proj=True, proj_root=p_root
+                )
                 if all_subskills_off:
-                    agy_drift = has_global_agy or p_has_agy
+                    agy_drift = has_global_agy or p_has_agy or g_agy_rule_exists or p_agy_rule_exists
                     agents_drift = act_dir.is_dir() or has_global_agents or p_has_agents
                 else:
-                    agy_drift = has_global_agy or (want_agy and not p_has_agy) or (not want_agy and p_has_agy)
+                    p_rule_drift = (
+                        g_agy_rule_exists
+                        or (want_agy and not p_agy_rule_exists)
+                        or (not want_agy and p_agy_rule_exists)
+                    )
+                    agy_drift = has_global_agy or (want_agy and not p_has_agy) or (not want_agy and p_has_agy) or p_rule_drift
                     agents_drift = has_global_agents or (want_agents and not p_has_agents) or (not want_agents and p_has_agents)
             if has_any_copy and (agy_drift or agents_drift):
                 _add(

@@ -1,5 +1,5 @@
 {
-  "version": "1.9.0",
+  "version": "1.9.1",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.9.0 release: adds a global silent exception & native crash guard (recording secret-redacted main/worker tracebacks directly to the Logs tab and aiconomy-crash.log); adds <1ms zero-subprocess stdio package integrity checks to the main Tools table so broken _npx/npm/uv packages immediately surface a WARN badge with 1-click Auto-Heal; adds 1-click permanent installation to %LOCALAPPDATA%\\Programs\\AIconomy, zero-subprocess [MS-SHLLINK] Start Menu & Desktop shortcuts, and Windows startup in system tray (--start-in-tray); and adds automatic project/engine profile matching & linking when Unity projects or Blender open."
+  "changelog": "v1.9.1 release: upgrades Caveman Always-On rules across all modes (Lite -35%, Full -65%, Ultra -75% ultracave) with strict word/fragment caps, line-scoped Auto-Clarity, Bad/Good examples, and Pre-Send Checks so every chat obeys the selected level from message #1 without typing /caveman; and automatically injects/removes composable Always-On activation rules across selected clients (AGY, CDX, CLD, CUR, global or project-scoped) for all enabled skill packs and rules (Superpowers, Blender Skills, Anthropic, Vercel, and custom GitHub rules/packs)."
 }

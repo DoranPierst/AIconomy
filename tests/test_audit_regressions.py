@@ -4930,6 +4930,228 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_v191_full_strength_caveman_and_always_on_skill_rules(self) -> None:
+        """Verify v1.9.1 full-strength Caveman modes + composable Always-On rules for enabled skill packs and rules."""
+        from app.auto_heal import detect_background_heal_plans, execute_background_heal_plan
+        from app.diagnostics import test_tool_connection_e2e, test_tool_for_client_e2e
+        from app.duplicate_detector import scan_duplicate_configs_and_bloat
+        from app.mcp_config import (
+            AGY_ACTIVE_SKILLS_PLUGIN_DIR,
+            AGY_CAVEMAN_PLUGIN_DIR,
+            _build_caveman_rule_markdown,
+            cleanup_removed_project_configs,
+            skill_rule_tags,
+            sync_blender_skills_on_disk,
+            sync_caveman_on_disk,
+            sync_custom_skill_tools_on_disk,
+        )
+        from app.plugins import uninstall_library_tool
+
+        # 1. Full-strength Caveman rules across all 3 modes (Lite / Full / Ultra)
+        lite_md = _build_caveman_rule_markdown(0)
+        full_md = _build_caveman_rule_markdown(1)
+        ultra_md = _build_caveman_rule_markdown(2)
+        for md_txt in (lite_md, full_md, ultra_md):
+            self.assertIn("ALWAYS ON — Turn 1", md_txt)
+            self.assertIn("Scoped Auto-Clarity", md_txt)
+            self.assertIn("Pre-Send Check", md_txt)
+        self.assertIn("Lite (-35%)", lite_md)
+        self.assertIn("max 20 words", full_md)
+        self.assertIn("ultracave", ultra_md)
+        self.assertIn("max 12–15 words", ultra_md)
+
+        # 2. Composable Always-On rules for Caveman + Superpowers + Blender Skills + single-file custom rule
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            home = pathlib.Path(td) / "home"
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir(parents=True)
+            (home / ".cursor").mkdir(parents=True)
+
+            cdx_agents = home / ".codex" / "AGENTS.md"
+            cdx_agents.write_text("# User Custom Codex Rule\nKeep tests deterministic.\n", encoding="utf-8")
+
+            # Install Caveman (Ultra mode = 2)
+            cav_dir = home / ".agents" / "skills" / "caveman"
+            cav_dir.mkdir(parents=True)
+            (cav_dir / "SKILL.md").write_text("---\nname: caveman\n---\n# Caveman\n", encoding="utf-8")
+
+            # Install Superpowers (multi-skill pack with using-superpowers + tdd + disabled subskill)
+            sp_dir = home / ".agents" / "skills" / "superpowers"
+            for sub in ("using-superpowers", "test-driven-development", "brainstorming"):
+                sd = sp_dir / "skills" / sub
+                sd.mkdir(parents=True)
+                (sd / "SKILL.md").write_text(f"---\nname: {sub}\ndescription: {sub}\n---\n# {sub}\n", encoding="utf-8")
+
+            # Install single-file custom rule
+            rule_dir = home / ".agents" / "skills" / "team_style_rule"
+            rule_dir.mkdir(parents=True)
+            (rule_dir / "SKILL.md").write_text(
+                "---\nname: team-style-rule\ndescription: Strict SQL snake_case\n---\nAlways name SQL columns in snake_case.\n",
+                encoding="utf-8",
+            )
+
+            # Install Blender Skills
+            bs_dir = home / ".gemini" / "config" / "plugins" / "blender-skills" / "skills"
+            for sk in ("blender-director", "hard-surface"):
+                (bs_dir / sk).mkdir(parents=True)
+                (bs_dir / sk / "SKILL.md").write_text(f"---\nname: {sk}\n---\n# {sk}\n", encoding="utf-8")
+
+            cat = {t.id: t for t in build_default_catalog()}
+            cav_tool = cat["caveman"]
+            cav_tool.in_workspace = True
+            cav_tool.installed = True
+            cav_tool.enabled = True
+            cav_tool.mode_index = 2
+            cav_tool.clients = {"AGY": True, "CDX": True, "CLD": True, "CUR": True}
+
+            sp_tool = cat["superpowers"]
+            sp_tool.in_workspace = True
+            sp_tool.installed = True
+            sp_tool.enabled = True
+            sp_tool.disabled_subskills = ["brainstorming"]
+            sp_tool.clients = {"AGY": True, "CDX": True, "CLD": True, "CUR": True}
+
+            bs_tool = cat["blender_skills"]
+            bs_tool.in_workspace = True
+            bs_tool.installed = True
+            bs_tool.enabled = True
+            bs_tool.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": True}
+
+            custom_rule = ToolSpec(
+                id="team_style_rule",
+                name="Team Style Rule",
+                category="coding_dev",
+                kind="rule",
+                version="v1.0.0",
+                repo_url="https://github.com/example/team-style-rule",
+                schema_tokens=150,
+                summary="Team SQL rule",
+                details="",
+                when_to_use="",
+                install_cmd="git clone https://github.com/example/team-style-rule",
+                in_workspace=True,
+                installed=True,
+                enabled=True,
+                clients={"AGY": True, "CDX": True, "CLD": False, "CUR": False},
+            )
+
+            sync_caveman_on_disk(cav_tool, runtime_active=True, home_dir=home)
+            sync_blender_skills_on_disk(
+                {"blender-director", "hard-surface"},
+                True,
+                clients=bs_tool.clients,
+                runtime_active=True,
+                home_dir=home,
+            )
+            sync_custom_skill_tools_on_disk([sp_tool, custom_rule], runtime_active=True, home_dir=home)
+
+            agy_cav_md = home / ".gemini" / "config" / "plugins" / AGY_CAVEMAN_PLUGIN_DIR / "rules" / "AGENTS.md"
+            agy_act_md = home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR / "rules" / "AGENTS.md"
+            self.assertTrue(agy_cav_md.is_file())
+            self.assertIn("ultracave", agy_cav_md.read_text(encoding="utf-8"))
+            self.assertTrue(agy_act_md.is_file())
+
+            act_txt = agy_act_md.read_text(encoding="utf-8")
+            for tid in ("blender_skills", "superpowers", "team_style_rule"):
+                b_tag, e_tag = skill_rule_tags(tid)
+                self.assertIn(b_tag, act_txt)
+                self.assertIn(e_tag, act_txt)
+            # Active skills included, disabled sub-skill excluded, single-file rule body embedded verbatim
+            self.assertIn("`using-superpowers`", act_txt)
+            self.assertIn("`test-driven-development`", act_txt)
+            self.assertNotIn("`brainstorming`", act_txt)
+            self.assertIn("`blender-director`", act_txt)
+            self.assertIn("Always name SQL columns in snake_case.", act_txt)
+
+            # Codex AGENTS.md preserves user rule + Caveman + all 3 skill blocks without clobbering
+            cdx_txt = cdx_agents.read_text(encoding="utf-8")
+            self.assertIn("Keep tests deterministic.", cdx_txt)
+            self.assertIn(CAVEMAN_RULE_BEGIN_TAG, cdx_txt)
+            for tid in ("blender_skills", "superpowers", "team_style_rule"):
+                self.assertIn(skill_rule_tags(tid)[0], cdx_txt)
+
+            # Cursor rules created ONLY for enabled CUR tools (caveman, superpowers, blender_skills; NOT team_style_rule)
+            self.assertTrue((home / ".cursor" / "rules" / "aiconomy-caveman.mdc").is_file())
+            self.assertTrue((home / ".cursor" / "rules" / "aiconomy-skill-superpowers.mdc").is_file())
+            self.assertTrue((home / ".cursor" / "rules" / "aiconomy-skill-blender_skills.mdc").is_file())
+            self.assertFalse((home / ".cursor" / "rules" / "aiconomy-skill-team_style_rule.mdc").exists())
+
+            # Duplicate detector must treat `aiconomy-active-skills` as AIconomy-managed (0 false positives)
+            dup_rep = scan_duplicate_configs_and_bloat(
+                [cav_tool, sp_tool, bs_tool, custom_rule], lang="tr", home_dir=home
+            )
+            self.assertFalse(any(AGY_ACTIVE_SKILLS_PLUGIN_DIR in i.native_plugin_id for i in dup_rep.issues))
+
+            # Per-client E2E diagnostics pass across AGY + CDX (including 2x-AGY deduped Blender Skills!)
+            vault = WindowsDpapiVault(pathlib.Path(td) / "v.json")
+            for t_chk, sk_n in ((sp_tool, 0), (custom_rule, 0), (bs_tool, 2)):
+                for c_code in ("AGY", "CDX"):
+                    ok_c, _, msg_c, _, badge_c = test_tool_for_client_e2e(
+                        t_chk, c_code, vault, {}, active_skills_count=sk_n, runtime_active=True, lang="tr", home_dir=home
+                    )
+                    self.assertTrue(ok_c, f"{t_chk.id}/{c_code}: {msg_c}")
+                    self.assertEqual(badge_c, "pass")
+
+            # Deleting AGY Always-On skill rule triggers diagnostics failure + background Auto-Heal plan -> heals cleanly
+            agy_act_md.unlink()
+            self.assertFalse(test_tool_connection_e2e(sp_tool, vault, {}, lang="tr", home_dir=home)[0])
+            plans = detect_background_heal_plans(
+                [sp_tool],
+                {},
+                [(sp_tool.id, True, "ok", "OK", 1, "", "")],
+                runtime_running=True,
+                lang="tr",
+                home_dir=home,
+            )
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].action_id, "sync_skills_mirror")
+            with mock.patch("pathlib.Path.home", return_value=home):
+                h_ok, _, _ = execute_background_heal_plan(
+                    plans[0], [sp_tool], set(), {}, vault, lang="tr", runtime_active=True
+                )
+            self.assertTrue(h_ok)
+            self.assertTrue(test_tool_connection_e2e(sp_tool, vault, {}, lang="tr", home_dir=home)[0])
+
+            # Project-scoped switch + cleanup_removed_project_configs + full stop cleanup
+            proj_dir = pathlib.Path(td) / "ProjAlpha"
+            proj_dir.mkdir()
+            pmap = {"ProjAlpha": str(proj_dir)}
+            custom_rule.project_scope = "ProjAlpha"
+            sync_custom_skill_tools_on_disk([custom_rule], runtime_active=True, projects_map=pmap, home_dir=home)
+            self.assertNotIn(skill_rule_tags("team_style_rule")[0], agy_act_md.read_text(encoding="utf-8"))
+            self.assertTrue(
+                (proj_dir / ".agents" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR / "rules" / "AGENTS.md").is_file()
+            )
+            cleanup_removed_project_configs(proj_dir, [custom_rule], lang="tr")
+            self.assertFalse((proj_dir / ".agents" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR).exists())
+            self.assertFalse((proj_dir / "AGENTS.md").exists())
+
+            # Stopping all tools removes all skill blocks and deletes `aiconomy-active-skills` bundle cleanly
+            sync_blender_skills_on_disk(
+                {"blender-director", "hard-surface"},
+                True,
+                clients=bs_tool.clients,
+                runtime_active=False,
+                home_dir=home,
+            )
+            sync_custom_skill_tools_on_disk(
+                [sp_tool, custom_rule], runtime_active=False, projects_map=pmap, home_dir=home
+            )
+            self.assertFalse((home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR).exists())
+            self.assertFalse((home / ".cursor" / "rules" / "aiconomy-skill-superpowers.mdc").exists())
+            self.assertIn("Keep tests deterministic.", cdx_agents.read_text(encoding="utf-8"))
+            for tid in ("blender_skills", "superpowers", "team_style_rule"):
+                self.assertNotIn(skill_rule_tags(tid)[0], cdx_agents.read_text(encoding="utf-8"))
+
+            # Uninstalling a skill pack also wipes any leftover Always-On rule block
+            sync_custom_skill_tools_on_disk([sp_tool], runtime_active=True, home_dir=home)
+            self.assertTrue(agy_act_md.is_file())
+            with mock.patch("pathlib.Path.home", return_value=home):
+                ok_un, _, _ = uninstall_library_tool(sp_tool, lang="tr")
+            self.assertTrue(ok_un)
+            self.assertFalse((home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

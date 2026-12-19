@@ -28,6 +28,7 @@ from .mcp_config import (
     CAVEMAN_RULE_BEGIN_TAG,
     build_effective_stdio_spec,
     discover_custom_skill_pack_items,
+    has_skill_tool_always_on_rule,
     is_tool_credential_ready,
 )
 from .oauth import get_oauth_spec, supports_oauth
@@ -431,6 +432,10 @@ def test_tool_connection_e2e(
             p_base = pathlib.Path(projects_map[tool.project_scope])
             has_agy = _has_skill_mirror_in_root(p_base / ".agent" / "skills", tool.id)
             has_agents = _has_skill_mirror_in_root(p_base / ".agents" / "skills", tool.id)
+            agy_rule_exists, agy_rule_path = has_skill_tool_always_on_rule(
+                tool.id, "AGY", home=home, is_proj=True, proj_root=p_base
+            )
+            agy_rule_ok = agy_rule_exists
             act_dir = p_base / ".agents" / "skills" / tool.id
             agy_ref = p_base / ".agent" / "skills" / tool.id
         else:
@@ -440,9 +445,12 @@ def test_tool_connection_e2e(
             is_single_root = (base_act_dir / "SKILL.md").is_file() or (base_dis_dir / "SKILL.md").is_file()
             agents_covers_agy = bool(want_agents and has_agents and (bool(dis_sub_set) or is_single_root))
             has_agy = has_direct_agy or agents_covers_agy
+            expect_agy_rule = (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+            agy_rule_exists, agy_rule_path = has_skill_tool_always_on_rule(tool.id, "AGY", home=home)
+            agy_rule_ok = (not expect_agy_rule) or agy_rule_exists
             agy_ref = home / ".gemini" / "config" / "skills" / tool.id
         ms = max(1, int((time.perf_counter() - t0) * 1000))
-        if all_subskills_off and not has_agy and not has_agents:
+        if all_subskills_off and not has_agy and not has_agents and not agy_rule_exists:
             lbl = "0 aktif alt skill (tümü kapalı)" if is_tr else "0 active sub-skills (all disabled)"
             return True, ms, lbl, str(base_dis_dir)
         if not want_agy and not want_agents:
@@ -453,13 +461,14 @@ def test_tool_connection_e2e(
                 else ("No clients selected (ready on disk)" if has_repo else "Skill not installed")
             )
             return has_repo, (ms if has_repo else -1), lbl, str(base_dis_dir if base_dis_dir.is_dir() else base_act_dir)
-        if want_agy and not has_agy:
+        if want_agy and (not has_agy or not agy_rule_ok):
             lbl = "AGY skill senkronu eksik" if is_tr else "AGY skill mirror missing"
-            return False, -1, lbl, str(agy_ref)
+            det_ref = agy_rule_path if (has_agy and not agy_rule_ok) else agy_ref
+            return False, -1, lbl, str(det_ref)
         if want_agents and not has_agents:
             lbl = "Skill dizini eksik" if is_tr else "Skill directory missing"
             return False, -1, lbl, str(act_dir)
-        ok = (want_agy and has_agy) or (want_agents and has_agents)
+        ok = (want_agy and has_agy and agy_rule_ok) or (want_agents and has_agents)
         lbl = ("Skill doğrulandı" if ok else "Skill kurulu değil") if is_tr else ("Skill verified" if ok else "Skill not installed")
         return (ok, ms if ok else -1, lbl, str(act_dir if act_dir.exists() else agy_ref))
 
@@ -1583,23 +1592,36 @@ def test_tool_for_client_e2e(
     if tool.id == "blender_skills":
         ms = max(1, int((time.perf_counter() - t0) * 1000))
         is_global = tool.project_scope == "GLOBAL" or not projects_map or tool.project_scope not in projects_map
+        want_agents_any = any(bool(tool.clients.get(p, False)) for p in ("CDX", "CLD", "CUR"))
+        p_base = None if is_global else pathlib.Path(projects_map[tool.project_scope])
+        rule_exists, rule_path = has_skill_tool_always_on_rule(
+            "blender_skills",
+            code,
+            home=home,
+            is_proj=not is_global,
+            proj_root=p_base,
+        )
+        ag_root = home / ".agents" / "skills"
+        shared_agents_bs = ag_root.is_dir() and any(
+            d.is_dir() and d.name.startswith("blender-skills__") for d in ag_root.iterdir()
+        )
         if is_global:
             if code == "AGY":
                 plugin_skills = home / ".gemini" / "config" / "plugins" / "blender-skills" / "skills"
-                exists_for_client = plugin_skills.is_dir() and any(
+                direct_exists = plugin_skills.is_dir() and any(
                     d.is_dir() and d.name != "references" for d in plugin_skills.iterdir()
                 )
-                target_path_str = str(plugin_skills)
+                agy_deduped = bool(want_agents_any and shared_agents_bs)
+                exists_for_client = direct_exists or (agy_deduped if client_allowed else False)
+                target_path_str = str(plugin_skills if (direct_exists or not agy_deduped) else (ag_root / "blender-skills__*"))
             else:
-                ag_root = home / ".agents" / "skills"
-                exists_for_client = ag_root.is_dir() and any(
-                    d.is_dir() and d.name.startswith("blender-skills__") for d in ag_root.iterdir()
-                )
+                direct_exists = shared_agents_bs
+                exists_for_client = direct_exists
                 target_path_str = str(ag_root / "blender-skills__*")
         else:
             rel_sub = (".agent", "skills") if code == "AGY" else (".agents", "skills")
-            p_skills = pathlib.Path(projects_map[tool.project_scope]).joinpath(*rel_sub)
-            exists_for_client = False
+            p_skills = p_base.joinpath(*rel_sub) if p_base is not None else home / ".agents" / "skills"
+            direct_exists = False
             if p_skills.is_dir():
                 for d in p_skills.iterdir():
                     mfile = d / ".aiconomy_managed"
@@ -1607,12 +1629,20 @@ def test_tool_for_client_e2e(
                         continue
                     mtxt = mfile.read_text(encoding="utf-8", errors="ignore").strip()
                     if ":" not in mtxt or mtxt.split(":", 1)[1].strip() == "blender_skills":
-                        exists_for_client = True
+                        direct_exists = True
                         break
+            exists_for_client = direct_exists
             target_path_str = str(p_skills)
 
         if not client_allowed:
-            if exists_for_client and shared_agent_peers and runtime_active:
+            if rule_exists:
+                lbl = (
+                    f"Sızıntı: {code} kapalı ama Blender kuralı hâlâ aktif!"
+                    if is_tr
+                    else f"Leak: {code} disabled but Blender rule is still active!"
+                )
+                return False, ms, lbl, str(rule_path), "fail"
+            if direct_exists and shared_agent_peers and runtime_active:
                 peers_s = "/".join(shared_agent_peers)
                 lbl = (
                     f"{code} için kapalı (ortak .agents/skills {peers_s} için aktif)"
@@ -1620,7 +1650,7 @@ def test_tool_for_client_e2e(
                     else f"Disabled for {code} (shared .agents/skills active for {peers_s})"
                 )
                 return True, ms, lbl, target_path_str, "off_client"
-            if exists_for_client:
+            if direct_exists:
                 lbl = (
                     f"Sızıntı: {code} kapalı ama Blender skill'leri hâlâ aktif!"
                     if is_tr
@@ -1630,21 +1660,40 @@ def test_tool_for_client_e2e(
             lbl = f"{code} için kapalı (doğrulandı)" if is_tr else f"Disabled for {code} (verified)"
             return True, ms, lbl, target_path_str, "off_client"
         if not runtime_active:
-            if exists_for_client:
+            if direct_exists or (code == "AGY" and is_global and shared_agents_bs) or rule_exists:
                 lbl = (
                     f"Uyarı: Durduruldu ama {code} Blender skill'leri hâlâ aktif!"
                     if is_tr
                     else f"Warning: Stopped but {code} Blender skills still active!"
                 )
-                return False, ms, lbl, target_path_str, "fail"
-            return _check_dry_run_readiness(tool, vault, projects_map, active_skills_count, lang=lang)
-        if exists_for_client:
+                return False, ms, lbl, f"{target_path_str} | {rule_path}", "fail"
+            return _check_dry_run_readiness(
+                tool, vault, projects_map, active_skills_count, lang=lang, home_dir=home
+            )
+        expect_agy_rule = (not is_global) or (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+        expect_client_rule = (
+            expect_agy_rule
+            if code == "AGY"
+            else (
+                (not is_global)
+                or ((home / ".cursor").is_dir() if code == "CUR" else rule_path.parent.is_dir())
+            )
+        )
+        rule_ok = (active_skills_count <= 0) or rule_exists or (not expect_client_rule)
+        if exists_for_client and rule_ok:
             lbl = (
                 f"{code} için {active_skills_count}/94 skill aktif"
                 if is_tr
                 else f"{active_skills_count}/94 skills active for {code}"
             )
-            return True, ms, lbl, target_path_str, "pass"
+            return True, ms, lbl, f"{rule_path} | {target_path_str}", "pass"
+        if exists_for_client and not rule_ok:
+            lbl = (
+                f"{code} Always-On kuralı eksik!"
+                if is_tr
+                else f"Missing {code} Always-On skill rule!"
+            )
+            return False, -1, lbl, str(rule_path), "fail"
         return False, -1, ("Aktif Blender skill bulunamadı" if is_tr else "No active Blender skills found"), target_path_str, "fail"
 
     if _is_custom_skill_tool(tool):
@@ -1666,9 +1715,18 @@ def test_tool_for_client_e2e(
             if disc_items and all(it["id"] in dis_sub_set for it in disc_items):
                 all_subskills_off = True
 
-        if is_proj:
+        p_base = pathlib.Path(projects_map[tool.project_scope]) if is_proj else None
+        rule_exists, rule_path = has_skill_tool_always_on_rule(
+            tool.id,
+            code,
+            home=home,
+            is_proj=is_proj,
+            proj_root=p_base,
+        )
+
+        if is_proj and p_base is not None:
             rel_sub = (".agent", "skills") if code == "AGY" else (".agents", "skills")
-            p_skills = pathlib.Path(projects_map[tool.project_scope]).joinpath(*rel_sub)
+            p_skills = p_base.joinpath(*rel_sub)
             direct_exists = _has_skill_mirror_in_root(p_skills, tool.id)
             exists_for_client = direct_exists
             target_desc = str(p_skills / tool.id)
@@ -1689,6 +1747,13 @@ def test_tool_for_client_e2e(
             target_desc = str(base_act_dir if base_act_dir.is_dir() else (home / ".agents" / "skills"))
 
         if not client_allowed:
+            if rule_exists:
+                lbl = (
+                    f"Sızıntı: {code} kapalı ama Always-On skill kuralı hâlâ aktif!"
+                    if is_tr
+                    else f"Leak: {code} disabled but Always-On skill rule is still active!"
+                )
+                return False, ms, lbl, str(rule_path), "fail"
             if direct_exists and shared_agent_peers and runtime_active:
                 peers_s = "/".join(shared_agent_peers)
                 lbl = (
@@ -1706,8 +1771,10 @@ def test_tool_for_client_e2e(
                 return False, ms, lbl, target_desc, "fail"
             return True, ms, (f"{code} için kapalı (doğrulandı)" if is_tr else f"Disabled for {code} (verified)"), target_desc, "off_client"
         if not runtime_active:
-            stopped_leak = direct_exists or (
-                code == "AGY" and not is_proj and _has_skill_mirror_in_root(home / ".agents" / "skills", tool.id)
+            stopped_leak = (
+                direct_exists
+                or rule_exists
+                or (code == "AGY" and not is_proj and _has_skill_mirror_in_root(home / ".agents" / "skills", tool.id))
             )
             if stopped_leak:
                 lbl = (
@@ -1715,19 +1782,31 @@ def test_tool_for_client_e2e(
                     if is_tr
                     else f"Warning: Stopped but {code} skill folder still active!"
                 )
-                return False, ms, lbl, target_desc, "fail"
+                return False, ms, lbl, f"{target_desc} | {rule_path}", "fail"
             return _check_dry_run_readiness(
                 tool, vault, projects_map, active_skills_count, lang=lang, home_dir=home
             )
-        if all_subskills_off and not direct_exists:
+        if all_subskills_off and not direct_exists and not rule_exists:
             lbl = (
                 f"{code} için 0 aktif alt skill (tümü kapalı)"
                 if is_tr
                 else f"0 active sub-skills for {code} (all disabled)"
             )
             return True, ms, lbl, str(base_dis_dir), "pass"
-        if exists_for_client:
-            return True, ms, (f"{code} skill doğrulandı" if is_tr else f"{code} skill verified"), target_desc, "pass"
+        expect_agy_rule = is_proj or (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+        expect_client_rule = (
+            expect_agy_rule
+            if code == "AGY"
+            else (
+                is_proj
+                or ((home / ".cursor").is_dir() if code == "CUR" else rule_path.parent.is_dir())
+            )
+        )
+        rule_ok = all_subskills_off or rule_exists or (not expect_client_rule)
+        if exists_for_client and rule_ok:
+            return True, ms, (f"{code} Kural + Skill doğrulandı" if is_tr else f"{code} Rule + Skill verified"), f"{rule_path} | {target_desc}", "pass"
+        if exists_for_client and not rule_ok:
+            return False, -1, (f"{code} Always-On skill kuralı eksik!" if is_tr else f"Missing {code} Always-On skill rule!"), str(rule_path), "fail"
         return False, -1, (f"{code} skill dizininde eksik!" if is_tr else f"Missing in {code} skills directory!"), target_desc, "fail"
 
     # CLI-only tools (no MCP server key)

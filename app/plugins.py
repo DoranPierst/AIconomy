@@ -21,11 +21,11 @@ from .catalog import ToolSpec
 from .host_apps import NO_WINDOW
 from .mcp_bridge import _prepare_windows_batch_invocation
 from .mcp_config import (
-    _clean_managed_skills_in_dir,
     _dedupe_yaml_frontmatter_keys,
     _force_rmtree,
-    _remove_agy_skill_mirrors,
+    sync_blender_skills_on_disk,
     sync_caveman_on_disk,
+    sync_custom_skill_tools_on_disk,
 )
 from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 from .updater import get_current_app_version, parse_semver, resolve_github_latest_release_web
@@ -1756,11 +1756,13 @@ def uninstall_library_tool(
             target_root = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "blender-skills"
             if target_root.exists():
                 _force_rmtree(target_root)
-            _clean_managed_skills_in_dir(pathlib.Path.home() / ".agents" / "skills", prefix="blender-skills__")
-            if projects_map:
-                for p_str in projects_map.values():
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id="blender_skills")
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id="blender_skills")
+            sync_blender_skills_on_disk(
+                set(),
+                False,
+                lang=lang,
+                runtime_active=False,
+                projects_map=projects_map,
+            )
             msg = "Blender Skills diskten kaldırıldı." if is_tr else "Uninstalled Blender Skills from disk."
             return True, msg, str(target_root)
 
@@ -1823,13 +1825,12 @@ def uninstall_library_tool(
                 p = agents_root / sub / tool.id
                 if p.exists():
                     _force_rmtree(p)
-            _clean_managed_skills_in_dir(agents_root / "skills", owner_id=tool.id)
-            _remove_agy_skill_mirrors(agents_root / "skills", tool.id)
-            _remove_agy_skill_mirrors(pathlib.Path.home() / ".gemini" / "config" / "skills", tool.id)
-            if projects_map:
-                for p_str in projects_map.values():
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agent" / "skills", owner_id=tool.id)
-                    _clean_managed_skills_in_dir(pathlib.Path(p_str) / ".agents" / "skills", owner_id=tool.id)
+            sync_custom_skill_tools_on_disk(
+                [tool],
+                lang=lang,
+                runtime_active=False,
+                projects_map=projects_map,
+            )
             dest_dir = agents_root / "skills" / tool.id
             msg = f"Skill klasörü silindi: {dest_dir}" if is_tr else f"Removed skill folder: {dest_dir}"
             return True, msg, str(dest_dir)

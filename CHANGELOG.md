@@ -2,6 +2,18 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.9.1] - 2026-12-19
+
+Full-strength Always-On `Caveman` (`Lite` / `Full` / `Ultra` `ultracave`) enforcement from message #1 and automatic composable Always-On activation rules for all enabled skill packs and rules (`Superpowers`, `Blender Skills`, `Anthropic Official Skills`, `Vercel Agent Skills`, and custom GitHub rules/packs).
+
+- **Full-Strength Turn-1 `Caveman` Ruleset (`app/mcp_config.py`, `app/auto_heal.py`):**
+  - Upgraded `_build_caveman_rule_markdown()` from a brief summary to the complete official `caveman` / `ultracave` structural ruleset matching the user's selected mode (`Lite -35%`, `Full -65%` max 20 words/line, `Ultra -75%` stripped-grammar telegraphic fragments & max 12–15 words/bullet), complete with Bad/Good examples, bounded tool narration, and a Pre-Send Check.
+  - Scoped Auto-Clarity strictly to the specific warning/confirmation/question sentence so ending a reply with a question never drops Caveman compression across preceding explanation bullets.
+- **Automatic Composable Always-On Rules for All Enabled Skills & Rules (`app/mcp_config.py`, `app/diagnostics.py`, `app/auto_heal.py`, `app/duplicate_detector.py`, `app/plugins.py`):**
+  - Added keyed per-tool Always-On rule blocks (`<!-- BEGIN AICONOMY SKILL RULE: <id> --> ... <!-- END AICONOMY SKILL RULE: <id> -->`) synced automatically across selected AI clients (`AGY` `aiconomy-active-skills/rules/AGENTS.md`, `CDX` `AGENTS.md`, `CLD` `CLAUDE.md`, `CUR` `aiconomy-skill-<id>.mdc`) in both `GLOBAL` and project scopes whenever a skill pack or rule is enabled and started — and removed cleanly on stop, disable, or uninstall.
+  - Embeds single-file `rule` `SKILL.md` bodies directly for zero-latency turn-1 execution, while generating compact active-skill & router directives (e.g. `using-superpowers`, `blender-director`) for multi-skill packs without context bloat.
+  - Extended per-client E2E diagnostics (including 2x-AGY deduplicated `Blender Skills`) and background Auto-Heal to detect and repair missing or leaked Always-On skill rule blocks automatically.
+
 ## [1.9.0] - 2026-12-19
 
 Global silent exception & crash guard, `<1ms` main-table stdio package integrity probes, Bitdefender-safe 1-click permanent Windows installation (`%LOCALAPPDATA%\Programs\AIconomy`) with zero-subprocess `.lnk` shortcuts & tray autostart, and project/engine-based automatic profile matching.

@@ -23,6 +23,7 @@ from typing import Any
 
 from .catalog import ToolSpec
 from .mcp_config import (
+    AGY_ACTIVE_SKILLS_PLUGIN_DIR,
     AGY_CAVEMAN_PLUGIN_DIR,
     AGY_SCOPED_MCP_PLUGIN_DIR,
     _AGY_SKILL_MARKER,
@@ -44,7 +45,9 @@ DEFAULT_SKILL_ESTIMATED_TOKENS = 180
 _GENERIC_SKILL_PARENTS = frozenset({"skills", "skill", "rules", "agents", "plugins", ".", ""})
 _PROTECTED_INTERNAL_FILENAMES = frozenset({"config.json", "settings.json"})
 _CLEANABLE_MCP_FILENAMES = frozenset({"mcp_config.json", "config.toml", ".claude.json", "mcp.json", ".mcp.json"})
-_AICONOMY_MANAGED_PLUGIN_DIRS = frozenset({AGY_CAVEMAN_PLUGIN_DIR, AGY_SCOPED_MCP_PLUGIN_DIR})
+_AICONOMY_MANAGED_PLUGIN_DIRS = frozenset(
+    {AGY_ACTIVE_SKILLS_PLUGIN_DIR, AGY_CAVEMAN_PLUGIN_DIR, AGY_SCOPED_MCP_PLUGIN_DIR}
+)
 
 
 @dataclasses.dataclass
