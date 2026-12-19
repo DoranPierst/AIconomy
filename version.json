@@ -1,5 +1,5 @@
 {
-  "version": "1.8.6",
+  "version": "1.8.7",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.6 release: fixes post-update auto-relaunch on Windows by replacing the PowerShell ConsoleHost chain with direct Win32 CreateProcessW relaunching (--post-update-relaunch), pre-rename bootloader PID tracking, single-instance mutex shutdown-race retries, and automatic .exe.old cleanup across Unicode/Turkish folder paths; eliminates the 3-4s blank startup freeze with an instant (<120ms) native C-bootloader splash tracking real DLL extraction (2% -> 54%) and seamless zero-delay handoff to Qt StartupSplashScreen (55% -> 100%); stamps official Windows PE VSVersionInfo metadata with upx=False to reduce antivirus false positives."
+  "changelog": "v1.8.7 release: detects and auto-heals corrupted _npx/<hash> cache entries missing declared bin/main entrypoints (such as missing dist/server.js) during stdio diagnostics and retries cleanly; purges stale _npx package caches automatically on Auto-Heal repair, npm install, upgrade, and uninstall; distinguishes early Windows cmd.exe batch crashes (exit code != 0) from true 30s stdio handshake timeouts; persists upgraded uvx/npx version pins across restarts with repo_url state binding while normalizing stale pre-migration state versions; and filters non-SemVer monorepo commit-SHA tags from plugin update badges."
 }

@@ -45,6 +45,74 @@ _LEGACY_FILES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _has_explicit_package_pin(tool: ToolSpec) -> bool:
+    if tool.mcp_command == "npx":
+        return any((not a.startswith("-")) and "@" in a.lstrip("@") for a in (tool.mcp_args or []))
+    if tool.mcp_command == "uvx":
+        return any((not a.startswith("-")) and "==" in a for a in (tool.mcp_args or []))
+    return False
+
+
+def _resolve_builtin_tool_version_on_load(
+    tool: ToolSpec,
+    tdata: dict[str, Any],
+    projects_map: dict[str, str],
+    *,
+    appdata_dir: pathlib.Path | None = None,
+    home_dir: pathlib.Path | None = None,
+    npx_roots: list[pathlib.Path] | None = None,
+) -> tuple[str, bool]:
+    """Resolve a built-in tool's persisted version while healing stale pre-migration versions and honoring disk upgrades."""
+    from .plugins import _format_version_tag, detect_verified_disk_version
+    from .updater import parse_semver
+
+    catalog_ver = tool.version
+    saved_ver = str(tdata.get("version", "") or "").strip()
+    saved_repo = str(tdata.get("repo_url", "") or "").strip()
+    cur_repo = (tool.repo_url or "").strip()
+    repo_matches = bool(saved_repo and cur_repo and saved_repo.rstrip("/").lower() == cur_repo.rstrip("/").lower())
+    repo_changed = bool(saved_repo and cur_repo and not repo_matches)
+
+    if repo_changed:
+        disk_ver = detect_verified_disk_version(
+            tool,
+            appdata_dir=appdata_dir,
+            projects_map=projects_map,
+            home_dir=home_dir,
+            npx_roots=npx_roots,
+        )
+        return (_format_version_tag(disk_ver) if disk_ver else catalog_ver, True)
+
+    if not saved_ver or saved_ver.lstrip("vV") == catalog_ver.lstrip("vV"):
+        return (catalog_ver, False)
+
+    if repo_matches:
+        if parse_semver(saved_ver) < parse_semver(catalog_ver):
+            return (catalog_ver, True)
+        return (_format_version_tag(saved_ver), False)
+
+    disk_ver = detect_verified_disk_version(
+        tool,
+        appdata_dir=appdata_dir,
+        projects_map=projects_map,
+        home_dir=home_dir,
+        npx_roots=npx_roots,
+    )
+    if disk_ver:
+        best = _format_version_tag(disk_ver) if parse_semver(disk_ver) >= parse_semver(catalog_ver) else catalog_ver
+        return (best, best != saved_ver)
+
+    if (_has_explicit_package_pin(tool) or tool.id == "trellis") and (
+        parse_semver(saved_ver)[0][0] > parse_semver(catalog_ver)[0][0]
+    ):
+        return (catalog_ver, True)
+
+    if parse_semver(saved_ver) < parse_semver(catalog_ver):
+        return (catalog_ver, True)
+
+    return (_format_version_tag(saved_ver), False)
+
+
 def migrate_legacy_data_files(data_dir: pathlib.Path) -> None:
     """Copy legacy v1.3.x data filenames to clean AIconomy filenames once (non-destructive)."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -863,6 +931,10 @@ class StateStore:
         self,
         tools: list[ToolSpec],
         vault: WindowsDpapiVault | None = None,
+        *,
+        appdata_dir: pathlib.Path | None = None,
+        home_dir: pathlib.Path | None = None,
+        npx_roots: list[pathlib.Path] | None = None,
     ) -> tuple[set[str], dict[str, Any]]:
         with self._store_lock:
             eff_vault = vault or self.vault
@@ -969,7 +1041,20 @@ class StateStore:
                         p_int = int(t.param_value)
                         if 1 <= p_int <= 65535:
                             t.port = p_int
-                    t.version = str(tdata.get("version", t.version))
+                    resolved_ver, ver_migrated = _resolve_builtin_tool_version_on_load(
+                        t,
+                        tdata,
+                        merged_projs,
+                        appdata_dir=appdata_dir,
+                        home_dir=home_dir,
+                        npx_roots=npx_roots,
+                    )
+                    t.version = resolved_ver
+                    if ver_migrated:
+                        scrubbed_any = True
+                    from .plugins import sync_pinned_version_on_tool
+
+                    sync_pinned_version_on_tool(t, t.version)
                     opt_map = tdata.get("options", {})
                     if isinstance(opt_map, dict):
                         for opt in t.options:
@@ -1099,6 +1184,7 @@ class StateStore:
                 entry: dict[str, Any] = {
                     "name": t.name,
                     "version": t.version,
+                    "repo_url": t.repo_url,
                     "in_workspace": bool(getattr(t, "in_workspace", True)),
                     "installed": bool(getattr(t, "installed", getattr(t, "in_workspace", True))),
                     "auth_mode": str(getattr(t, "auth_mode", "key")),

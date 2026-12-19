@@ -805,6 +805,11 @@ def execute_background_heal_plan(
                 return False, ("Kurulacak araç bulunamadı." if is_tr else "Tool to install not found."), plan.tool_id
             ok_i, _ver, i_msg, i_raw = install_library_tool(tool, active_skills, lang=lang)
             if ok_i:
+                if _ver:
+                    from .plugins import _format_version_tag, sync_pinned_version_on_tool
+
+                    tool.version = _format_version_tag(_ver)
+                    sync_pinned_version_on_tool(tool, _ver)
                 sync_mcp_json_clients(tools, vault, projects_map, lang=lang, runtime_active=runtime_active)
                 sync_custom_skill_tools_on_disk(
                     [tool], lang=lang, runtime_active=runtime_active, projects_map=projects_map

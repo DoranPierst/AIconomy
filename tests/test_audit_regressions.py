@@ -4476,6 +4476,180 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_v187_npx_cache_heal_pin_persistence_and_tag_guards(self) -> None:
+        """Verify v1.8.7 corrupt _npx bin/main recovery, purge on heal/install, early cmd crash exit code, pin persistence, and SemVer tag filtering."""
+        from app.diagnostics import (
+            _is_npx_cache_entry_corrupt,
+            _prune_corrupt_npx_cache_dirs,
+            _run_stdio_handshake,
+            _try_clean_corrupt_npx_cache,
+        )
+        from app.plugins import (
+            _extract_clean_semver_tag,
+            _format_version_tag,
+            _read_npx_cached_version,
+            check_single_tool_update,
+            purge_npx_package_cache,
+        )
+
+        # 1. Corrupt _npx/<hash> missing bin target (`dist/server.js`) detected & pruned while healthy sibling survives
+        with tempfile.TemporaryDirectory() as td:
+            npx_root = pathlib.Path(td) / "npm-cache" / "_npx"
+            broken = npx_root / "257969ecb0d5f17c"
+            broken_pkg = broken / "node_modules" / "3d-asset-processing-mcp"
+            (broken_pkg / "dist").mkdir(parents=True)
+            (broken / "package.json").write_text(
+                '{"dependencies":{"3d-asset-processing-mcp":"0.0.1-beta.6"}}',
+                encoding="utf-8",
+            )
+            (broken_pkg / "package.json").write_text(
+                '{"name":"3d-asset-processing-mcp","version":"0.0.1-beta.6","bin":{"3d-asset-processing-mcp":"./dist/server.js"}}',
+                encoding="utf-8",
+            )
+            (broken_pkg / "dist" / "server.d.ts").write_text("export {};\n", encoding="utf-8")
+
+            healthy = npx_root / "aabbccdd11223344"
+            healthy_pkg = healthy / "node_modules" / "3d-asset-processing-mcp"
+            (healthy_pkg / "dist").mkdir(parents=True)
+            (healthy / "package.json").write_text(
+                '{"dependencies":{"3d-asset-processing-mcp":"0.0.1-beta.6"}}',
+                encoding="utf-8",
+            )
+            (healthy_pkg / "package.json").write_text(
+                '{"name":"3d-asset-processing-mcp","version":"0.0.1-beta.6","bin":{"3d-asset-processing-mcp":"./dist/server.js"}}',
+                encoding="utf-8",
+            )
+            (healthy_pkg / "dist" / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+
+            self.assertTrue(_is_npx_cache_entry_corrupt(broken))
+            self.assertFalse(_is_npx_cache_entry_corrupt(healthy))
+            self.assertEqual(_read_npx_cached_version("3d-asset-processing-mcp", npx_roots=[npx_root]), "0.0.1-beta.6")
+
+            removed = _prune_corrupt_npx_cache_dirs([npx_root], min_age_s=0.0)
+            self.assertEqual(removed, 1)
+            self.assertFalse(broken.exists())
+            self.assertTrue(healthy.exists())
+
+            # 2. _try_clean_corrupt_npx_cache cleans MODULE_NOT_FOUND / Cannot find module inside _npx/<hash>
+            broken2 = npx_root / "deadbeef99887766"
+            (broken2 / "node_modules" / "3d-asset-processing-mcp").mkdir(parents=True)
+            err_trace = (
+                "node:internal/modules/cjs/loader:1568\n"
+                f"Error: Cannot find module '{broken2 / 'node_modules' / '3d-asset-processing-mcp' / 'dist' / 'server.js'}'\n"
+            )
+            self.assertTrue(_try_clean_corrupt_npx_cache(err_trace))
+            self.assertFalse(broken2.exists())
+            self.assertTrue(healthy.exists())
+
+            # 3. purge_npx_package_cache evicts only target package cache, preserving unrelated packages
+            other = npx_root / "1122334455667788"
+            other_pkg = other / "node_modules" / "@upstash" / "context7-mcp"
+            other_pkg.mkdir(parents=True)
+            (other / "package.json").write_text('{"dependencies":{"@upstash/context7-mcp":"1.0.0"}}', encoding="utf-8")
+            (other_pkg / "package.json").write_text('{"name":"@upstash/context7-mcp","version":"1.0.0"}', encoding="utf-8")
+
+            evicted = purge_npx_package_cache("3d-asset-processing-mcp", npx_roots=[npx_root])
+            self.assertEqual(evicted, 1)
+            self.assertFalse(healthy.exists())
+            self.assertTrue(other.exists())
+
+        # 4. Early crash (stdout EOF before timeout while cmd wrapper exits 1) reports exit code, NEVER fake timeout
+        import io
+        import time as _t
+
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 99999999
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = io.StringIO("")
+        fake_proc.stderr = io.StringIO("Error: Cannot find module 'server.js'\n")
+        fake_proc.poll.return_value = None  # Simulates cmd.exe wrapper still tearing down right at stdout EOF
+        fake_proc.wait.return_value = 1
+
+        with (
+            mock.patch("subprocess.Popen", return_value=fake_proc),
+            mock.patch("app.diagnostics._terminate_proc_tree"),
+        ):
+            ok_h, ms_h, lbl_h, det_h = _run_stdio_handshake(
+                "npx.cmd",
+                ["-y", "broken-pkg"],
+                {},
+                _t.perf_counter(),
+                "",
+                lang="tr",
+                _retry_npx=False,
+            )
+        self.assertFalse(ok_h)
+        self.assertEqual(ms_h, -1)
+        self.assertIn("stdio çıkış kodu 1", lbl_h)
+        self.assertNotIn("zaman aşımı", lbl_h)
+        self.assertIn("Cannot find module", det_h)
+
+        # 5. StateStore.load_into syncs upgraded built-in pins (`blender_mcp` 2.6.7), normalizes stale pre-migration versions (`gltf_transform` v4.5.1, `trellis` v1.1.0), and preserves `caveman` v5.1.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            roaming = base / "Roaming"
+            fake_home = base / "Home"
+            fake_npx = base / "Local" / "npm-cache" / "_npx"
+            dist_info = roaming / "uv" / "tools" / "mcp-for-blender" / "Lib" / "site-packages" / "mcp_for_blender-2.6.7.dist-info"
+            dist_info.mkdir(parents=True)
+            (dist_info / "METADATA").write_text("Name: mcp-for-blender\nVersion: 2.6.7\n", encoding="utf-8")
+
+            state_path = base / STATE_FILENAME
+            legacy_doc = {
+                "active_blender_skills": ["blender-director"],
+                "meta": {"first_run_dismissed": True},
+                "tools": {
+                    "blender_mcp": {"name": "Blender MCP", "version": "v2.6.7", "in_workspace": True, "installed": True, "enabled": True},
+                    "gltf_transform": {"name": "glTF-Transform MCP", "version": "v4.5.1", "in_workspace": True, "installed": True, "enabled": True},
+                    "trellis": {"name": "TRELLIS (local GPU)", "version": "v1.1.0", "in_workspace": True, "installed": True, "enabled": False},
+                    "caveman": {"name": "Caveman", "version": "v5.1.0", "in_workspace": True, "installed": True, "enabled": True},
+                },
+            }
+            state_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+            vault = WindowsDpapiVault(base / VAULT_FILENAME)
+            store = StateStore(state_path, vault=vault)
+            cat = build_default_catalog()
+            store.load_into(cat, vault=vault, appdata_dir=roaming, home_dir=fake_home, npx_roots=[fake_npx])
+            by_id = {t.id: t for t in cat}
+
+            self.assertEqual(by_id["blender_mcp"].version, "v2.6.7")
+            self.assertEqual(by_id["blender_mcp"].mcp_args, ["mcp-for-blender==2.6.7"])
+            self.assertEqual(by_id["blender_mcp"].install_cmd, "uvx mcp-for-blender==2.6.7")
+            self.assertEqual(by_id["gltf_transform"].version, "v0.0.1-beta.6")
+            self.assertEqual(by_id["gltf_transform"].mcp_args, ["-y", "3d-asset-processing-mcp@0.0.1-beta.6"])
+            self.assertEqual(by_id["trellis"].version, "v0.8.1")
+            self.assertEqual(by_id["caveman"].version, "v5.1.0")
+
+            resaved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(resaved["tools"]["gltf_transform"]["repo_url"], "https://github.com/GeoLibra/3d-asset-processing-mcp")
+            self.assertEqual(resaved["tools"]["gltf_transform"]["version"], "v0.0.1-beta.6")
+
+        # 6. Non-SemVer monorepo commit-SHA tags never produce `vagent-skills-...`
+        self.assertEqual(_extract_clean_semver_tag("agent-skills-18e8440f8e9eebe072fe1617bf19af957e942a97"), "")
+        self.assertEqual(_extract_clean_semver_tag("nightly-20261219"), "")
+        self.assertEqual(_extract_clean_semver_tag("v5.1.0"), "5.1.0")
+        self.assertEqual(_extract_clean_semver_tag("agent-skills-v1.4.2"), "1.4.2")
+        self.assertEqual(_format_version_tag("1.8.7"), "v1.8.7")
+        self.assertEqual(_format_version_tag("custom-branch"), "custom-branch")
+
+        vas = next(t for t in build_default_catalog() if t.id == "vercel_agent_skills")
+        with (
+            mock.patch("app.plugins.detect_installed_local_version", return_value="1.0.0"),
+            mock.patch(
+                "app.plugins.resolve_github_latest_release_web",
+                return_value=(
+                    "agent-skills-18e8440f8e9eebe072fe1617bf19af957e942a97",
+                    "https://github.com/vercel-labs/agent-skills/releases/tag/agent-skills-18e8440f8e9eebe072fe1617bf19af957e942a97",
+                    True,
+                ),
+            ),
+        ):
+            chk = check_single_tool_update(vas)
+        self.assertEqual(chk.local_version, "v1.0.0")
+        self.assertEqual(chk.latest_version, "v1.0.0")
+        self.assertNotIn("vagent-skills", chk.latest_version)
+        self.assertFalse(chk.has_update)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -108,12 +108,17 @@ class UpdateController:
 
         if results:
             by_id = {t.id: t for t in win.tools}
+            pin_changed_tools: list[ToolSpec] = []
             for item in results:
                 t = by_id.get(item.tool_id)
                 if t is None:
                     continue
                 if item.local_version:
                     t.version = item.local_version
+                    prev_args = list(t.mcp_args)
+                    sync_pinned_version_on_tool(t, item.local_version)
+                    if t.mcp_args != prev_args and getattr(t, "in_workspace", True) and t.enabled:
+                        pin_changed_tools.append(t)
                 t.latest_version = item.latest_version
                 t.has_update = item.has_update
                 t.release_notes_url = item.release_notes_url
@@ -127,6 +132,8 @@ class UpdateController:
                 if getattr(t, "in_workspace", True)
             }
             win._save_state()
+            if pin_changed_tools and getattr(win, "sync_live_environment", True):
+                win.runtime_ctrl.sync_live_environment_async(target_tools=pin_changed_tools, restart_running=False)
 
         upd_count = sum(1 for t in win.tools if getattr(t, "in_workspace", True) and t.has_update)
         win._refresh_logs_tab()
@@ -586,6 +593,7 @@ class UpdateController:
                 clean_v = new_ver.strip().lstrip("vV")
                 if clean_v:
                     tool_obj.version = f"v{clean_v}"
+                    sync_pinned_version_on_tool(tool_obj, clean_v)
             tool_obj.installed = True
             self.add_tool_to_workspace(tool_obj)
             if enable_after:

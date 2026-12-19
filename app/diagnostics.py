@@ -466,8 +466,72 @@ def test_tool_connection_e2e(
     return True, 1, ("Hazır" if is_tr else "Ready"), tool.summary
 
 
-def _prune_corrupt_npx_cache_dirs(npx_roots: list[pathlib.Path] | None = None) -> int:
-    """Remove half-extracted `_npx/<hash>` directories missing `package.json` so `npx` never stalls or ENOENTs."""
+def _node_entry_exists(pkg_dir: pathlib.Path, rel_path: str) -> bool:
+    """Verify whether a declared Node `bin`/`main` target exists (handling optional `.js`/`.cjs`/`.mjs` or directory `index.js`)."""
+    clean_rel = rel_path.strip()
+    if not clean_rel:
+        return True
+    cand = pkg_dir / clean_rel
+    if cand.is_file():
+        return True
+    for ext in (".js", ".cjs", ".mjs"):
+        if cand.with_name(cand.name + ext).is_file():
+            return True
+    if cand.is_dir() and any((cand / f"index{ext}").is_file() for ext in (".js", ".cjs", ".mjs")):
+        return True
+    return False
+
+
+def _is_npx_cache_entry_corrupt(cache_dir: pathlib.Path) -> bool:
+    """Return True if an `_npx/<hash>` directory lacks `package.json` or any declared dependency `bin`/`main` target."""
+    root_pkg_file = cache_dir / "package.json"
+    if not root_pkg_file.is_file():
+        return True
+    try:
+        root_doc = json.loads(root_pkg_file.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return True
+    if not isinstance(root_doc, dict):
+        return True
+    deps = root_doc.get("dependencies")
+    if not isinstance(deps, dict) or not deps:
+        return False
+    for dep_name in deps:
+        dep_str = str(dep_name or "").strip()
+        if not dep_str:
+            continue
+        pkg_dir = cache_dir / "node_modules" / pathlib.Path(*dep_str.split("/"))
+        pkg_json_file = pkg_dir / "package.json"
+        if not pkg_json_file.is_file():
+            return True
+        try:
+            pkg_doc = json.loads(pkg_json_file.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return True
+        if not isinstance(pkg_doc, dict):
+            return True
+        entry_rels: list[str] = []
+        bin_field = pkg_doc.get("bin")
+        if isinstance(bin_field, str) and bin_field.strip():
+            entry_rels.append(bin_field.strip())
+        elif isinstance(bin_field, dict):
+            entry_rels.extend(str(v).strip() for v in bin_field.values() if isinstance(v, str) and str(v).strip())
+        elif isinstance(pkg_doc.get("main"), str) and str(pkg_doc["main"]).strip():
+            entry_rels.append(str(pkg_doc["main"]).strip())
+        for rel in entry_rels:
+            if not _node_entry_exists(pkg_dir, rel):
+                return True
+    return False
+
+
+def _prune_corrupt_npx_cache_dirs(
+    npx_roots: list[pathlib.Path] | None = None,
+    *,
+    min_age_s: float = 3.0,
+) -> int:
+    """Remove half-extracted `_npx/<hash>` directories missing `package.json` or `bin`/`main` entrypoints."""
+    from .storage import rmtree_robust
+
     if npx_roots is None:
         local_app = pathlib.Path(os.environ.get("LOCALAPPDATA") or (pathlib.Path.home() / "AppData" / "Local"))
         npx_roots = [local_app / "npm-cache" / "_npx", pathlib.Path.home() / ".npm" / "_npx"]
@@ -480,34 +544,48 @@ def _prune_corrupt_npx_cache_dirs(npx_roots: list[pathlib.Path] | None = None) -
             for child in root.iterdir():
                 if not child.is_dir():
                     continue
-                if (child / "package.json").is_file():
-                    continue
                 try:
                     mtime = child.stat().st_mtime
                 except OSError:
                     continue
-                if now_ts - mtime < 3.0:
+                if min_age_s > 0 and (now_ts - mtime) < min_age_s:
                     continue
-                shutil.rmtree(child, ignore_errors=True)
+                if not _is_npx_cache_entry_corrupt(child):
+                    continue
+                with contextlib.suppress(OSError):
+                    rmtree_robust(child)
                 if not child.exists():
                     removed += 1
     return removed
 
 
 def _try_clean_corrupt_npx_cache(err_text: str) -> bool:
-    """If npm stderr reports a missing package.json inside npm-cache/_npx/<hash>, clean that broken cache dir."""
-    if not err_text or "package.json" not in err_text.lower() or "_npx" not in err_text.lower():
+    """If stderr reports a missing module/file/package.json inside `_npx/<hash>`, delete that broken cache dir."""
+    from .storage import rmtree_robust
+
+    if not err_text or "_npx" not in err_text.lower():
         return False
-    m = re.search(r"['\"]([^'\"]*npm-cache[\\/]_npx[\\/][0-9a-fA-F]+[\\/]package\.json)['\"]", err_text)
+    low = err_text.lower()
+    corruption_cues = (
+        "cannot find module",
+        "module_not_found",
+        "err_module_not_found",
+        "enoent",
+        "package.json",
+        "unexpected end of json input",
+        "eexist",
+    )
+    if not any(cue in low for cue in corruption_cues):
+        return False
+    m = re.search(r"((?:[A-Za-z]:|/|\.)[^'\"\r\n]*?[\\/]_npx[\\/][0-9a-fA-F]+)", err_text)
     if not m:
         return False
-    pkg_json_p = pathlib.Path(m.group(1))
-    broken_dir = pkg_json_p.parent
+    broken_dir = pathlib.Path(m.group(1))
     npx_parent = broken_dir.parent
     if npx_parent.name.lower() != "_npx" or not broken_dir.is_dir():
         return False
     try:
-        shutil.rmtree(broken_dir, ignore_errors=True)
+        rmtree_robust(broken_dir)
         return not broken_dir.exists()
     except OSError:
         return False
@@ -598,27 +676,39 @@ def _run_stdio_handshake(
                 proc.stdin.write(init_msg)
                 proc.stdin.flush()
         rt.join(timeout=timeout_s)
-        ms = max(1, int((time.perf_counter() - t0) * 1000))
+        elapsed_s = time.perf_counter() - t0
+        ms = max(1, int(elapsed_s * 1000))
         joined = "\n".join(out_lines)
         if '"result"' in joined or '"serverInfo"' in joined:
             return True, ms, f"stdio MCP Handshake OK ({ms}ms){cfg_note}", joined[:400]
         rc = proc.poll()
+        if rc is None and not rt.is_alive():
+            with contextlib.suppress(Exception):
+                rc = proc.wait(timeout=0.35)
         et.join(timeout=0.3)
         err_txt = "\n".join(err_lines)[:400].strip()
         if _retry_npx and _try_clean_corrupt_npx_cache(err_txt):
             retry_after_clean = True
         else:
             if rc is None:
-                lbl = (
-                    f"stdio el sıkışma zaman aşımı ({ms}ms)"
-                    if is_tr
-                    else f"stdio handshake timed out ({ms}ms)"
-                )
-                det = err_txt or (
-                    f"Süreç başladı ancak {timeout_s:.0f} sn içinde MCP JSON-RPC yanıtı vermedi."
-                    if is_tr
-                    else f"Process started but returned no MCP JSON-RPC reply within {timeout_s:.0f}s."
-                )
+                if rt.is_alive() or elapsed_s >= timeout_s * 0.9:
+                    lbl = (
+                        f"stdio el sıkışma zaman aşımı ({ms}ms)"
+                        if is_tr
+                        else f"stdio handshake timed out ({ms}ms)"
+                    )
+                    det = err_txt or (
+                        f"Süreç başladı ancak {timeout_s:.0f} sn içinde MCP JSON-RPC yanıtı vermedi."
+                        if is_tr
+                        else f"Process started but returned no MCP JSON-RPC reply within {timeout_s:.0f}s."
+                    )
+                else:
+                    lbl = (
+                        f"stdio süreci yanıt vermeden kapandı ({ms}ms)"
+                        if is_tr
+                        else f"stdio process closed stdout without reply ({ms}ms)"
+                    )
+                    det = err_txt or joined or ("Süreç erken kapandı." if is_tr else "Process exited early.")
                 return False, -1, lbl, det
             lbl = f"stdio çıkış kodu {rc}" if is_tr else f"stdio exit code {rc}"
             return False, -1, lbl, err_txt or joined or ("Süreç erken kapandı." if is_tr else "Process exited early.")

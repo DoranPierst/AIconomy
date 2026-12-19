@@ -254,15 +254,124 @@ def _read_cloned_skill_pack_version(tool_id: str, *, home_dir: pathlib.Path | No
     return ""
 
 
-def detect_installed_local_version(
+def _default_npx_cache_roots(
+    appdata_dir: pathlib.Path | None = None,
+    home_dir: pathlib.Path | None = None,
+) -> list[pathlib.Path]:
+    if appdata_dir is not None:
+        return [appdata_dir.parent / "Local" / "npm-cache" / "_npx"]
+    home = home_dir or pathlib.Path.home()
+    local_app = pathlib.Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    return [local_app / "npm-cache" / "_npx", home / ".npm" / "_npx"]
+
+
+def purge_npx_package_cache(
+    pkg_name: str,
+    npx_roots: list[pathlib.Path] | None = None,
+) -> int:
+    """Purge all `_npx/<hash>` cache directories matching `pkg_name` so `npx -y pkg@ver` fetches a clean copy."""
+    clean_pkg = _strip_npm_dist_tag((pkg_name or "").strip())
+    if not clean_pkg:
+        return 0
+    roots = npx_roots if npx_roots is not None else _default_npx_cache_roots()
+    pkg_subpath = pathlib.Path(*clean_pkg.split("/"))
+    removed = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for child in list(root.iterdir()):
+            if not child.is_dir():
+                continue
+            matched = (child / "node_modules" / pkg_subpath).exists()
+            if not matched:
+                root_pj = child / "package.json"
+                if root_pj.is_file():
+                    try:
+                        doc = json.loads(root_pj.read_text(encoding="utf-8", errors="replace"))
+                        deps = doc.get("dependencies") if isinstance(doc, dict) else None
+                        if isinstance(deps, dict) and clean_pkg in deps:
+                            matched = True
+                    except Exception:
+                        pass
+            if matched:
+                _force_rmtree(child)
+                if not child.exists():
+                    removed += 1
+    return removed
+
+
+def _read_npx_cached_version(
+    pkg_name: str,
+    *,
+    npx_roots: list[pathlib.Path] | None = None,
+    appdata_dir: pathlib.Path | None = None,
+    home_dir: pathlib.Path | None = None,
+) -> str:
+    """Read the highest healthy cached version of `pkg_name` inside `_npx/<hash>/node_modules/<pkg>/package.json`."""
+    clean_pkg = _strip_npm_dist_tag((pkg_name or "").strip())
+    if not clean_pkg:
+        return ""
+    from .diagnostics import _is_npx_cache_entry_corrupt
+
+    roots = npx_roots if npx_roots is not None else _default_npx_cache_roots(appdata_dir=appdata_dir, home_dir=home_dir)
+    pkg_subpath = pathlib.Path(*clean_pkg.split("/"))
+    found_vers: list[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            if not child.is_dir() or _is_npx_cache_entry_corrupt(child):
+                continue
+            pj = child / "node_modules" / pkg_subpath / "package.json"
+            if not pj.is_file():
+                continue
+            try:
+                doc = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
+                ver = str(doc.get("version") or "").strip().lstrip("vV")
+                if ver:
+                    found_vers.append(ver)
+            except Exception:
+                continue
+    if not found_vers:
+        return ""
+    return max(found_vers, key=parse_semver)
+
+
+def _extract_clean_semver_tag(raw_tag: str) -> str:
+    """Extract a clean SemVer string (`X.Y.Z...`) from a Git tag, rejecting commit-SHA or non-SemVer CI tags."""
+    s = (raw_tag or "").strip()
+    if not s:
+        return ""
+    m_direct = re.fullmatch(r"[vV]?(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", s)
+    if m_direct:
+        return m_direct.group(1)
+    m_prefixed = re.fullmatch(r"(?:[A-Za-z0-9_./@-]+?[@/-])[vV]?(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", s)
+    if m_prefixed:
+        return m_prefixed.group(1)
+    return ""
+
+
+def _format_version_tag(ver: str) -> str:
+    """Format a version string with a leading `v` only when it starts with a numeric version segment."""
+    clean = (ver or "").strip()
+    if not clean:
+        return "v0.0.0"
+    if clean[0] in ("v", "V") and len(clean) > 1 and clean[1].isdigit():
+        return f"v{clean[1:]}"
+    if clean[0].isdigit():
+        return f"v{clean}"
+    return clean
+
+
+def detect_verified_disk_version(
     tool: ToolSpec,
     *,
     appdata_dir: pathlib.Path | None = None,
     projects_map: dict[str, str] | None = None,
     home_dir: pathlib.Path | None = None,
+    npx_roots: list[pathlib.Path] | None = None,
 ) -> str:
-    """Detect the real on-disk installed version for a tool before comparing against remote registries."""
-    fallback = tool.version.strip().lstrip("vV") or "1.0.0"
+    """Return strictly verified on-disk installed version (without falling back to `tool.version`), or `""`."""
     home = home_dir or pathlib.Path.home()
 
     if tool.id == "blender_skills":
@@ -274,15 +383,20 @@ def detect_installed_local_version(
                     return disk_v
             except Exception:
                 pass
-        return fallback
+        return ""
+
+    if tool.id == "trellis":
+        from .trellis_installer import read_installed_trellis_meta
+
+        t_meta = read_installed_trellis_meta((tool.param_value or "").strip())
+        t_ver = str(t_meta.get("version") or "").strip().lstrip("vV")
+        return t_ver
 
     if (
         not tool.mcp_server_key
         and (tool.kind in ("skill_pack", "rule") or (tool.install_cmd or "").strip().startswith("git clone "))
     ):
-        cloned_v = _read_cloned_skill_pack_version(tool.id, home_dir=home)
-        if cloned_v:
-            return cloned_v
+        return _read_cloned_skill_pack_version(tool.id, home_dir=home)
 
     if tool.id == "unity_pipeline":
         candidates: list[pathlib.Path] = []
@@ -308,24 +422,45 @@ def detect_installed_local_version(
                             return val.strip().lstrip("vV")
                     except Exception:
                         pass
-        return fallback
+        return ""
 
     pypi_pkg = _extract_pypi_package_name(tool)
     if pypi_pkg:
-        uv_v = _read_uv_tool_installed_version(pypi_pkg, appdata_dir=appdata_dir)
-        if uv_v:
-            return uv_v
-        # If blender_mcp still has legacy blender-mcp in mcp_args while state version is older/frozen, keep state version
-        return fallback
+        return _read_uv_tool_installed_version(pypi_pkg, appdata_dir=appdata_dir)
 
     npm_pkg = _extract_npm_package_name(tool)
     if npm_pkg:
         npm_v = _read_npm_global_installed_version(npm_pkg, appdata_dir=appdata_dir)
         if npm_v:
             return npm_v
-        return fallback
+        return _read_npx_cached_version(
+            npm_pkg,
+            npx_roots=npx_roots,
+            appdata_dir=appdata_dir,
+            home_dir=home,
+        )
 
-    return fallback
+    return ""
+
+
+def detect_installed_local_version(
+    tool: ToolSpec,
+    *,
+    appdata_dir: pathlib.Path | None = None,
+    projects_map: dict[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
+    npx_roots: list[pathlib.Path] | None = None,
+) -> str:
+    """Detect the real on-disk installed version for a tool before comparing against remote registries."""
+    fallback = tool.version.strip().lstrip("vV") or "1.0.0"
+    verified = detect_verified_disk_version(
+        tool,
+        appdata_dir=appdata_dir,
+        projects_map=projects_map,
+        home_dir=home_dir,
+        npx_roots=npx_roots,
+    )
+    return verified or fallback
 
 
 def _user_agent() -> str:
@@ -752,9 +887,9 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
                     )
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         rel = json.loads(resp.read().decode("utf-8"))
-                        tag = str(rel.get("tag_name", "")).strip().lstrip("vV")
-                        if tag:
-                            remote_ver = tag
+                        clean_tag = _extract_clean_semver_tag(str(rel.get("tag_name", "")))
+                        if clean_tag:
+                            remote_ver = clean_tag
                         if rel.get("html_url"):
                             notes_url = str(rel["html_url"])
                         used_api = True
@@ -766,8 +901,9 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
 
             if not used_api:
                 raw_tag, tag_url, web_ok = resolve_github_latest_release_web(gh_owner, gh_repo, ua, timeout=5.0)
-                if raw_tag:
-                    remote_ver = raw_tag.lstrip("vV")
+                clean_tag = _extract_clean_semver_tag(raw_tag)
+                if clean_tag:
+                    remote_ver = clean_tag
                 if tag_url:
                     notes_url = tag_url
                 if not web_ok:
@@ -796,8 +932,8 @@ def check_single_tool_update(tool: ToolSpec, github_token: str = "") -> PluginCh
     return PluginCheckResult(
         tool_id=tool.id,
         tool_name=tool.name,
-        local_version=f"v{local_ver}",
-        latest_version=f"v{remote_ver}",
+        local_version=_format_version_tag(local_ver),
+        latest_version=_format_version_tag(remote_ver),
         has_update=has_upd,
         release_notes_url=notes_url,
         error_detail=err_detail,
@@ -1067,6 +1203,7 @@ def update_single_tool(
                     else "Node.js / npm not found on PATH. Please install Node.js."
                 )
                 return False, "", msg, target_spec
+            purge_npx_package_cache(pkg)
             cmd = [npm_exe, "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit", target_spec]
             proc = _run_isolated_cmd(cmd, timeout=90)
             raw = _fmt_cmd_raw(cmd, proc, is_tr)
@@ -1078,6 +1215,7 @@ def update_single_tool(
             if proc.returncode != 0:
                 first_err = (proc.stderr.strip() or proc.stdout.strip() or "npm install error").splitlines()[0]
                 return False, "", f"npm install ({pkg}): {first_err}", raw
+            purge_npx_package_cache(pkg)
             msg = (
                 f"{pkg} global olarak {new_v_tag} sürümüne güncellendi (--ignore-scripts)."
                 if is_tr
@@ -1203,8 +1341,9 @@ def update_single_tool(
             if m:
                 owner, repo = m.group(1), m.group(2).removesuffix(".git")
                 raw_tag, tag_url, web_ok = resolve_github_latest_release_web(owner, repo, ua, timeout=6.0)
-                if raw_tag:
-                    v_t = f"v{raw_tag.lstrip('vV')}"
+                clean_tag = _extract_clean_semver_tag(raw_tag)
+                if clean_tag:
+                    v_t = _format_version_tag(clean_tag)
                     msg = (
                         f"GitHub son sürümü doğrulandı: {v_t}"
                         if is_tr
@@ -1313,6 +1452,7 @@ def install_library_tool(
                 if resolved_latest:
                     pkg_spec = f"{base_pkg}@{resolved_latest}"
 
+            purge_npx_package_cache(base_pkg)
             cmd = [npm_exe, "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit", pkg_spec]
             proc = _run_isolated_cmd(cmd, timeout=120)
             raw = _fmt_cmd_raw(cmd, proc, is_tr)
@@ -1325,6 +1465,8 @@ def install_library_tool(
             if proc.returncode != 0:
                 first_err = (proc.stderr.strip() or proc.stdout.strip() or "npm install error").splitlines()[0]
                 return False, "", f"npm ({pkg_spec}): {first_err}", raw
+
+            purge_npx_package_cache(base_pkg)
 
             ver_tag = f"v{resolved_latest}" if resolved_latest else tool.version
             if not resolved_latest:
@@ -1640,8 +1782,12 @@ def uninstall_library_tool(
             base_pkg = _strip_npm_dist_tag(pkg_raw)
             if not base_pkg:
                 return False, ("npm paket adı bulunamadı." if is_tr else "Could not determine npm package."), cmd_text
+            purged_npx = purge_npx_package_cache(base_pkg)
             npm_exe = resolve_executable_no_cwd("npm")
             if not npm_exe or not pathlib.Path(npm_exe).is_file():
+                if purged_npx > 0:
+                    msg = f"npx önbelleği temizlendi: {base_pkg}" if is_tr else f"Purged npx cache: {base_pkg}"
+                    return True, msg, base_pkg
                 return False, ("npm bulunamadı." if is_tr else "npm not found on PATH."), base_pkg
             cmd = [npm_exe, "uninstall", "-g", base_pkg]
             proc = _run_isolated_cmd(cmd, timeout=90)

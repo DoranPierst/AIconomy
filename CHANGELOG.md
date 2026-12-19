@@ -2,6 +2,20 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.8.7] - 2026-12-19
+
+Corrupt `_npx` entrypoint auto-recovery, Auto-Heal `_npx` cache eviction, accurate Windows `cmd /c` stdio crash classification, persistent built-in `uvx`/`npx` version pinning across restarts, and non-SemVer Git tag filtering.
+
+- **Corrupt `_npx` Cache Entry-Point Detection & Auto-Heal Eviction (`app/diagnostics.py`, `app/plugins.py`, `app/auto_heal.py`):**
+  - Extended `_prune_corrupt_npx_cache_dirs()` with `_is_npx_cache_entry_corrupt()` to validate declared `bin`/`main` target files inside `_npx/<hash>/node_modules/<pkg>` (catching half-extracted or AV-quarantined entrypoints such as missing `dist/server.js` when `package.json` still exists).
+  - Broadened `_try_clean_corrupt_npx_cache()` to purge broken `_npx/<hash>` directories and automatically retry the stdio MCP handshake once on `Cannot find module`, `MODULE_NOT_FOUND`, `ERR_MODULE_NOT_FOUND`, and `ENOENT` errors.
+  - Added `purge_npx_package_cache()` across `install_library_tool()`, `update_single_tool()`, and `uninstall_library_tool()` (and synced repaired version pins in `execute_background_heal_plan`) so Auto-Heal **Repair / Reinstall Tool** clears broken `_npx/<hash>` caches instead of leaving pinned `npx -y pkg@ver` commands trapped on corrupt cache entries.
+- **Accurate Early Crash vs. Timeout Classification on Windows Batch Runners (`app/diagnostics.py`):**
+  - Added `proc.wait(timeout=0.35)` after early `stdout` EOF in `_run_stdio_handshake()` so Windows `cmd.exe /d /s /c` wrappers propagate real non-zero exit codes (`stdio exit code 1`) instead of misreporting sub-second crashes as `"stdio handshake timed out"`.
+- **Persistent Built-In `uvx`/`npx` Version Pinning & Non-SemVer Tag Guards (`app/storage.py`, `app/plugins.py`, `app/ui/controllers/update_controller.py`):**
+  - Bound `repo_url` onto persisted tool entries, separated `detect_verified_disk_version()` from fallback version resolution, normalized stale pre-migration state versions (`gltf_transform`, `trellis`) while preserving upgraded rules (`caveman`), and invoked `sync_pinned_version_on_tool()` during `StateStore.load_into()`, `on_plugin_check_done()`, and `on_lib_install_item_done()` (with live MCP config resync when active pins advance, e.g. `mcp-for-blender==2.6.7`).
+  - Added `_extract_clean_semver_tag()` and `_format_version_tag()` to ignore non-SemVer monorepo commit-SHA tags (preventing malformed badges like `vagent-skills-<sha>`).
+
 ## [1.8.6] - 2026-12-19
 
 Guaranteed Bitdefender/Windows-safe post-update auto-relaunch, instant (`<120ms`) native C-bootloader live extraction splash with seamless Qt handoff, and Windows PE `VSVersionInfo` binary identity hardening.
