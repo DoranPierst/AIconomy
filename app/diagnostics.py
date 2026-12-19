@@ -482,6 +482,31 @@ def _node_entry_exists(pkg_dir: pathlib.Path, rel_path: str) -> bool:
     return False
 
 
+def _is_npm_package_dir_corrupt(pkg_dir: pathlib.Path) -> bool:
+    """Return True if an installed npm package directory lacks `package.json` or any declared `bin`/`main` target."""
+    pkg_json_file = pkg_dir / "package.json"
+    if not pkg_json_file.is_file():
+        return True
+    try:
+        pkg_doc = json.loads(pkg_json_file.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return True
+    if not isinstance(pkg_doc, dict):
+        return True
+    entry_rels: list[str] = []
+    bin_field = pkg_doc.get("bin")
+    if isinstance(bin_field, str) and bin_field.strip():
+        entry_rels.append(bin_field.strip())
+    elif isinstance(bin_field, dict):
+        entry_rels.extend(str(v).strip() for v in bin_field.values() if isinstance(v, str) and str(v).strip())
+    elif isinstance(pkg_doc.get("main"), str) and str(pkg_doc["main"]).strip():
+        entry_rels.append(str(pkg_doc["main"]).strip())
+    for rel in entry_rels:
+        if not _node_entry_exists(pkg_dir, rel):
+            return True
+    return False
+
+
 def _is_npx_cache_entry_corrupt(cache_dir: pathlib.Path) -> bool:
     """Return True if an `_npx/<hash>` directory lacks `package.json` or any declared dependency `bin`/`main` target."""
     root_pkg_file = cache_dir / "package.json"
@@ -501,27 +526,88 @@ def _is_npx_cache_entry_corrupt(cache_dir: pathlib.Path) -> bool:
         if not dep_str:
             continue
         pkg_dir = cache_dir / "node_modules" / pathlib.Path(*dep_str.split("/"))
-        pkg_json_file = pkg_dir / "package.json"
-        if not pkg_json_file.is_file():
+        if _is_npm_package_dir_corrupt(pkg_dir):
             return True
-        try:
-            pkg_doc = json.loads(pkg_json_file.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            return True
-        if not isinstance(pkg_doc, dict):
-            return True
-        entry_rels: list[str] = []
-        bin_field = pkg_doc.get("bin")
-        if isinstance(bin_field, str) and bin_field.strip():
-            entry_rels.append(bin_field.strip())
-        elif isinstance(bin_field, dict):
-            entry_rels.extend(str(v).strip() for v in bin_field.values() if isinstance(v, str) and str(v).strip())
-        elif isinstance(pkg_doc.get("main"), str) and str(pkg_doc["main"]).strip():
-            entry_rels.append(str(pkg_doc["main"]).strip())
-        for rel in entry_rels:
-            if not _node_entry_exists(pkg_dir, rel):
-                return True
     return False
+
+
+def inspect_stdio_package_integrity(
+    tool: ToolSpec,
+    *,
+    appdata_dir: pathlib.Path | None = None,
+    npx_roots: list[pathlib.Path] | None = None,
+    lang: str = "en",
+) -> tuple[bool, str]:
+    """Zero-subprocess (`<1ms`) disk integrity check for cached/installed `npx`, `npm`, and `uv` stdio packages."""
+    from .plugins import _default_npx_cache_roots, _extract_npm_package_name, _extract_pypi_package_name
+
+    is_tr = lang == "tr"
+    roaming = appdata_dir or pathlib.Path(os.environ.get("APPDATA") or (pathlib.Path.home() / "AppData" / "Roaming"))
+
+    npm_pkg = _extract_npm_package_name(tool)
+    if npm_pkg:
+        pkg_subpath = pathlib.Path(*npm_pkg.split("/"))
+        global_pkg_dir = roaming / "npm" / "node_modules" / pkg_subpath
+        if global_pkg_dir.is_dir() and _is_npm_package_dir_corrupt(global_pkg_dir):
+            msg = (
+                f"Cannot find module: bozuk global npm paketi ({global_pkg_dir})"
+                if is_tr
+                else f"Cannot find module: corrupt global npm package ({global_pkg_dir})"
+            )
+            return False, msg
+
+        roots = npx_roots if npx_roots is not None else _default_npx_cache_roots(appdata_dir=appdata_dir)
+        matching_npx: list[pathlib.Path] = []
+        for root in roots:
+            if not root.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                for child in root.iterdir():
+                    if not child.is_dir():
+                        continue
+                    matched = (child / "node_modules" / pkg_subpath).exists()
+                    if not matched and (child / "package.json").is_file():
+                        with contextlib.suppress(Exception):
+                            doc = json.loads((child / "package.json").read_text(encoding="utf-8", errors="replace"))
+                            deps = doc.get("dependencies") if isinstance(doc, dict) else None
+                            if isinstance(deps, dict) and npm_pkg in deps:
+                                matched = True
+                    if matched:
+                        matching_npx.append(child)
+        if matching_npx and all(_is_npx_cache_entry_corrupt(c) for c in matching_npx):
+            msg = (
+                f"Cannot find module: bozuk npx önbelleği ({matching_npx[0]})"
+                if is_tr
+                else f"Cannot find module: corrupt npx cache ({matching_npx[0]})"
+            )
+            return False, msg
+        return True, ""
+
+    pypi_pkg = _extract_pypi_package_name(tool)
+    if pypi_pkg:
+        uv_tools_root = roaming / "uv" / "tools"
+        norm_pkg = re.sub(r"[-_.]+", "-", pypi_pkg).lower()
+        for cand_name in dict.fromkeys((pypi_pkg, norm_pkg)):
+            t_dir = uv_tools_root / cand_name
+            if not t_dir.is_dir():
+                continue
+            py_bin = (t_dir / "Scripts" / "python.exe") if os.name == "nt" else (t_dir / "bin" / "python")
+            site_pkgs = (
+                (t_dir / "Lib" / "site-packages")
+                if os.name == "nt"
+                else next(t_dir.glob("lib/python*/site-packages"), t_dir / "Lib" / "site-packages")
+            )
+            has_meta = site_pkgs.is_dir() and any(site_pkgs.glob("*.dist-info/METADATA"))
+            if not py_bin.is_file() or not has_meta:
+                msg = (
+                    f"Bozuk uv araç ortamı ({t_dir})"
+                    if is_tr
+                    else f"Corrupt uv tool environment ({t_dir})"
+                )
+                return False, msg
+        return True, ""
+
+    return True, ""
 
 
 def _prune_corrupt_npx_cache_dirs(

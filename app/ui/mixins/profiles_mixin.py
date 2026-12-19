@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import pathlib
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QInputDialog, QMessageBox
 from ...catalog import PROFILES, ToolSpec, profile_desc, profile_title
 from ...i18n import tr
 from ...processes import resolve_disk_location
+from ...security import turkish_casefold
 from ...storage import normalize_custom_presets
 from ..dialogs import ManageProfilesDialog, ProfileWizardDialog
 
@@ -513,3 +516,121 @@ class ProfilesMixin:
         if need_download:
             self.tabs.setCurrentIndex(1)
             self.update_ctrl.run_library_install(need_download, enable_after=True)
+
+    @staticmethod
+    def _norm_project_path(raw_path: str) -> str:
+        s = (raw_path or "").strip()
+        if not s:
+            return ""
+        try:
+            return os.path.normcase(str(pathlib.Path(s).resolve())).rstrip("\\/")
+        except OSError:
+            return os.path.normcase(s).rstrip("\\/")
+
+    def get_project_profiles_map(self) -> dict[str, str]:
+        """Return validated `project_key -> profile_id` bindings from `self.meta['project_profiles']`."""
+        raw = self.meta.get("project_profiles")
+        if not isinstance(raw, dict):
+            self.meta["project_profiles"] = {}
+            return self.meta["project_profiles"]
+        presets = self._get_custom_presets()
+        cleaned: dict[str, str] = {}
+        for p_key, prof_id in raw.items():
+            ks = str(p_key or "").strip()
+            ps = str(prof_id or "").strip()
+            if not ks or ks not in self.projects_map or not ps:
+                continue
+            if ps.startswith("custom:") and ps.split(":", 1)[1] in presets:
+                cleaned[ks] = ps
+            elif ps.startswith("builtin:") and ps.split(":", 1)[1] in PROFILES:
+                cleaned[ks] = ps
+        self.meta["project_profiles"] = cleaned
+        return cleaned
+
+    def format_profile_display_title(self, profile_id: str) -> str:
+        pid = (profile_id or "").strip()
+        if pid.startswith("custom:"):
+            nm = pid.split(":", 1)[1]
+            return nm if nm in self._get_custom_presets() else ""
+        if pid.startswith("builtin:"):
+            pk = pid.split(":", 1)[1]
+            return profile_title(pk, self.lang) if pk in PROFILES else ""
+        return ""
+
+    def apply_profile_by_id(self, profile_id: str, *, ask_confirm: bool = False) -> bool:
+        pid = (profile_id or "").strip()
+        if pid.startswith("custom:"):
+            nm = pid.split(":", 1)[1]
+            if nm in self._get_custom_presets():
+                self.apply_custom_preset(nm)
+                return True
+        elif pid.startswith("builtin:"):
+            pk = pid.split(":", 1)[1]
+            if pk in PROFILES:
+                self.apply_builtin_profile(pk, ask_confirm=ask_confirm)
+                return True
+        return False
+
+    def resolve_matching_profile_for_context(
+        self,
+        unity_project_path: str = "",
+        *,
+        unity_open: bool = False,
+        blender_open: bool = False,
+    ) -> tuple[str, str, str, bool]:
+        """Resolve `(profile_id, display_title, context_label, is_project_specific)` for an opened project or engine."""
+        presets = self._get_custom_presets()
+        proj_bindings = self.get_project_profiles_map()
+        norm_u_path = self._norm_project_path(unity_project_path)
+
+        matched_proj_key = ""
+        if norm_u_path:
+            for p_key, p_dir in self.projects_map.items():
+                if self._norm_project_path(p_dir) == norm_u_path:
+                    matched_proj_key = p_key
+                    break
+
+        folder_name = pathlib.Path(unity_project_path.rstrip("\\/")).name.strip() if unity_project_path.strip() else ""
+        ctx_label = matched_proj_key or folder_name or ("Unity Editor" if unity_open else ("Blender" if blender_open else ""))
+
+        # 1. Explicit project -> profile binding configured in Settings > Projects
+        if matched_proj_key and matched_proj_key in proj_bindings:
+            bound_id = proj_bindings[matched_proj_key]
+            bound_title = self.format_profile_display_title(bound_id)
+            if bound_title:
+                return bound_id, bound_title, matched_proj_key, True
+
+        # 2. Automatic name match between project key / folder basename and saved custom profiles
+        name_candidates = [c for c in dict.fromkeys((matched_proj_key, folder_name)) if c]
+        if name_candidates and presets:
+            for cand in name_candidates:
+                cand_fold = turkish_casefold(cand)
+                for p_name in presets:
+                    if turkish_casefold(p_name) == cand_fold:
+                        return f"custom:{p_name}", p_name, (matched_proj_key or folder_name), True
+
+        # 3. Saved custom profile whose enabled tools specifically target `matched_proj_key` or `unity_project_path`
+        if (matched_proj_key or norm_u_path) and presets:
+            ordered = sorted(
+                presets.items(),
+                key=lambda kv: (str(kv[1].get("saved_at") or ""), kv[0].lower()),
+                reverse=True,
+            )
+            for p_name, p_data in ordered:
+                t_map = p_data.get("tools") if isinstance(p_data, dict) else None
+                if not isinstance(t_map, dict):
+                    continue
+                for t_cfg in t_map.values():
+                    if not isinstance(t_cfg, dict) or not t_cfg.get("enabled"):
+                        continue
+                    sc = str(t_cfg.get("project_scope") or "")
+                    pv_norm = self._norm_project_path(str(t_cfg.get("param_value") or ""))
+                    if (matched_proj_key and sc == matched_proj_key) or (norm_u_path and pv_norm == norm_u_path):
+                        return f"custom:{p_name}", p_name, (matched_proj_key or folder_name or p_name), True
+
+        # 4. Engine-level fallback
+        if unity_open:
+            return "builtin:unity_shader", profile_title("unity_shader", self.lang), (ctx_label or "Unity Editor"), False
+        if blender_open:
+            return "builtin:modeling_3d", profile_title("modeling_3d", self.lang), "Blender", False
+        return "", "", "", False

@@ -64,7 +64,9 @@ class HealthController:
                 win.host_ctrl.update_vram_bar()
             win.runtime_ctrl.check_idle_http_autostop()
             has_dcc_tools = bool(ws_ids & {"unity_mcp", "unity_pipeline", "blender_mcp", "trellis"})
-            if win.meta.get("auto_detect_apps", True) and (has_dcc_tools or win.last_detected_apps.get("trellis_server")):
+            if win.meta.get("auto_detect_apps", True) and (
+                has_dcc_tools or bool(win.projects_map) or win.last_detected_apps.get("trellis_server")
+            ):
                 win.host_ctrl.check_dcc_auto_switch()
 
     def run_silent_live_watch(self) -> None:

@@ -114,6 +114,7 @@ class TrayUpdaterMixin:
 
     def _restore_from_tray(self) -> None:
         was_hidden = not self.isVisible()
+        QApplication.setQuitOnLastWindowClosed(True)
         self.showNormal()
         self.raise_()
         self.activateWindow()

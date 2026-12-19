@@ -282,11 +282,12 @@ def get_gui_window_titles(target_pids_by_img: dict[str, list[int]] | None = None
     return titles
 
 
-def detect_running_dcc_apps() -> dict[str, bool]:
-    """Detect whether Unity Editor, Blender (visible GUI window), or TRELLIS server is running."""
-    running = {"unity": False, "blender": False, "trellis_server": False}
+def detect_running_dcc_apps() -> dict[str, Any]:
+    """Detect whether Unity Editor (plus active `-projectPath`), Blender (visible GUI window), or TRELLIS server is running."""
+    running: dict[str, Any] = {"unity": False, "blender": False, "trellis_server": False, "unity_project_path": ""}
     pids_by_img: dict[str, list[int]] = {}
     candidates: list[tuple[int, str, str]] = []
+    unity_proj_by_pid: dict[int, str] = {}
     try:
         for proc in psutil.process_iter(["pid", "name"]):
             try:
@@ -298,9 +299,17 @@ def detect_running_dcc_apps() -> dict[str, bool]:
                     exe = (proc.exe() or "").lower()
                     if "unity hub" in exe:
                         continue
-                    cmd_low = " ".join(str(x).lower() for x in (proc.cmdline() or []))
+                    cmdline = [str(x) for x in (proc.cmdline() or [])]
+                    cmd_low = " ".join(x.lower() for x in cmdline)
                     if "-batchmode" in cmd_low or "assetimportworker" in cmd_low:
                         continue
+                    proj_val = ""
+                    for idx, arg in enumerate(cmdline):
+                        if arg.lower() == "-projectpath" and idx + 1 < len(cmdline):
+                            proj_val = cmdline[idx + 1]
+                            break
+                    if proj_val:
+                        unity_proj_by_pid[pid] = proj_val
                     pids_by_img.setdefault("Unity.exe", []).append(pid)
                     candidates.append((pid, "unity", exe))
                 elif nm == "blender.exe":
@@ -316,8 +325,10 @@ def detect_running_dcc_apps() -> dict[str, bool]:
     if pids_by_img:
         win_titles = get_gui_window_titles(pids_by_img)
         for pid, kind, _exe in candidates:
-            if pid in win_titles:
+            if pid in win_titles or (kind == "unity" and pid in unity_proj_by_pid):
                 running[kind] = True
+                if kind == "unity" and not running["unity_project_path"] and pid in unity_proj_by_pid:
+                    running["unity_project_path"] = unity_proj_by_pid[pid]
     return running
 
 
@@ -1657,5 +1668,12 @@ def probe_tool_health(
             else f"Command '{tool.mcp_command}' was not found on this PC. Open Setup to install it."
         )
         return False, "warn", tr(lang, "st_missing_cmd", cmd=tool.mcp_command), -1, miss_std, loc_detail
+
+    if tool.mcp_command in ("npx", "uvx") or (tool.install_cmd or "").strip().startswith(("npx ", "npm ", "uvx ", "uv ")):
+        from .diagnostics import inspect_stdio_package_integrity
+
+        pkg_ok, pkg_err = inspect_stdio_package_integrity(tool, lang=lang)
+        if not pkg_ok:
+            return False, "warn", tr(lang, "st_corrupt_pkg"), -1, pkg_err, loc_detail
 
     return True, "ok", tr(lang, "st_ready"), 2, tool.mcp_command or tool.install_cmd or "stdio", loc_detail

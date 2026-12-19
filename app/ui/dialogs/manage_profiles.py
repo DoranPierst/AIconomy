@@ -185,6 +185,11 @@ class ManageProfilesDialog(QDialog):
             presets[new_name] = pdata
             if self.main_win.meta.get("active_profile") == f"custom:{old}":
                 self.main_win.meta["active_profile"] = f"custom:{new_name}"
+            proj_profs = self.main_win.meta.get("project_profiles")
+            if isinstance(proj_profs, dict):
+                for pk, pv in list(proj_profs.items()):
+                    if pv == f"custom:{old}":
+                        proj_profs[pk] = f"custom:{new_name}"
             self.main_win._save_state()
             self.main_win._rebuild_profile_combo()
             self.main_win._rebuild_tray_menu()
@@ -211,10 +216,14 @@ class ManageProfilesDialog(QDialog):
         if ans != QMessageBox.StandardButton.Yes:
             return
         presets = self.main_win._get_custom_presets()
+        proj_profs = self.main_win.meta.get("project_profiles")
         for nm in names:
             presets.pop(nm, None)
             if self.main_win.meta.get("active_profile") == f"custom:{nm}":
                 self.main_win.meta["active_profile"] = ""
+            if isinstance(proj_profs, dict):
+                for pk in [k for k, v in proj_profs.items() if v == f"custom:{nm}"]:
+                    proj_profs.pop(pk, None)
         self.main_win._save_state()
         self.main_win._rebuild_profile_combo()
         self.main_win._rebuild_tray_menu()

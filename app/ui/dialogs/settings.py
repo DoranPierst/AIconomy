@@ -5,10 +5,11 @@ import copy
 import html
 import os
 import pathlib
+import sys
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,9 +31,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...catalog import AI_CLIENTS, localized_tool_text
+from ...catalog import AI_CLIENTS, PROFILES, localized_tool_text, profile_title
 from ...i18n import SUPPORTED_LANGUAGES, tr
 from ...mcp_config import cleanup_removed_project_configs, unique_project_key
+from ...system_install import (
+    create_app_shortcuts,
+    get_permanent_install_exe,
+    install_app_to_local_programs,
+    is_running_from_permanent_install,
+    is_running_from_volatile_folder,
+    is_windows_autostart_enabled,
+    resolve_current_app_exe,
+    set_windows_autostart_enabled,
+)
 from ...updater import get_current_app_version
 
 if TYPE_CHECKING:
@@ -164,6 +175,13 @@ class SettingsDialog(QDialog):
         self.auto_detect_cb.setVisible(has_dcc_ws)
         bl.addWidget(self.auto_detect_cb)
 
+        self.auto_switch_prof_cb = QCheckBox(tr(self.lang, "set_autoswitch_prof_cb"))
+        self.auto_switch_prof_cb.setChecked(bool(self.main_win.meta.get("auto_switch_profiles", True)))
+        self.auto_switch_prof_cb.setEnabled(self.auto_detect_cb.isChecked())
+        self.auto_switch_prof_cb.toggled.connect(self._on_autoswitch_prof_toggled)
+        self.auto_switch_prof_cb.setVisible(has_dcc_ws or bool(self.main_win.projects_map))
+        bl.addWidget(self.auto_switch_prof_cb)
+
         has_port_ws = any(bool(t.port) for t in ws_tools)
         self.auto_stop_idle_cb = QCheckBox(tr(self.lang, "set_autostop_idle_cb"))
         self.auto_stop_idle_cb.setChecked(bool(self.main_win.meta.get("auto_stop_idle_http", False)))
@@ -171,7 +189,42 @@ class SettingsDialog(QDialog):
         self.auto_stop_idle_cb.setVisible(has_port_ws)
         bl.addWidget(self.auto_stop_idle_cb)
 
+        self.win_autostart_cb = QCheckBox(tr(self.lang, "set_win_autostart_cb"))
+        self.win_autostart_cb.setChecked(is_windows_autostart_enabled())
+        self.win_autostart_cb.toggled.connect(self._on_win_autostart_toggled)
+        self.win_autostart_cb.setVisible(os.name == "nt")
+        bl.addWidget(self.win_autostart_cb)
+
         lay.addWidget(beh_card)
+
+        if os.name == "nt":
+            inst_card = QFrame()
+            inst_card.setObjectName("card")
+            il = QVBoxLayout(inst_card)
+            il.setContentsMargins(14, 12, 14, 12)
+            il.setSpacing(8)
+
+            inst_hdr = QLabel(f"<b>{tr(self.lang, 'set_inst_hdr')}</b>")
+            il.addWidget(inst_hdr)
+
+            self.inst_status_lbl = QLabel()
+            self.inst_status_lbl.setWordWrap(True)
+            il.addWidget(self.inst_status_lbl)
+
+            inst_btns = QHBoxLayout()
+            self.btn_install_perm = QPushButton(tr(self.lang, "set_btn_install_perm"))
+            self.btn_install_perm.clicked.connect(self._handle_permanent_install)
+            inst_btns.addWidget(self.btn_install_perm)
+
+            self.btn_make_shortcuts = QPushButton(tr(self.lang, "set_btn_make_shortcuts"))
+            self.btn_make_shortcuts.clicked.connect(self._handle_create_shortcuts)
+            inst_btns.addWidget(self.btn_make_shortcuts)
+            inst_btns.addStretch()
+            il.addLayout(inst_btns)
+
+            self._refresh_install_card()
+            lay.addWidget(inst_card)
+
         lay.addStretch()
         self.tabs.addTab(w, tr(self.lang, "settings_tab_general"))
 
@@ -191,7 +244,84 @@ class SettingsDialog(QDialog):
 
     def _on_autodetect_toggled(self, checked: bool) -> None:
         self.main_win.meta["auto_detect_apps"] = checked
+        if hasattr(self, "auto_switch_prof_cb"):
+            self.auto_switch_prof_cb.setEnabled(checked)
         self.main_win._save_state()
+
+    def _on_autoswitch_prof_toggled(self, checked: bool) -> None:
+        self.main_win.meta["auto_switch_profiles"] = checked
+        self.main_win._save_state()
+
+    def _on_win_autostart_toggled(self, checked: bool) -> None:
+        ok, msg = set_windows_autostart_enabled(checked, lang=self.lang)
+        if not ok:
+            self.win_autostart_cb.blockSignals(True)
+            self.win_autostart_cb.setChecked(not checked)
+            self.win_autostart_cb.blockSignals(False)
+        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "settings_tab_general"), msg)
+        self.main_win.set_status(msg)
+        self.main_win._refresh_logs_tab()
+
+    def _refresh_install_card(self) -> None:
+        if not hasattr(self, "inst_status_lbl"):
+            return
+        cur_exe = resolve_current_app_exe()
+        perm_exe = get_permanent_install_exe()
+        is_frozen = bool(getattr(sys, "frozen", False))
+        in_perm = is_running_from_permanent_install()
+        in_volatile = is_running_from_volatile_folder()
+
+        if in_perm:
+            self.inst_status_lbl.setText(tr(self.lang, "set_inst_status_ok", path=str(perm_exe)))
+            self.inst_status_lbl.setStyleSheet("color: #22c55e;")
+            self.btn_install_perm.setObjectName("")
+        elif in_volatile:
+            self.inst_status_lbl.setText(tr(self.lang, "set_inst_status_downloads", cur=str(cur_exe)))
+            self.inst_status_lbl.setStyleSheet("color: #f59e0b;")
+            self.btn_install_perm.setObjectName("primaryBtn")
+        else:
+            self.inst_status_lbl.setText(tr(self.lang, "set_inst_status_portable", cur=str(cur_exe)))
+            self.inst_status_lbl.setStyleSheet("color: #94a3b8;")
+            self.btn_install_perm.setObjectName("primaryBtn")
+
+        self.btn_install_perm.setEnabled(is_frozen and not in_perm)
+        self.btn_install_perm.style().unpolish(self.btn_install_perm)
+        self.btn_install_perm.style().polish(self.btn_install_perm)
+
+    def _handle_permanent_install(self) -> None:
+        will_relaunch = bool(getattr(sys, "frozen", False)) and not is_running_from_permanent_install()
+        ok, _dest, msg = install_app_to_local_programs(
+            create_start_menu=True,
+            create_desktop=True,
+            relaunch_installed=will_relaunch,
+            lang=self.lang,
+        )
+        self.main_win.logs.add("INFO" if ok else "ERR", tr(self.lang, "settings_tab_general"), msg)
+        self.main_win.set_status(msg)
+        self.main_win._refresh_logs_tab()
+        self._refresh_install_card()
+        if ok and will_relaunch:
+            self.accept()
+            QTimer.singleShot(0, self.main_win._quit_app)
+        elif not ok:
+            QMessageBox.warning(self, tr(self.lang, "set_inst_hdr"), msg)
+
+    def _handle_create_shortcuts(self) -> None:
+        perm_exe = get_permanent_install_exe()
+        target = perm_exe if perm_exe.is_file() else resolve_current_app_exe()
+        ok, _paths, msg = create_app_shortcuts(
+            target,
+            create_start_menu=True,
+            create_desktop=True,
+            lang=self.lang,
+        )
+        self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "settings_tab_general"), msg)
+        self.main_win.set_status(msg)
+        self.main_win._refresh_logs_tab()
+        if ok:
+            QMessageBox.information(self, tr(self.lang, "set_inst_hdr"), msg)
+        else:
+            QMessageBox.warning(self, tr(self.lang, "set_inst_hdr"), msg)
 
     def _on_autostop_idle_toggled(self, checked: bool) -> None:
         self.main_win.meta["auto_stop_idle_http"] = checked
@@ -553,6 +683,10 @@ class SettingsDialog(QDialog):
         self.btn_proj_rename.clicked.connect(self._rename_project)
         btns.addWidget(self.btn_proj_rename)
 
+        self.btn_proj_bind_prof = QPushButton(tr(self.lang, "set_proj_bind_prof"))
+        self.btn_proj_bind_prof.clicked.connect(self._bind_project_profile)
+        btns.addWidget(self.btn_proj_bind_prof)
+
         self.btn_proj_remove = QPushButton(tr(self.lang, "set_proj_remove"))
         self.btn_proj_remove.clicked.connect(self._remove_project)
         btns.addWidget(self.btn_proj_remove)
@@ -565,13 +699,24 @@ class SettingsDialog(QDialog):
     def _reload_projects(self) -> None:
         self.proj_list.clear()
         pmap = self.main_win.projects_map
+        bindings = self.main_win.get_project_profiles_map()
         if not pmap:
             empty = QListWidgetItem(tr(self.lang, "set_proj_empty"))
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
             self.proj_list.addItem(empty)
         else:
             for name in sorted(pmap.keys()):
-                item = QListWidgetItem(f"{name}   —   {pmap[name]}")
+                badge_txt = ""
+                bound_id = bindings.get(name, "")
+                if bound_id:
+                    b_lbl = self.main_win.format_profile_display_title(bound_id)
+                    if b_lbl:
+                        badge_txt = f"   [{tr(self.lang, 'set_proj_prof_badge', prof=b_lbl)}]"
+                else:
+                    auto_id, auto_lbl, _ctx, is_spec = self.main_win.resolve_matching_profile_for_context(pmap[name])
+                    if auto_id and is_spec and auto_lbl:
+                        badge_txt = f"   [{tr(self.lang, 'set_proj_prof_badge_auto', prof=auto_lbl)}]"
+                item = QListWidgetItem(f"{name}{badge_txt}   —   {pmap[name]}")
                 item.setData(Qt.ItemDataRole.UserRole, name)
                 self.proj_list.addItem(item)
         self._update_proj_buttons()
@@ -585,7 +730,48 @@ class SettingsDialog(QDialog):
     def _update_proj_buttons(self) -> None:
         has_sel = bool(self._selected_project_key())
         self.btn_proj_rename.setEnabled(has_sel)
+        self.btn_proj_bind_prof.setEnabled(has_sel)
         self.btn_proj_remove.setEnabled(has_sel)
+
+    def _bind_project_profile(self) -> None:
+        proj_key = self._selected_project_key()
+        if not proj_key:
+            return
+        choices: list[tuple[str, str]] = [("", tr(self.lang, "set_proj_prof_auto"))]
+        for p_name in sorted(self.main_win._get_custom_presets().keys()):
+            choices.append((f"custom:{p_name}", p_name))
+        for p_key in PROFILES:
+            choices.append((f"builtin:{p_key}", profile_title(p_key, self.lang)))
+
+        bindings = self.main_win.get_project_profiles_map()
+        cur_bound = bindings.get(proj_key, "")
+        labels = [lbl for _pid, lbl in choices]
+        cur_idx = next((i for i, (pid, _lbl) in enumerate(choices) if pid == cur_bound), 0)
+
+        picked_lbl, ok = QInputDialog.getItem(
+            self,
+            tr(self.lang, "set_proj_bind_title"),
+            tr(self.lang, "set_proj_bind_prompt", name=proj_key),
+            labels,
+            cur_idx,
+            False,
+        )
+        if not ok:
+            return
+        sel_idx = labels.index(picked_lbl) if picked_lbl in labels else 0
+        sel_pid, sel_title = choices[sel_idx]
+        raw_map = self.main_win.meta.setdefault("project_profiles", {})
+        if sel_pid:
+            raw_map[proj_key] = sel_pid
+            msg = tr(self.lang, "msg_proj_prof_linked", proj=proj_key, prof=sel_title)
+        else:
+            raw_map.pop(proj_key, None)
+            msg = tr(self.lang, "msg_proj_prof_auto", proj=proj_key)
+        self.main_win._save_state()
+        self.main_win.logs.add("INFO", tr(self.lang, "settings_tab_projects"), msg)
+        self.main_win.set_status(msg)
+        self.main_win._refresh_logs_tab()
+        self._reload_projects()
 
     def _add_project(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, tr(self.lang, "set_proj_pick"))
@@ -633,6 +819,9 @@ class SettingsDialog(QDialog):
                         for tcfg in tmap.values():
                             if isinstance(tcfg, dict) and tcfg.get("project_scope") == old_key:
                                 tcfg["project_scope"] = new_key
+            proj_profs = self.main_win.meta.get("project_profiles")
+            if isinstance(proj_profs, dict) and old_key in proj_profs:
+                proj_profs[new_key] = proj_profs.pop(old_key)
             self.main_win._save_state()
             self.main_win._rebuild_project_filter_combo()
             self.main_win._refresh_table()
@@ -671,6 +860,9 @@ class SettingsDialog(QDialog):
                     for tcfg in tmap.values():
                         if isinstance(tcfg, dict) and tcfg.get("project_scope") == key:
                             tcfg["project_scope"] = "GLOBAL"
+        proj_profs = self.main_win.meta.get("project_profiles")
+        if isinstance(proj_profs, dict):
+            proj_profs.pop(key, None)
         self.main_win._save_state()
         self.main_win._rebuild_project_filter_combo()
         self.main_win._refresh_table()

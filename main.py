@@ -411,6 +411,7 @@ def handle_ipc_message(
 
 def main() -> int:
     is_relaunch = "--post-update-relaunch" in sys.argv[1:]
+    start_in_tray = "--start-in-tray" in sys.argv[1:]
     if is_relaunch:
         _wait_for_relaunch_parent_pids()
     _cleanup_old_exe_swap(retry_attempts=15 if is_relaunch else 1)
@@ -420,7 +421,10 @@ def main() -> int:
         except Exception:
             pass
 
-    qt_argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--post-update-relaunch"]]
+    qt_argv = [
+        sys.argv[0],
+        *[a for a in sys.argv[1:] if a not in ("--post-update-relaunch", "--start-in-tray")],
+    ]
     app = QApplication(qt_argv)
     app.setApplicationName("AIconomy")
 
@@ -436,26 +440,35 @@ def main() -> int:
     server.listen(SERVER_NAME)
 
     data_dir = resolve_data_dir(_app_root_dir())
+    win_holder: list[MainWindow] = []
+    from app.crash_guard import install_crash_guard, uninstall_crash_guard
+
+    install_crash_guard(data_dir, win_provider=lambda: win_holder[0] if win_holder else None)
 
     from app.i18n import tr
     from app.ui.splash import StartupSplashScreen, read_startup_prefs
 
-    boot_splash_active = _is_bootloader_splash_alive()
+    boot_splash_active = _is_bootloader_splash_alive() and not start_in_tray
     init_lang, init_theme = read_startup_prefs(data_dir)
     splash = StartupSplashScreen(lang=init_lang, theme=init_theme)
 
     def _report_splash(pct: int, step_text: str, detail_text: str = "") -> None:
+        if start_in_tray:
+            return
         if boot_splash_active:
             eff_pct = 100 if pct >= 100 else min(98, 55 + int(round(max(0, pct) * 0.44)))
         else:
             eff_pct = pct
         splash.set_progress(eff_pct, step_text, detail_text)
 
-    _report_splash(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
-    splash.show()
-    splash.repaint()
-    app.processEvents()
-    _close_bootloader_splash()
+    if start_in_tray:
+        _close_bootloader_splash()
+    else:
+        _report_splash(6, tr(init_lang, "splash_step_init"), tr(init_lang, "splash_det_init"))
+        splash.show()
+        splash.repaint()
+        app.processEvents()
+        _close_bootloader_splash()
 
     from app.ui.theme import create_app_icon
 
@@ -464,7 +477,6 @@ def main() -> int:
     from app.ui.main_window import MainWindow
 
     startup_shown = False
-    win_holder: list[MainWindow] = []
 
     def _reveal_main_window() -> None:
         nonlocal startup_shown
@@ -477,9 +489,14 @@ def main() -> int:
         _close_bootloader_splash()
 
         def _finish_swap() -> None:
-            w_obj.show()
-            w_obj.raise_()
-            w_obj.activateWindow()
+            if start_in_tray and getattr(w_obj, "tray", None) is not None:
+                w_obj.meta["minimize_to_tray"] = True
+                app.setQuitOnLastWindowClosed(False)
+                w_obj.hide()
+            else:
+                w_obj.show()
+                w_obj.raise_()
+                w_obj.activateWindow()
             splash.close()
             splash.deleteLater()
 
@@ -550,10 +567,13 @@ def main() -> int:
                 _process_ready()
 
     server.newConnection.connect(_on_new_connection)
-    code = app.exec()
-    server.close()
-    if mutex:
-        kernel32.CloseHandle(mutex)
+    try:
+        code = app.exec()
+    finally:
+        uninstall_crash_guard()
+        server.close()
+        if mutex:
+            kernel32.CloseHandle(mutex)
     return code
 
 

@@ -1,6 +1,7 @@
 """Host app detection (Unity/Blender/TRELLIS), GPU VRAM visibility, and setup wizard bridge controller."""
 from __future__ import annotations
 
+import os
 import pathlib
 import threading
 from typing import TYPE_CHECKING, Any
@@ -265,23 +266,68 @@ class HostController:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_dcc_done(self, cur: dict[str, bool]) -> None:
+    def on_dcc_done(self, cur: dict[str, Any]) -> None:
         win = self._win
         win._dcc_busy = False
+        prev = dict(win.last_detected_apps)
+        unity_now = bool(cur.get("unity"))
+        blender_now = bool(cur.get("blender"))
+        u_proj = (
+            str(cur.get("unity_project_path") or win._latest_live_map.get("unity_project_path") or "").strip()
+            if unity_now
+            else ""
+        )
+        cur_state = dict(cur)
+        cur_state["unity_project_path"] = u_proj
+        prev_u_proj = str(prev.get("unity_project_path") or "").strip()
+
         ws = win.workspace_tools()
         has_unity_ws = any(t.id in ("unity_mcp", "unity_pipeline") for t in ws)
         unity_already_on = any(t.id in ("unity_mcp", "unity_pipeline") and t.enabled for t in ws)
         has_blender_ws = any(t.id == "blender_mcp" for t in ws)
         blender_already_on = any(t.id == "blender_mcp" and t.enabled for t in ws)
-        if cur.get("unity") and not win.last_detected_apps.get("unity") and has_unity_ws and not unity_already_on:
-            win.set_status(
-                tr(win.lang, "msg_dcc_detected", app="Unity Editor", prof=profile_title("unity_shader", win.lang))
+
+        unity_transition = unity_now and (
+            not prev.get("unity")
+            or (u_proj and os.path.normcase(u_proj) != os.path.normcase(prev_u_proj))
+        )
+        blender_transition = blender_now and not prev.get("blender")
+
+        if not unity_now and not blender_now and getattr(win, "_suggested_auto_profile", None):
+            win._suggested_auto_profile = None
+            self.refresh_host_dep_banner()
+
+        if unity_transition or blender_transition:
+            prof_id, prof_lbl, ctx_lbl, is_proj_specific = win.resolve_matching_profile_for_context(
+                u_proj if unity_transition else "",
+                unity_open=unity_transition,
+                blender_open=blender_transition and not unity_transition,
             )
-        elif cur.get("blender") and not win.last_detected_apps.get("blender") and has_blender_ws and not blender_already_on:
-            win.set_status(
-                tr(win.lang, "msg_dcc_detected", app="Blender", prof=profile_title("modeling_3d", win.lang))
+            engine_relevant = (
+                is_proj_specific
+                or (unity_transition and has_unity_ws and not unity_already_on)
+                or (blender_transition and not unity_transition and has_blender_ws and not blender_already_on)
             )
-        win.last_detected_apps = cur
+            if prof_id and engine_relevant and win.meta.get("active_profile") != prof_id:
+                auto_switch = bool(win.meta.get("auto_switch_profiles", True))
+                has_unsaved_custom = (not win.meta.get("active_profile")) and any(t.enabled for t in ws)
+                if auto_switch and not has_unsaved_custom:
+                    win._suggested_auto_profile = None
+                    if win.apply_profile_by_id(prof_id, ask_confirm=False):
+                        sw_msg = tr(win.lang, "msg_auto_profile_switched", ctx=ctx_lbl, prof=prof_lbl)
+                        win.logs.add("INFO", tr(win.lang, "log_src_profile"), sw_msg)
+                        win.set_status(sw_msg)
+                        win._refresh_logs_tab()
+                else:
+                    win._suggested_auto_profile = {
+                        "profile_id": prof_id,
+                        "profile_title": prof_lbl,
+                        "context": ctx_lbl,
+                    }
+                    win.set_status(tr(win.lang, "msg_dcc_detected", app=ctx_lbl, prof=prof_lbl))
+                    self.refresh_host_dep_banner()
+
+        win.last_detected_apps = cur_state
         self.update_vram_visibility()
 
     def refresh_host_dep_banner(self) -> None:
@@ -296,6 +342,23 @@ class HostController:
                 w.deleteLater()
 
         missing: list[dict[str, Any]] = []
+        sugg = getattr(win, "_suggested_auto_profile", None)
+        if isinstance(sugg, dict) and sugg.get("profile_id"):
+            if win.meta.get("active_profile") == sugg["profile_id"]:
+                win._suggested_auto_profile = None
+            else:
+                p_lbl = str(sugg.get("profile_title") or "")
+                c_lbl = str(sugg.get("context") or "")
+                missing.append(
+                    {
+                        "action": "apply_suggested_profile",
+                        "profile_id": str(sugg["profile_id"]),
+                        "host": "profile",
+                        "title": tr(win.lang, "banner_prof_match", ctx=c_lbl, prof=p_lbl),
+                        "detail": tr(win.lang, "banner_prof_match_tip", prof=p_lbl),
+                        "btn_label": tr(win.lang, "banner_btn_switch_prof", prof=p_lbl),
+                    }
+                )
         snap = win._env_snapshot
         if snap is not None:
             if not snap.installed_client_codes:
@@ -349,6 +412,13 @@ class HostController:
 
         if action == "open_setup":
             self.open_setup_wizard()
+            return
+        if action == "apply_suggested_profile":
+            win._suggested_auto_profile = None
+            pid = str(dep_info.get("profile_id") or "")
+            if pid:
+                win.apply_profile_by_id(pid, ask_confirm=False)
+            self.refresh_host_dep_banner()
             return
         if action == "pick_unity_project":
             folder = QFileDialog.getExistingDirectory(win, tr(win.lang, "set_proj_pick"))

@@ -4650,6 +4650,286 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("vagent-skills", chk.latest_version)
         self.assertFalse(chk.has_update)
 
+    def test_v190_crash_guard_stdio_integrity_system_install_and_auto_profile(self) -> None:
+        """Verify v1.9.0 crash guard secret redaction, <1ms stdio package integrity probe, MS-SHLLINK permanent installer, and auto-profile matching."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from app.auto_heal import classify_log_for_auto_heal
+        from app.crash_guard import (
+            CRASH_LOG_FILENAME,
+            install_crash_guard,
+            record_unhandled_exception,
+            uninstall_crash_guard,
+        )
+        from app.diagnostics import inspect_stdio_package_integrity
+        from app.processes import probe_tool_health
+        from app.system_install import (
+            _CLSID_SHELL_LINK,
+            _LNK_HEADER_SIZE,
+            build_autostart_command,
+            create_windows_shortcut,
+            get_permanent_install_exe,
+            install_app_to_local_programs,
+            is_running_from_permanent_install,
+            is_running_from_volatile_folder,
+            set_windows_autostart_enabled,
+        )
+        from app.ui.dialogs.manage_profiles import ManageProfilesDialog
+        from app.ui.dialogs.settings import SettingsDialog
+        from app.ui.main_window import MainWindow
+
+        # 1. Global Crash Guard: secret redaction, deduplication, LogDatabase ERR row, and clean hook teardown
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            vault = WindowsDpapiVault(base / VAULT_FILENAME)
+            vault.set_secret("OPENAI_API_KEY", "sk-LiveSecretToken9988776655443322")
+            logs_db = LogDatabase(base / LOG_DB_FILENAME, vault=vault)
+
+            class _DummyWin:
+                lang = "tr"
+
+                def __init__(self) -> None:
+                    self.vault = vault
+                    self.logs = logs_db
+
+            dummy_w = _DummyWin()
+            prev_sys = sys.excepthook
+            prev_thr = threading.excepthook
+            try:
+                crash_file = install_crash_guard(base, win_provider=lambda: dummy_w, enable_faulthandler=True)
+                self.assertNotEqual(sys.excepthook, prev_sys)
+                self.assertNotEqual(threading.excepthook, prev_thr)
+
+                try:
+                    raise RuntimeError("Callback failed using sk-LiveSecretToken9988776655443322")
+                except RuntimeError as exc:
+                    recorded1 = record_unhandled_exception(type(exc), exc, exc.__traceback__, thread_name="Worker-1")
+                    recorded2 = record_unhandled_exception(type(exc), exc, exc.__traceback__, thread_name="Worker-1")
+
+                self.assertTrue(recorded1)
+                self.assertFalse(recorded2)  # Deduplicated within 5s burst window
+                self.assertFalse(record_unhandled_exception(SystemExit, SystemExit(0), None))
+
+                crash_txt = crash_file.read_text(encoding="utf-8")
+                self.assertIn("RuntimeError", crash_txt)
+                self.assertNotIn("sk-LiveSecretToken9988776655443322", crash_txt)
+                self.assertTrue((base / CRASH_LOG_FILENAME).is_file())
+
+                rows = logs_db.query(level="ERR")
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["tool"], "Runtime Guard")
+                self.assertNotIn("sk-LiveSecretToken9988776655443322", rows[0]["summary"])
+                self.assertNotIn("sk-LiveSecretToken9988776655443322", rows[0]["raw_detail"])
+            finally:
+                uninstall_crash_guard()
+            self.assertEqual(sys.excepthook, prev_sys)
+            self.assertEqual(threading.excepthook, prev_thr)
+
+        # 2. <1ms Zero-Subprocess Stdio Package Integrity Probe -> WARN badge + Auto-Heal plan
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            roaming = base / "Roaming"
+            local_app = base / "Local"
+            npx_root = local_app / "npm-cache" / "_npx"
+
+            cat = build_default_catalog()
+            gltf = next(t for t in cat if t.id == "gltf_transform")
+            gltf.in_workspace = True
+            gltf.installed = True
+            gltf.enabled = True
+
+            # Uncached on-demand npx package is healthy (not falsely flagged before first run)
+            ok0, err0 = inspect_stdio_package_integrity(gltf, appdata_dir=roaming, npx_roots=[npx_root], lang="tr")
+            self.assertTrue(ok0)
+            self.assertEqual(err0, "")
+
+            # Corrupt _npx cache entry missing `dist/server.js` immediately flags corrupt package
+            broken_npx = npx_root / "257969ecb0d5f17c"
+            broken_pkg = broken_npx / "node_modules" / "3d-asset-processing-mcp"
+            (broken_pkg / "dist").mkdir(parents=True)
+            (broken_npx / "package.json").write_text('{"dependencies":{"3d-asset-processing-mcp":"0.0.1-beta.6"}}', encoding="utf-8")
+            (broken_pkg / "package.json").write_text(
+                '{"name":"3d-asset-processing-mcp","version":"0.0.1-beta.6","bin":{"3d-asset-processing-mcp":"./dist/server.js"}}',
+                encoding="utf-8",
+            )
+            ok1, err1 = inspect_stdio_package_integrity(gltf, appdata_dir=roaming, npx_roots=[npx_root], lang="tr")
+            self.assertFalse(ok1)
+            self.assertIn("Cannot find module", err1)
+
+            with (
+                mock.patch("app.processes.resolve_executable_no_cwd", return_value=r"C:\Program Files\nodejs\npx.cmd"),
+                mock.patch("app.diagnostics.inspect_stdio_package_integrity", return_value=(False, err1)),
+            ):
+                p_ok, h_state, ping_lbl, _ms, p_det, _loc = probe_tool_health(
+                    gltf, 10, {}, {}, lang="tr", runtime_active=True
+                )
+            self.assertFalse(p_ok)
+            self.assertEqual(h_state, "warn")
+            self.assertEqual(ping_lbl, "Paket bozuk")
+            heal = classify_log_for_auto_heal(
+                {"level": "WARN", "tool": gltf.name, "summary": ping_lbl, "raw_detail": p_det},
+                cat,
+                lang="tr",
+            )
+            self.assertIsNotNone(heal)
+            assert heal is not None
+            self.assertEqual(heal.action_id, "install_missing_tool")
+
+            # Corrupt uv tool environment missing Scripts/python.exe
+            bm = next(t for t in cat if t.id == "blender_mcp")
+            bad_uv = roaming / "uv" / "tools" / "mcp-for-blender" / "Lib" / "site-packages"
+            bad_uv.mkdir(parents=True)
+            ok_uv, err_uv = inspect_stdio_package_integrity(bm, appdata_dir=roaming, npx_roots=[npx_root], lang="en")
+            self.assertFalse(ok_uv)
+            self.assertIn("Corrupt uv tool environment", err_uv)
+
+        # 3. Permanent Windows Installer, Zero-Subprocess [MS-SHLLINK] .lnk Writer, and HKCU Tray Autostart
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            dl_dir = base / "Downloads"
+            dl_dir.mkdir(parents=True)
+            # Non-executable dummy payload (never executed — respects live AV sensors)
+            fake_exe = dl_dir / "AIconomy.exe"
+            fake_exe.write_bytes(b"AICONOMY_DUMMY_PAYLOAD_V190")
+            local_app = base / "LocalAppData"
+            sm_dir = base / "StartMenu" / "Programs"
+            dk_dir = base / "Türkçe Masaüstü"
+
+            self.assertTrue(is_running_from_volatile_folder(fake_exe))
+            self.assertFalse(is_running_from_permanent_install(fake_exe, localappdata_dir=local_app))
+
+            with mock.patch("app.system_install.is_windows_autostart_enabled", return_value=False):
+                ok_inst, dest_exe, _inst_msg = install_app_to_local_programs(
+                    source_exe=fake_exe,
+                    localappdata_dir=local_app,
+                    start_menu_dir=sm_dir,
+                    desktop_dir=dk_dir,
+                    create_start_menu=True,
+                    create_desktop=True,
+                    relaunch_installed=False,
+                    lang="tr",
+                )
+            self.assertTrue(ok_inst)
+            self.assertEqual(dest_exe, get_permanent_install_exe(localappdata_dir=local_app))
+            self.assertEqual(dest_exe.read_bytes(), b"AICONOMY_DUMMY_PAYLOAD_V190")
+            self.assertTrue(is_running_from_permanent_install(dest_exe, localappdata_dir=local_app))
+            self.assertFalse(is_running_from_volatile_folder(dest_exe, localappdata_dir=local_app))
+
+            sm_lnk = sm_dir / "AIconomy.lnk"
+            dk_lnk = dk_dir / "AIconomy.lnk"
+            self.assertTrue(sm_lnk.is_file())
+            self.assertTrue(dk_lnk.is_file())
+            lnk_bytes = dk_lnk.read_bytes()
+            self.assertEqual(int.from_bytes(lnk_bytes[:4], "little"), _LNK_HEADER_SIZE)
+            self.assertEqual(lnk_bytes[4:20], _CLSID_SHELL_LINK)
+            self.assertIn(str(dest_exe.resolve()).encode("utf-16-le"), lnk_bytes)
+
+            tray_lnk = create_windows_shortcut(base / "Tray.lnk", dest_exe, arguments="--start-in-tray")
+            self.assertIn("--start-in-tray".encode("utf-16-le"), tray_lnk.read_bytes())
+
+            auto_cmd = build_autostart_command(dest_exe)
+            self.assertTrue(auto_cmd.endswith(" --start-in-tray"))
+            fake_reg_key = mock.MagicMock()
+            fake_reg_key.__enter__.return_value = fake_reg_key
+            with mock.patch("app.system_install.winreg") as m_reg:
+                m_reg.HKEY_CURRENT_USER = 1
+                m_reg.KEY_SET_VALUE = 2
+                m_reg.REG_SZ = 1
+                m_reg.CreateKeyEx.return_value = fake_reg_key
+                ok_as1, _ = set_windows_autostart_enabled(True, exe_path=dest_exe, lang="tr")
+                self.assertTrue(ok_as1)
+                m_reg.SetValueEx.assert_called_once()
+                ok_as2, _ = set_windows_autostart_enabled(False, exe_path=dest_exe, lang="tr")
+                self.assertTrue(ok_as2)
+                m_reg.DeleteValue.assert_called_once()
+
+        # 4. Project / Engine Auto-Profile Matching, Explicit Binding, Unsaved Custom Layout Protection, & Settings UI
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            proj_dir = base / "project-train-unity"
+            proj_dir.mkdir(parents=True)
+            win = MainWindow(data_dir=base, sync_live_environment=False)
+            try:
+                win.projects_map["project-train-unity"] = str(proj_dir)
+                presets = win._get_custom_presets()
+                presets["project-train-unity"] = {
+                    "name": "project-train-unity",
+                    "saved_at": "2026-12-19 13:00",
+                    "enabled_count": 1,
+                    "active_blender_skills": ["blender-director"],
+                    "tools": {"serena": {"in_workspace": True, "enabled": True}},
+                }
+                presets["custom-override"] = {
+                    "name": "custom-override",
+                    "saved_at": "2026-12-19 13:05",
+                    "enabled_count": 1,
+                    "active_blender_skills": ["blender-director"],
+                    "tools": {"caveman": {"in_workspace": True, "enabled": True}},
+                }
+
+                # Automatic match by project name
+                pid1, ttl1, ctx1, spec1 = win.resolve_matching_profile_for_context(str(proj_dir), unity_open=True)
+                self.assertEqual((pid1, ttl1, ctx1, spec1), ("custom:project-train-unity", "project-train-unity", "project-train-unity", True))
+
+                # Explicit project -> profile binding overrides name match
+                win.meta["project_profiles"] = {"project-train-unity": "custom:custom-override"}
+                pid2, ttl2, _ctx2, spec2 = win.resolve_matching_profile_for_context(str(proj_dir), unity_open=True)
+                self.assertEqual((pid2, ttl2, spec2), ("custom:custom-override", "custom-override", True))
+
+                # Case A: Named active profile + auto_switch_profiles=True -> switches automatically
+                win.meta["active_profile"] = "builtin:token_saver_only"
+                win.meta["auto_switch_profiles"] = True
+                win.last_detected_apps = {"unity": False, "blender": False, "trellis_server": False}
+                win.host_ctrl.on_dcc_done(
+                    {"unity": True, "blender": False, "trellis_server": False, "unity_project_path": str(proj_dir)}
+                )
+                self.assertEqual(win.meta["active_profile"], "custom:custom-override")
+
+                # Case B: Unsaved ad-hoc Custom layout (`active_profile == ""` with enabled tool) -> protected, offers 1-click banner switch
+                win.meta["active_profile"] = ""
+                ser = next(t for t in win.tools if t.id == "serena")
+                ser.in_workspace = True
+                ser.installed = True
+                ser.enabled = True
+                win.last_detected_apps = {"unity": False, "blender": False, "trellis_server": False}
+                win.host_ctrl.on_dcc_done(
+                    {"unity": True, "blender": False, "trellis_server": False, "unity_project_path": str(proj_dir)}
+                )
+                self.assertEqual(win.meta["active_profile"], "")  # Unsaved layout preserved!
+                self.assertIsNotNone(getattr(win, "_suggested_auto_profile", None))
+                win.host_ctrl.handle_launch_host_app({"action": "apply_suggested_profile", "profile_id": "custom:custom-override"})
+                self.assertEqual(win.meta["active_profile"], "custom:custom-override")
+
+                # Deleting bound custom profile cleans project_profiles binding
+                mp_dlg = ManageProfilesDialog(win)
+                try:
+                    with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                        for i in range(mp_dlg.list_w.count()):
+                            it = mp_dlg.list_w.item(i)
+                            if it.data(Qt.ItemDataRole.UserRole) == "custom-override":
+                                mp_dlg.list_w.setCurrentRow(i)
+                                break
+                        mp_dlg._delete_selected()
+                finally:
+                    mp_dlg.close()
+                self.assertNotIn("project-train-unity", win.get_project_profiles_map())
+
+                # SettingsDialog initializes new v1.9.0 controls cleanly in both languages
+                for lang_code in ("tr", "en"):
+                    win.set_language(lang_code)
+                    s_dlg = SettingsDialog(win)
+                    try:
+                        self.assertTrue(hasattr(s_dlg, "auto_switch_prof_cb"))
+                        self.assertTrue(hasattr(s_dlg, "win_autostart_cb"))
+                        self.assertTrue(hasattr(s_dlg, "btn_proj_bind_prof"))
+                    finally:
+                        s_dlg.close()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

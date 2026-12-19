@@ -2,6 +2,23 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.9.0] - 2026-12-19
+
+Global silent exception & crash guard, `<1ms` main-table stdio package integrity probes, Bitdefender-safe 1-click permanent Windows installation (`%LOCALAPPDATA%\Programs\AIconomy`) with zero-subprocess `.lnk` shortcuts & tray autostart, and project/engine-based automatic profile matching.
+
+- **Global Silent Exception & Native Fault Guard (`app/crash_guard.py`, `main.py`):**
+  - Added `install_crash_guard()` hooking `sys.excepthook`, `threading.excepthook`, and rotating `faulthandler` crash dumps (`aiconomy-crash.log`, capped at `512 KB`) so windowless `console=False` builds never swallow unexpected Qt slot or worker-thread errors.
+  - Scrubs all embedded and unlocked DPAPI vault secrets via `redact_secrets()`, deduplicates rapid identical exception bursts (`5s` window), and writes directly into the **Logs** tab (`ERR` / `Runtime Guard`).
+- **Main-Table `<1ms` Stdio Package Integrity Probe (`app/diagnostics.py`, `app/processes.py`, `app/auto_heal.py`):**
+  - Added `inspect_stdio_package_integrity()` inside `probe_tool_health()` to detect half-extracted or missing `bin`/`main` targets across `_npx`, global `npm`, and `uv/tools` environments with zero subprocess overhead — surfacing **`Corrupt package`** (`WARN`) directly in the main Tools table with 1-click Auto-Heal repair.
+- **1-Click Permanent Windows Installation, Zero-Subprocess Shortcuts & Tray Autostart (`app/system_install.py`, `app/ui/dialogs/settings.py`, `main.py`):**
+  - Added 1-click permanent installation out of `Downloads` into `%LOCALAPPDATA%\Programs\AIconomy\AIconomy.exe` with seamless `--post-update-relaunch` handoff.
+  - Implemented pure in-process `[MS-SHLLINK]` `.lnk` shortcut creation using Win32 `SHGetKnownFolderPath` and `ILCreateFromPathW` (supporting redirected/localized Windows Desktop and Start Menu paths with zero `powershell.exe` or `wscript.exe` spawns).
+  - Added **Start AIconomy minimized in system tray when Windows starts** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--start-in-tray`).
+- **Project & Engine Automatic Profile Matching (`app/ui/mixins/profiles_mixin.py`, `app/ui/controllers/host_controller.py`, `app/ui/dialogs/settings.py`, `app/ui/dialogs/manage_profiles.py`):**
+  - Added `resolve_matching_profile_for_context()` matching live opened Unity `-projectPath` folders and Blender sessions against explicit **Settings > Projects -> Link Profile...** bindings, project-named saved profiles, project-scoped profiles, and engine defaults.
+  - Automatically switches profiles when on a named/empty layout, while protecting unsaved ad-hoc `Custom` layouts with a non-destructive 1-click **Switch to Profile** banner button.
+
 ## [1.8.7] - 2026-12-19
 
 Corrupt `_npx` entrypoint auto-recovery, Auto-Heal `_npx` cache eviction, accurate Windows `cmd /c` stdio crash classification, persistent built-in `uvx`/`npx` version pinning across restarts, and non-SemVer Git tag filtering.

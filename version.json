@@ -1,5 +1,5 @@
 {
-  "version": "1.8.7",
+  "version": "1.9.0",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.8.7 release: detects and auto-heals corrupted _npx/<hash> cache entries missing declared bin/main entrypoints (such as missing dist/server.js) during stdio diagnostics and retries cleanly; purges stale _npx package caches automatically on Auto-Heal repair, npm install, upgrade, and uninstall; distinguishes early Windows cmd.exe batch crashes (exit code != 0) from true 30s stdio handshake timeouts; persists upgraded uvx/npx version pins across restarts with repo_url state binding while normalizing stale pre-migration state versions; and filters non-SemVer monorepo commit-SHA tags from plugin update badges."
+  "changelog": "v1.9.0 release: adds a global silent exception & native crash guard (recording secret-redacted main/worker tracebacks directly to the Logs tab and aiconomy-crash.log); adds <1ms zero-subprocess stdio package integrity checks to the main Tools table so broken _npx/npm/uv packages immediately surface a WARN badge with 1-click Auto-Heal; adds 1-click permanent installation to %LOCALAPPDATA%\\Programs\\AIconomy, zero-subprocess [MS-SHLLINK] Start Menu & Desktop shortcuts, and Windows startup in system tray (--start-in-tray); and adds automatic project/engine profile matching & linking when Unity projects or Blender open."
 }

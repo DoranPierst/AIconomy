@@ -387,6 +387,14 @@ def classify_log_for_auto_heal(
         or "komut bulunamadı" in blob
         or "command not found" in blob
         or "cannot find module" in blob
+        or "paket bozuk" in blob
+        or "corrupt package" in blob
+        or "corrupt npx" in blob
+        or "corrupt global npm" in blob
+        or "corrupt uv tool" in blob
+        or "bozuk npx" in blob
+        or "bozuk global npm" in blob
+        or "bozuk uv araç" in blob
         or "exit code" in blob
         or "çıkış kodu" in blob
         or "güncelleme hatası" in blob
