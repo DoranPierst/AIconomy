@@ -140,6 +140,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
         self.bridge.port_kill_done.connect(self.health_ctrl.on_port_kill_done)
         self.bridge.runtime_transition_done.connect(self.runtime_ctrl.on_runtime_transition_done)
         self.bridge.lib_install_progress.connect(self.update_ctrl.on_lib_install_progress)
+        self.bridge.lib_install_subprogress.connect(self.update_ctrl.on_lib_install_subprogress)
         self.bridge.lib_install_item_done.connect(self.update_ctrl.on_lib_install_item_done)
         self.bridge.lib_install_all_done.connect(self.update_ctrl.on_lib_install_all_done)
         self.bridge.lib_uninstall_done.connect(self.update_ctrl.on_lib_uninstall_done)

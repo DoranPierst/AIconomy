@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -573,6 +574,7 @@ def install_uv_windows(
     dest_dir: pathlib.Path | None = None,
     download_url: str = "",
     progress_cb: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """Download official Astral uv/uvx binaries into ``%USERPROFILE%\\.local\\bin`` and add to User PATH."""
     is_tr = lang == "tr"
@@ -605,6 +607,12 @@ def install_uv_windows(
             max_bytes = 64 * 1024 * 1024
             last_emit = 0.0
             while read_bytes < max_bytes:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, (
+                        "uv / uvx kurulumu kullanıcı tarafından durduruldu."
+                        if is_tr
+                        else "uv / uvx installation cancelled by user."
+                    )
                 chunk = resp.read(65536)
                 if not chunk:
                     break
@@ -812,6 +820,7 @@ def install_winget_package(
     fallback_url: str = "",
     lang: str = "en",
     progress_cb: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """Install a Windows software prerequisite via ``winget`` with live download/install progress reporting."""
     is_tr = lang == "tr"
@@ -859,10 +868,39 @@ def install_winget_package(
         buf = ""
         last_pct = 2
         if proc.stdout is not None:
+            def _kill_proc_tree(p: subprocess.Popen[Any]) -> None:
+                try:
+                    import psutil
+
+                    parent = psutil.Process(p.pid)
+                    for ch in parent.children(recursive=True):
+                        with contextlib.suppress(Exception):
+                            ch.kill()
+                except Exception:
+                    pass
+                with contextlib.suppress(Exception):
+                    p.kill()
+
+            if cancel_event is not None:
+                def _cancel_watch() -> None:
+                    while proc.poll() is None:
+                        if cancel_event.is_set():
+                            _kill_proc_tree(proc)
+                            return
+                        time.sleep(0.15)
+
+                threading.Thread(target=_cancel_watch, daemon=True).start()
+
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _kill_proc_tree(proc)
+                    return False, (
+                        f"{display_name} kurulumu kullanıcı tarafından durduruldu."
+                        if is_tr
+                        else f"{display_name} installation cancelled by user."
+                    )
                 if time.monotonic() > deadline:
-                    with contextlib.suppress(Exception):
-                        proc.kill()
+                    _kill_proc_tree(proc)
                     return False, (
                         f"{display_name} kurulumu zaman aşımına uğradı."
                         if is_tr
@@ -889,6 +927,12 @@ def install_winget_package(
                             if pct >= last_pct:
                                 last_pct = pct
                                 _emit(pct, lbl)
+            if cancel_event is not None and cancel_event.is_set():
+                return False, (
+                    f"{display_name} kurulumu kullanıcı tarafından durduruldu."
+                    if is_tr
+                    else f"{display_name} installation cancelled by user."
+                )
             if buf.strip():
                 stripped = _ANSI_ESCAPE_RE.sub("", buf).strip()
                 collected.append(stripped)

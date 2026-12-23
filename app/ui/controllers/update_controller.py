@@ -19,6 +19,7 @@ from ...plugins import (
     check_all_tools_updates_parallel,
     detect_manual_tool_installed,
     install_library_tool,
+    install_task_context,
     is_manual_local_tool,
     sync_pinned_version_on_tool,
     uninstall_library_tool,
@@ -45,6 +46,31 @@ class UpdateController:
 
     def __init__(self, win: "MainWindow") -> None:
         self._win = win
+        self._install_cancel_event: threading.Event | None = None
+
+    def cancel_active_install(self) -> None:
+        """Cancel the currently running plugin install or update immediately."""
+        win = self._win
+        ev = self._install_cancel_event
+        if ev is not None:
+            ev.set()
+            if hasattr(win, "btn_stop_install"):
+                win.btn_stop_install.setEnabled(False)
+            msg = tr(win.lang, "msg_stopping_install")
+            win.update_prog.setFormat(msg)
+            win.set_status(msg)
+
+    def on_lib_install_subprogress(self, pct: int, label: str) -> None:
+        win = self._win
+        if not win.updating_busy:
+            return
+        clamped = max(0, min(100, int(pct)))
+        if win.update_prog.maximum() != 100:
+            win.update_prog.setMaximum(100)
+        win.update_prog.setValue(clamped)
+        if label:
+            win.update_prog.setFormat(f"{label} (%{clamped})" if win.lang == "tr" else f"{label} ({clamped}%)")
+            win.set_status(f"{label} (%{clamped})" if win.lang == "tr" else f"{label} ({clamped}%)")
 
     # --- PLUGIN VERSION CHECK & BATCH UPDATES ---
     def run_plugin_update_check(self, manual: bool = False) -> None:
@@ -172,10 +198,17 @@ class UpdateController:
         win._refresh_plugins_tab(lazy=True)
 
         total = len(target_tools)
-        win.update_prog.setMaximum(total)
+        cancel_ev = threading.Event()
+        self._install_cancel_event = cancel_ev
+        win.update_prog.setMaximum(100)
         win.update_prog.setValue(0)
         win.update_prog.setFormat(tr(win.lang, "plug_prog_init", tot=total))
-        win.update_prog.show()
+        if hasattr(win, "btn_stop_install"):
+            win.btn_stop_install.setEnabled(True)
+        if hasattr(win, "update_prog_row"):
+            win.update_prog_row.show()
+        else:
+            win.update_prog.show()
         win.set_status(tr(win.lang, "msg_plug_updating", n=total))
 
         wanted_skills = set(win.active_skills)
@@ -187,11 +220,24 @@ class UpdateController:
             fail_cnt = 0
             details: list[str] = []
             for idx, tool_snap in enumerate(items, start=1):
+                if cancel_ev.is_set():
+                    break
                 safe_emit(win.bridge.update_progress, idx, total, tool_snap.name)
                 prev_v = tool_snap.version.strip().lstrip("vV")
-                ok, new_ver, msg, raw_log = update_single_tool(
-                    tool_snap, wanted_skills, install_if_missing=install_if_missing, lang=lang_snap
-                )
+                base_pct = int(((idx - 1) / max(1, total)) * 100)
+                span_pct = max(1, int(100 / max(1, total)))
+
+                def _sub_cb(sub_p: int, _det: str, bp: int = base_pct, sp: int = span_pct, nm: str = tool_snap.name) -> None:
+                    overall = min(99, bp + int(sp * max(0, min(100, sub_p)) / 100))
+                    safe_emit(win.bridge.lib_install_subprogress, overall, f"{idx}/{total} {nm}")
+
+                with install_task_context(cancel_ev, _sub_cb):
+                    ok, new_ver, msg, raw_log = update_single_tool(
+                        tool_snap, wanted_skills, install_if_missing=install_if_missing, lang=lang_snap
+                    )
+                if cancel_ev.is_set():
+                    msg = tr(lang_snap, "msg_install_cancelled")
+                    ok = False
                 target_v = (tool_snap.latest_version or new_ver or tool_snap.version).strip().lstrip("vV")
                 safe_emit(win.bridge.update_item_done, tool_snap.id, ok, prev_v, target_v, msg, raw_log)
                 if ok:
@@ -226,20 +272,29 @@ class UpdateController:
 
     def on_update_progress(self, idx: int, total: int, tool_name: str) -> None:
         win = self._win
-        win.update_prog.setValue(idx - 1)
+        pct = int(((idx - 1) / max(1, total)) * 100)
+        win.update_prog.setValue(pct)
         step = tr(win.lang, "plug_prog_step", idx=idx, tot=total, name=tool_name)
-        win.update_prog.setFormat(step)
+        win.update_prog.setFormat(f"{step} (%{pct})" if win.lang == "tr" else f"{step} ({pct}%)")
         win.set_status(step)
 
     def on_update_all_done(self, ok_cnt: int, fail_cnt: int, _summary_text: str) -> None:
         win = self._win
+        was_cancelled = bool(self._install_cancel_event and self._install_cancel_event.is_set())
+        self._install_cancel_event = None
         win.updating_busy = False
         if hasattr(win, "_updating_tool_ids"):
             win._updating_tool_ids.clear()
         win.btn_plugins_check.setEnabled(True)
         win.update_prog.setValue(win.update_prog.maximum())
-        win.update_prog.setFormat(tr(win.lang, "plug_prog_done", ok=ok_cnt, fail=fail_cnt))
-        QTimer.singleShot(3500, win, win.update_prog.hide)
+        done_fmt = (
+            tr(win.lang, "msg_install_cancelled")
+            if was_cancelled
+            else tr(win.lang, "plug_prog_done", ok=ok_cnt, fail=fail_cnt)
+        )
+        win.update_prog.setFormat(done_fmt)
+        hide_target = win.update_prog_row if hasattr(win, "update_prog_row") else win.update_prog
+        QTimer.singleShot(3500, win, hide_target.hide)
 
         self.on_plugin_check_done(None, manual=False)
         if fail_cnt > 0:
@@ -532,10 +587,17 @@ class UpdateController:
             win._installing_tool_ids.add(t.id)
 
         total = len(target_tools)
-        win.update_prog.setMaximum(total)
+        cancel_ev = threading.Event()
+        self._install_cancel_event = cancel_ev
+        win.update_prog.setMaximum(100)
         win.update_prog.setValue(0)
         win.update_prog.setFormat(tr(win.lang, "plug_prog_dl_init", tot=total))
-        win.update_prog.show()
+        if hasattr(win, "btn_stop_install"):
+            win.btn_stop_install.setEnabled(True)
+        if hasattr(win, "update_prog_row"):
+            win.update_prog_row.show()
+        else:
+            win.update_prog.show()
         win.set_status(tr(win.lang, "msg_lib_installing", n=total))
         win._refresh_plugins_tab(lazy=True)
 
@@ -547,10 +609,23 @@ class UpdateController:
             ok_cnt = 0
             fail_cnt = 0
             for idx, tool_snap in enumerate(items, start=1):
+                if cancel_ev.is_set():
+                    break
                 safe_emit(win.bridge.lib_install_progress, idx, total, tool_snap.name)
-                ok, new_ver, msg, raw_log = install_library_tool(
-                    tool_snap, wanted_skills, lang=lang_snap
-                )
+                base_pct = int(((idx - 1) / max(1, total)) * 100)
+                span_pct = max(1, int(100 / max(1, total)))
+
+                def _sub_cb(sub_p: int, _det: str, bp: int = base_pct, sp: int = span_pct, nm: str = tool_snap.name) -> None:
+                    overall = min(99, bp + int(sp * max(0, min(100, sub_p)) / 100))
+                    safe_emit(win.bridge.lib_install_subprogress, overall, f"{idx}/{total} {nm}")
+
+                with install_task_context(cancel_ev, _sub_cb):
+                    ok, new_ver, msg, raw_log = install_library_tool(
+                        tool_snap, wanted_skills, lang=lang_snap
+                    )
+                if cancel_ev.is_set():
+                    msg = tr(lang_snap, "msg_install_cancelled")
+                    ok = False
                 safe_emit(
                     win.bridge.lib_install_item_done,
                     tool_snap.id,
@@ -570,9 +645,10 @@ class UpdateController:
 
     def on_lib_install_progress(self, idx: int, total: int, tool_name: str) -> None:
         win = self._win
-        win.update_prog.setValue(idx - 1)
+        pct = int(((idx - 1) / max(1, total)) * 100)
+        win.update_prog.setValue(pct)
         step = tr(win.lang, "plug_prog_dl_step", idx=idx, tot=total, name=tool_name)
-        win.update_prog.setFormat(step)
+        win.update_prog.setFormat(f"{step} (%{pct})" if win.lang == "tr" else f"{step} ({pct}%)")
         win.set_status(step)
 
     def on_lib_install_item_done(
@@ -671,14 +747,24 @@ class UpdateController:
 
     def on_lib_install_all_done(self, ok_cnt: int, fail_cnt: int) -> None:
         win = self._win
+        was_cancelled = bool(self._install_cancel_event and self._install_cancel_event.is_set())
+        self._install_cancel_event = None
         win.updating_busy = False
         win._installing_tool_ids.clear()
         win.btn_plugins_check.setEnabled(True)
         win.update_prog.setValue(win.update_prog.maximum())
-        win.update_prog.setFormat(tr(win.lang, "plug_prog_dl_done", ok=ok_cnt, fail=fail_cnt))
-        QTimer.singleShot(3500, win, win.update_prog.hide)
+        done_fmt = (
+            tr(win.lang, "msg_install_cancelled")
+            if was_cancelled
+            else tr(win.lang, "plug_prog_dl_done", ok=ok_cnt, fail=fail_cnt)
+        )
+        win.update_prog.setFormat(done_fmt)
+        hide_target = win.update_prog_row if hasattr(win, "update_prog_row") else win.update_prog
+        QTimer.singleShot(3500, win, hide_target.hide)
 
-        if fail_cnt > 0:
+        if was_cancelled:
+            win.set_status(tr(win.lang, "msg_install_cancelled"))
+        elif fail_cnt > 0:
             win.plugins_banner_lbl.setText(tr(win.lang, "plug_banner_err", fail=fail_cnt, ok=ok_cnt))
             win.plugins_banner_lbl.setStyleSheet("color: #ef4444; font-weight: 600;")
             win.btn_jump_err_logs.show()

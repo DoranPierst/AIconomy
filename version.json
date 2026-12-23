@@ -1,5 +1,5 @@
 {
-  "version": "1.10.3",
+  "version": "1.10.4",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.3 release: automatically triggers Setup Wizard environment rescan when returning focus after external setup wizards (Android Studio SDK, Unity Hub, Blender, or AI client first-launch)."
+  "changelog": "v1.10.4 release: adds live percentage progress streaming for plugin installs/updates (git clone --progress, npm, uv) in the Plugins tab, plus a Stop/Cancel button across both the Plugins tab and Setup Wizard that cleanly terminates active installer process trees on demand."
 }

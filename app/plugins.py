@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import json
 import os
@@ -10,12 +11,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import tomllib
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from .catalog import ToolSpec
 from .host_apps import NO_WINDOW
@@ -31,6 +34,65 @@ from .security import build_isolated_child_env, resolve_executable_no_cwd, witho
 from .updater import get_current_app_version, parse_semver, resolve_github_latest_release_web
 
 
+_INSTALL_TASK_LOCAL = threading.local()
+_SUBPROC_PCT_RE = re.compile(r"\b(\d{1,3})\s*%")
+
+
+@contextlib.contextmanager
+def install_task_context(
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
+):
+    """Bind optional cancel_event & progress_cb to the current worker thread for `_run_isolated_cmd`."""
+    prev_cancel = getattr(_INSTALL_TASK_LOCAL, "cancel_event", None)
+    prev_prog = getattr(_INSTALL_TASK_LOCAL, "progress_cb", None)
+    _INSTALL_TASK_LOCAL.cancel_event = cancel_event
+    _INSTALL_TASK_LOCAL.progress_cb = progress_cb
+    try:
+        yield
+    finally:
+        _INSTALL_TASK_LOCAL.cancel_event = prev_cancel
+        _INSTALL_TASK_LOCAL.progress_cb = prev_prog
+
+
+def _parse_pkg_progress(line: str) -> tuple[int, str] | None:
+    clean = line.strip()
+    if not clean:
+        return None
+    low = clean.lower()
+    m_pct = _SUBPROC_PCT_RE.search(clean)
+    if m_pct:
+        pct = max(0, min(100, int(m_pct.group(1))))
+        if "resolving deltas" in low:
+            return max(70, min(95, 70 + int(pct * 0.25))), clean[:90]
+        if "receiving objects" in low or "counting objects" in low or "compressing objects" in low:
+            return max(10, min(70, 10 + int(pct * 0.60))), clean[:90]
+        return max(5, min(95, pct)), clean[:90]
+    if "cloning into" in low:
+        return 8, clean[:90]
+    if "idealtree" in low or "resolving" in low or "resolved " in low:
+        return 25, clean[:90]
+    if "downloading" in low or "reify" in low or "prepared " in low:
+        return 55, clean[:90]
+    if "installed " in low or "added " in low or "up to date" in low:
+        return 92, clean[:90]
+    return None
+
+
+def _kill_proc_tree_plugins(proc: subprocess.Popen[Any]) -> None:
+    try:
+        import psutil
+
+        parent = psutil.Process(proc.pid)
+        for ch in parent.children(recursive=True):
+            with contextlib.suppress(Exception):
+                ch.kill()
+    except Exception:
+        pass
+    with contextlib.suppress(Exception):
+        proc.kill()
+
+
 def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.CompletedProcess[str]:
     """Run a package/git subprocess with scrubbed host secrets, CWD-safe lookup, and lifecycle scripts disabled."""
     if not cmd:
@@ -42,11 +104,26 @@ def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.Completed
             exe = resolved
     env = build_isolated_child_env({})
     args = [str(a) for a in cmd[1:]]
-    with without_pyinstaller_dll_dir():
-        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-            cmd_str = _prepare_windows_batch_invocation(exe, args, env)
+    cancel_ev: threading.Event | None = getattr(_INSTALL_TASK_LOCAL, "cancel_event", None)
+    prog_cb: Callable[[int, str], None] | None = getattr(_INSTALL_TASK_LOCAL, "progress_cb", None)
+
+    if cancel_ev is None and prog_cb is None:
+        with without_pyinstaller_dll_dir():
+            if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+                cmd_str = _prepare_windows_batch_invocation(exe, args, env)
+                return subprocess.run(
+                    cmd_str,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    env=env,
+                    creationflags=NO_WINDOW,
+                    close_fds=True,
+                )
             return subprocess.run(
-                cmd_str,
+                [exe, *args],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -56,17 +133,82 @@ def _run_isolated_cmd(cmd: list[str], timeout: int = 90) -> subprocess.Completed
                 creationflags=NO_WINDOW,
                 close_fds=True,
             )
-        return subprocess.run(
-            [exe, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+
+    if cancel_ev is not None and cancel_ev.is_set():
+        return subprocess.CompletedProcess(cmd, -1, "", "CANCELLED_BY_USER")
+
+    if pathlib.Path(exe).stem.lower() == "git" and "clone" in args and "--progress" not in args:
+        idx_c = args.index("clone")
+        args = [*args[: idx_c + 1], "--progress", *args[idx_c + 1 :]]
+
+    if prog_cb is not None:
+        with contextlib.suppress(Exception):
+            prog_cb(12, "")
+
+    with without_pyinstaller_dll_dir():
+        popen_arg: str | list[str] = (
+            _prepare_windows_batch_invocation(exe, args, env)
+            if (os.name == "nt" and exe.lower().endswith((".cmd", ".bat")))
+            else [exe, *args]
+        )
+        proc = subprocess.Popen(
+            popen_arg,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
             env=env,
             creationflags=NO_WINDOW,
             close_fds=True,
         )
+
+    if cancel_ev is not None:
+        def _watch_cancel() -> None:
+            while proc.poll() is None:
+                if cancel_ev.is_set():
+                    _kill_proc_tree_plugins(proc)
+                    return
+                time.sleep(0.12)
+
+        threading.Thread(target=_watch_cancel, daemon=True).start()
+
+    lines: list[str] = []
+    deadline = time.monotonic() + float(timeout)
+    last_pct = 12
+    buf = ""
+    if proc.stdout is not None:
+        while True:
+            if time.monotonic() > deadline:
+                _kill_proc_tree_plugins(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if cancel_ev is not None and cancel_ev.is_set():
+                _kill_proc_tree_plugins(proc)
+                return subprocess.CompletedProcess(cmd, -1, "\n".join(lines), "CANCELLED_BY_USER")
+            chunk = proc.stdout.read(256)
+            if not chunk:
+                break
+            buf += chunk.decode("utf-8", errors="replace")
+            while "\r" in buf or "\n" in buf:
+                ir = buf.find("\r")
+                in_ = buf.find("\n")
+                sep = min(i for i in (ir, in_) if i >= 0)
+                ln = buf[:sep].strip()
+                buf = buf[sep + 1 :]
+                if ln:
+                    lines.append(ln)
+                    if prog_cb is not None:
+                        parsed = _parse_pkg_progress(ln)
+                        if parsed is not None and parsed[0] > last_pct:
+                            last_pct = parsed[0]
+                            with contextlib.suppress(Exception):
+                                prog_cb(last_pct, parsed[1])
+        if buf.strip():
+            lines.append(buf.strip())
+
+    rc = proc.wait(timeout=15)
+    if cancel_ev is not None and cancel_ev.is_set():
+        return subprocess.CompletedProcess(cmd, -1, "\n".join(lines), "CANCELLED_BY_USER")
+    out_txt = "\n".join(lines)
+    return subprocess.CompletedProcess(cmd, rc, out_txt, "" if rc == 0 else out_txt)
 
 NPM_PACKAGE_MAP: dict[str, str] = {
     "bla": "bla-agents",

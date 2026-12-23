@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.4] - 2026-12-24
+
+Live percentage progress for plugin installations/updates and a Stop/Cancel button across both the Plugins tab and Setup Wizard.
+
+- **Plugins Tab Live Progress & Stop Button (`app/plugins.py`, `app/ui/tabs/plugins_tab.py`, `app/ui/controllers/update_controller.py`, `app/ui/workers.py`):**
+  - Added thread-scoped `install_task_context(cancel_event, progress_cb)` streaming live progress from `git clone --progress`, `npm`, and `uv` subprocesses onto the `0–100%` progress bar in the Plugins tab.
+  - Added a **Stop** (`Durdur`) button next to the progress bar that terminates the active installer process tree immediately and cancels any remaining queued items.
+- **Setup Wizard Stop Button (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/i18n.py`):**
+  - Added `cancel_event` support to `install_winget_package()` and `install_uv_windows()` plus a **Stop** (`Durdur`) button in the Setup Wizard footer to abort active downloads/installs immediately.
+
 ## [1.10.3] - 2026-12-24
 
 Automatic focus-return rescan in Setup Wizard after external installers or SDK wizards complete.

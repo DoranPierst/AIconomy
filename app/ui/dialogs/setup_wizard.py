@@ -60,6 +60,7 @@ class SetupWizardDialog(QDialog):
         self.main_win = parent
         self.lang = parent.lang
         self._busy = False
+        self._cancel_event: threading.Event | None = None
         self._last_action_msg = ""
         self._awaiting_external_rescan = False
         self._last_auto_rescan_ts = 0.0
@@ -109,6 +110,13 @@ class SetupWizardDialog(QDialog):
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
         foot.addWidget(self.status_lbl, stretch=1)
+
+        self.btn_stop = QPushButton(tr(self.lang, "btn_stop_install"))
+        self.btn_stop.setObjectName("dangerBtn")
+        self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stop.clicked.connect(self._on_cancel_action)
+        self.btn_stop.hide()
+        foot.addWidget(self.btn_stop)
 
         self.btn_auto_fix = QPushButton(tr(self.lang, "setup_btn_auto_fix"))
         self.btn_auto_fix.setObjectName("successBtn")
@@ -182,7 +190,7 @@ class SetupWizardDialog(QDialog):
         else:
             self.btn_auto_fix.setText(tr(self.lang, "setup_btn_auto_fix"))
 
-    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+    def _set_busy(self, busy: bool, status_text: str = "", cancellable: bool = False) -> None:
         self._busy = busy
         if busy:
             self.prog.setRange(0, 0)
@@ -192,11 +200,20 @@ class SetupWizardDialog(QDialog):
             self.prog.setRange(0, 0)
             self.prog.setFixedHeight(6)
             self.prog.setTextVisible(False)
+            self._cancel_event = None
         self.prog.setVisible(busy)
+        self.btn_stop.setVisible(busy and cancellable)
+        self.btn_stop.setEnabled(busy and cancellable)
         self.btn_rescan.setEnabled(not busy)
         self._update_auto_fix_btn_state()
         if status_text:
             self.status_lbl.setText(status_text)
+
+    def _on_cancel_action(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self.btn_stop.setEnabled(False)
+            self.status_lbl.setText(tr(self.lang, "msg_stopping_install"))
 
     def _emit_progress(self, pct: int, text: str) -> None:
         safe_emit(self._bridge.setup_action_progress, int(pct), str(text))
@@ -249,10 +266,17 @@ class SetupWizardDialog(QDialog):
                 self.status_lbl.setText(tr(self.lang, "setup_issues_found", n=missing_cnt))
         self._update_auto_fix_btn_state()
 
-    def _run_bg_action(self, action_id: str, busy_msg: str, fn: Callable[[], tuple[bool, str]]) -> None:
+    def _run_bg_action(
+        self,
+        action_id: str,
+        busy_msg: str,
+        fn: Callable[[], tuple[bool, str]],
+        cancellable: bool = False,
+    ) -> None:
         if self._busy:
             return
-        self._set_busy(True, busy_msg)
+        self._cancel_event = threading.Event() if cancellable else None
+        self._set_busy(True, busy_msg, cancellable=cancellable)
 
         def worker() -> None:
             try:
@@ -508,8 +532,9 @@ class SetupWizardDialog(QDialog):
                                 f"wg_{pid}",
                                 tr(lang, "setup_installing", name=nm),
                                 lambda pid=pid, nm=nm, u=u: install_winget_package(
-                                    pid, nm, u, lang=lang, progress_cb=self._emit_progress
+                                    pid, nm, u, lang=lang, progress_cb=self._emit_progress, cancel_event=self._cancel_event
                                 ),
+                                cancellable=True,
                             ),
                         )
                     )
@@ -575,7 +600,8 @@ class SetupWizardDialog(QDialog):
                             lambda: self._run_bg_action(
                                 "install_uv",
                                 tr(lang, "setup_installing", name="uv / uvx"),
-                                lambda: install_uv_windows(lang=lang, progress_cb=self._emit_progress),
+                                lambda: install_uv_windows(lang=lang, progress_cb=self._emit_progress, cancel_event=self._cancel_event),
+                                cancellable=True,
                             ),
                         )
                     )
@@ -607,8 +633,9 @@ class SetupWizardDialog(QDialog):
                                         f"wg_{pid}",
                                         tr(lang, "setup_installing", name=nm),
                                         lambda pid=pid, nm=nm, u=u: install_winget_package(
-                                            pid, nm, u, lang=lang, progress_cb=self._emit_progress
+                                            pid, nm, u, lang=lang, progress_cb=self._emit_progress, cancel_event=self._cancel_event
                                         ),
+                                        cancellable=True,
                                     ),
                                 )
                             )
@@ -678,7 +705,9 @@ class SetupWizardDialog(QDialog):
                                     "https://unity.com/download",
                                     lang=lang,
                                     progress_cb=self._emit_progress,
+                                    cancel_event=self._cancel_event,
                                 ),
+                                cancellable=True,
                             ),
                         )
                     )
@@ -779,7 +808,9 @@ class SetupWizardDialog(QDialog):
                                     "https://www.blender.org/download/",
                                     lang=lang,
                                     progress_cb=self._emit_progress,
+                                    cancel_event=self._cancel_event,
                                 ),
+                                cancellable=True,
                             ),
                         )
                     )

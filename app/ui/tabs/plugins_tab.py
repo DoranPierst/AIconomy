@@ -122,9 +122,20 @@ class PluginsTabMixin:
 
         lay.addWidget(banner)
 
+        self.update_prog_row = QWidget()
+        prog_lay = QHBoxLayout(self.update_prog_row)
+        prog_lay.setContentsMargins(0, 0, 0, 0)
+        prog_lay.setSpacing(8)
         self.update_prog = QProgressBar()
-        self.update_prog.hide()
-        lay.addWidget(self.update_prog)
+        self.update_prog.setRange(0, 100)
+        prog_lay.addWidget(self.update_prog, stretch=1)
+        self.btn_stop_install = QPushButton(tr(self.lang, "btn_stop_install"))
+        self.btn_stop_install.setObjectName("dangerBtn")
+        self.btn_stop_install.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stop_install.clicked.connect(self.update_ctrl.cancel_active_install)
+        prog_lay.addWidget(self.btn_stop_install)
+        self.update_prog_row.hide()
+        lay.addWidget(self.update_prog_row)
 
         # 3. SCROLLABLE CURATED LIBRARY CARDS
         self.plugins_scroll = QScrollArea()
