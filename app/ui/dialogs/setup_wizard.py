@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import pathlib
 import threading
+import time
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -60,6 +61,8 @@ class SetupWizardDialog(QDialog):
         self.lang = parent.lang
         self._busy = False
         self._last_action_msg = ""
+        self._awaiting_external_rescan = False
+        self._last_auto_rescan_ts = 0.0
         self._show_other_clients = False
         self._show_all_runtimes = False
         self._show_all_engines = False
@@ -262,6 +265,11 @@ class SetupWizardDialog(QDialog):
 
     def _on_action_done(self, action_id: str, ok: bool, msg: str) -> None:
         self._last_action_msg = msg
+        if ok and (
+            action_id in ("open_android_studio", "install_unity_hub", "install_blender")
+            or action_id.startswith(("wg_", "launch_"))
+        ):
+            self._awaiting_external_rescan = True
         self._set_busy(False, msg)
         self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "setup_log_src"), msg)
         self.main_win.set_status(msg)
@@ -319,11 +327,25 @@ class SetupWizardDialog(QDialog):
         self.main_win._refresh_table()
         self.refresh_scan()
 
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._awaiting_external_rescan
+            and not self._busy
+            and (time.monotonic() - self._last_auto_rescan_ts) >= 3.0
+        ):
+            self._last_auto_rescan_ts = time.monotonic()
+            self._awaiting_external_rescan = False
+            self.refresh_scan()
+
     def _open_unity_hub(self, hub_exe: str) -> None:
         from ...host_apps import open_unity_hub
 
         try:
             if open_unity_hub(hub_exe):
+                self._awaiting_external_rescan = True
                 self.status_lbl.setText(tr(self.lang, "setup_hub_launched"))
         except Exception as exc:
             self.status_lbl.setText(str(exc))

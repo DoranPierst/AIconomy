@@ -2,6 +2,13 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.3] - 2026-12-24
+
+Automatic focus-return rescan in Setup Wizard after external installers or SDK wizards complete.
+
+- **Auto-Rescan on Window Focus (`app/ui/dialogs/setup_wizard.py`):**
+  - Added debounced `changeEvent` (`QEvent.Type.ActivationChange`) rescanning whenever the user returns to the Setup Wizard after launching an external installer/wizard (Android Studio SDK Setup, Unity Hub, Blender, or an AI client) so readiness badges update automatically without clicking Rescan.
+
 ## [1.10.2] - 2026-12-24
 
 Live download percentage & phase streaming in Setup Wizard, automatic Android Studio launch after `winget` install for SDK setup, and preserved post-action status feedback.

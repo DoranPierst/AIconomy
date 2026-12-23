@@ -1,5 +1,5 @@
 {
-  "version": "1.10.2",
+  "version": "1.10.3",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.2 release: adds live download percentage, MB/GB progress, and install phase streaming to Setup Wizard (winget & uv), automatically launches Android Studio right after winget installation when Android SDK / adb is not yet downloaded, shows 'SDK Pending' + 'Open Android Studio' when Studio is already installed without adb, and preserves action result messages across post-action rescans."
+  "changelog": "v1.10.3 release: automatically triggers Setup Wizard environment rescan when returning focus after external setup wizards (Android Studio SDK, Unity Hub, Blender, or AI client first-launch)."
 }
