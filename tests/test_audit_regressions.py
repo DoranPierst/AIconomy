@@ -387,7 +387,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
 
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 96)
+        self.assertEqual(len(lib_specs), 97)
         for sp in lib_specs:
             self.assertNotEqual(sp.health_url, "None", f"{sp.id} has literal 'None' health_url")
             if sp.mcp_command == "npx":
@@ -2789,11 +2789,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
 
         doc = load_catalog_document(force_reload=True)
-        self.assertEqual(int(doc.get("catalog_revision", 0)), 164)
+        self.assertEqual(int(doc.get("catalog_revision", 0)), 165)
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 96)
+        self.assertEqual(len(lib_specs), 97)
         all_specs = build_default_catalog()
-        self.assertEqual(len(all_specs), 113)
+        self.assertEqual(len(all_specs), 114)
 
         by_id = {t.id: t for t in lib_specs}
         new_ids = (
@@ -2807,6 +2807,7 @@ class AuditRegressionTests(unittest.TestCase):
             "gemini_api_docs_mcp",
             "mobile_mcp",
             "flutter_dart_skills",
+            "android_cli_skills",
         )
         for tid in new_ids:
             self.assertIn(tid, by_id, f"Missing new catalog tool: {tid}")
@@ -2872,6 +2873,8 @@ class AuditRegressionTests(unittest.TestCase):
 
         req_mob = required_runtimes_for_tools([mob_tool])
         self.assertEqual(set(req_mob.keys()), {"node", "android_sdk"})
+        req_acli = required_runtimes_for_tools([by_id["android_cli_skills"]])
+        self.assertEqual(set(req_acli.keys()), {"git", "android_sdk"})
         req_flt = required_runtimes_for_tools([dart_tool, fskills_tool])
         self.assertEqual(set(req_flt.keys()), {"flutter", "git"})
 

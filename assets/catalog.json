@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 164,
+  "catalog_revision": 165,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -4556,6 +4556,52 @@
         "free_local"
       ],
       "options": []
+    },
+    {
+      "id": "android_cli_skills",
+      "name": "Android CLI (Official Skill)",
+      "category": "coding_dev",
+      "kind": "skill_pack",
+      "version": "v1.1.0",
+      "repo_url": "https://github.com/android/android-cli-plugin",
+      "schema_tokens": 120,
+      "summary": "Official Google Android CLI agent skill: create Android projects, manage SDK & emulators, inspect live UI trees, and search Android docs.",
+      "details": "Official Android Developer Tools Team skill plugin (android/android-cli-plugin) teaching AI agents how to drive the official Android CLI, ADB, virtual devices, Journeys tests, and Android Studio workflows across AGY, Codex, Claude Code, and Cursor.",
+      "when_to_use": "Enable when building, testing, or debugging Android or Flutter-Android apps with Android CLI / SDK; disable on non-Android projects.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": true,
+        "CUR": true
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": true,
+      "gear_kind": "skill_pack",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "git clone https://github.com/android/android-cli-plugin.git",
+      "mcp_server_key": "",
+      "mcp_command": "",
+      "mcp_args": [],
+      "tags": [
+        "coding_lsp",
+        "testing_qa",
+        "automation",
+        "free_local"
+      ],
+      "options": []
     }
   ],
   "tr_text": {
@@ -5126,6 +5172,11 @@
       "summary": "25 resmi Flutter & Dart skill'i: mimari, responsive layout, l10n çoklu dil, widget/integration test, statik analiz ve runtime hata düzeltme.",
       "details": "Resmi Flutter ekibi skill paketidir (flutter/agent-plugins). SKILL.md rehberlerini aktif yapay zeka istemci klasörlerine yansıtır ve alt-skill seçimiyle token tasarrufu sağlar.",
       "when_to_use": "Flutter mobil, web veya masaüstü uygulamaları ya da Dart CLI/FFI paketleri geliştirirken açın; Flutter dışı projelerde kapatın."
+    },
+    "android_cli_skills": {
+      "summary": "Resmi Google Android CLI skill eklentisi: Android proje oluşturma, SDK ve emülatör yönetimi, canlı UI ağacı inceleme ve Android doküman araması.",
+      "details": "Resmi Android Developer Tools ekibi eklentisidir (android/android-cli-plugin). AGY, Codex, Claude Code ve Cursor ajanlarına Android CLI, ADB, sanal cihazlar, Journeys testleri ve Android Studio akışlarını öğretir.",
+      "when_to_use": "Android veya Flutter-Android uygulamalarını Android CLI / SDK ile geliştirip test ederken açın; Android dışı projelerde kapatın."
     }
   }
 }

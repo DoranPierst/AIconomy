@@ -244,7 +244,7 @@ def required_runtimes_for_tools(tools: list[Any] | tuple[Any, ...] | None) -> di
         if tid in ("flutter_dart_mcp", "flutter_dart_skills") or cmd in ("dart", "flutter") or icmd.startswith(("dart ", "flutter ")):
             _add("flutter", tname)
 
-        if tid == "mobile_mcp":
+        if tid in ("mobile_mcp", "android_cli_skills"):
             _add("android_sdk", tname)
 
     return req
