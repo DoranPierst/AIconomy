@@ -387,7 +387,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
 
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 94)
+        self.assertEqual(len(lib_specs), 96)
         for sp in lib_specs:
             self.assertNotEqual(sp.health_url, "None", f"{sp.id} has literal 'None' health_url")
             if sp.mcp_command == "npx":
@@ -2789,11 +2789,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
 
         doc = load_catalog_document(force_reload=True)
-        self.assertEqual(int(doc.get("catalog_revision", 0)), 163)
+        self.assertEqual(int(doc.get("catalog_revision", 0)), 164)
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 94)
+        self.assertEqual(len(lib_specs), 96)
         all_specs = build_default_catalog()
-        self.assertEqual(len(all_specs), 111)
+        self.assertEqual(len(all_specs), 113)
 
         by_id = {t.id: t for t in lib_specs}
         new_ids = (
@@ -2805,6 +2805,8 @@ class AuditRegressionTests(unittest.TestCase):
             "virustotal_mcp",
             "google_maps_mcp",
             "gemini_api_docs_mcp",
+            "mobile_mcp",
+            "flutter_dart_skills",
         )
         for tid in new_ids:
             self.assertIn(tid, by_id, f"Missing new catalog tool: {tid}")
@@ -2856,6 +2858,35 @@ class AuditRegressionTests(unittest.TestCase):
         ):
             ok_found, _v, _msg_found, _r = install_library_tool(dart_tool, set(), lang="tr")
             self.assertTrue(ok_found)
+
+        # Mobile MCP + Flutter & Dart Official Skills + runtime diagnostics + Dart cache auto-heal
+        mob_tool = by_id["mobile_mcp"]
+        self.assertEqual(mob_tool.mcp_args, ["-y", "@mobilenext/mobile-mcp@1.0.23"])
+        fskills_tool = by_id["flutter_dart_skills"]
+        self.assertEqual(fskills_tool.kind, "skill_pack")
+        self.assertEqual(fskills_tool.gear_kind, "skill_pack")
+        self.assertTrue(fskills_tool.has_gear)
+
+        from app.environment import required_runtimes_for_tools
+        from app.diagnostics import _try_clean_corrupt_dart_mcp_cache
+
+        req_mob = required_runtimes_for_tools([mob_tool])
+        self.assertEqual(set(req_mob.keys()), {"node", "android_sdk"})
+        req_flt = required_runtimes_for_tools([dart_tool, fskills_tool])
+        self.assertEqual(set(req_flt.keys()), {"flutter", "git"})
+
+        with tempfile.TemporaryDirectory() as td_dart:
+            bundle = pathlib.Path(td_dart) / "Dart" / "install" / "app-bundles" / "dart_mcp_server"
+            bundle.mkdir(parents=True, exist_ok=True)
+            (bundle / "corrupt.snapshot").write_text("bad", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": td_dart}):
+                cleaned = _try_clean_corrupt_dart_mcp_cache(
+                    r"C:\flutter\bin\dart.bat",
+                    ["mcp-server"],
+                    "FileSystemException: dart_mcp_server app-bundles cache error",
+                )
+            self.assertTrue(cleaned)
+            self.assertFalse(bundle.exists())
 
     def test_wp2_wp3_edge_cases_toml_fingerprints_and_diag_actions(self) -> None:
         """Verify legacy managed-plugin exclusion, interpreter/flag fingerprints, inline/indented TOML cleanup, Dart exe preference, and Tab 1 UI clicks."""

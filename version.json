@@ -1,5 +1,5 @@
 {
-  "version": "1.9.1",
+  "version": "1.10.0",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.9.1 release: upgrades Caveman Always-On rules across all modes (Lite -35%, Full -65%, Ultra -75% ultracave) with strict word/fragment caps, line-scoped Auto-Clarity, Bad/Good examples, and Pre-Send Checks so every chat obeys the selected level from message #1 without typing /caveman; and automatically injects/removes composable Always-On activation rules across selected clients (AGY, CDX, CLD, CUR, global or project-scoped) for all enabled skill packs and rules (Superpowers, Blender Skills, Anthropic, Vercel, and custom GitHub rules/packs)."
+  "changelog": "v1.10.0 release: expands the curated library catalog (rev 164, 96 library / 113 total tools) with Mobile MCP (@mobilenext/mobile-mcp@1.0.23) and Flutter & Dart Official Skills (25 official skills from flutter/agent-plugins), adds dynamic Flutter & Dart CLI and Android SDK / ADB runtime readiness checks in Setup Wizard, filters internal .agents skill subdirs, and adds Windows Dart MCP app-bundle cache auto-heal (%LOCALAPPDATA%\\Dart\\install\\app-bundles\\dart_mcp_server)."
 }

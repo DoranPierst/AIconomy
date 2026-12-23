@@ -47,6 +47,8 @@ OFFICIAL_URLS: dict[str, str] = {
     "unity": "https://unity.com/download",
     "blender": "https://www.blender.org/download/",
     "renderdoc": "https://renderdoc.org/builds",
+    "flutter": "https://docs.flutter.dev/get-started/install/windows",
+    "android_sdk": "https://developer.android.com/studio",
 }
 
 WINGET_IDS: dict[str, str] = {
@@ -54,6 +56,7 @@ WINGET_IDS: dict[str, str] = {
     "git": "Git.Git",
     "unity": "Unity.UnityHub",
     "blender": "BlenderFoundation.Blender",
+    "android_sdk": "Google.AndroidStudio",
     "AGY": "Google.Antigravity",
     "CDX": "OpenAI.Codex",
     "CLD": "Anthropic.ClaudeCode",
@@ -152,7 +155,7 @@ class EnvironmentSnapshot:
             eff_rts = {"uv"}
         else:
             eff_rts = {"uv"} if enabled_tool_ids else set()
-        for rid in ("uv", "node", "git"):
+        for rid in ("uv", "node", "git", "flutter", "android_sdk"):
             if rid in eff_rts:
                 rt_obj = self.runtime_by_id(rid)
                 if rt_obj is not None and not rt_obj.installed:
@@ -237,6 +240,12 @@ def required_runtimes_for_tools(tools: list[Any] | tuple[Any, ...] | None) -> di
 
         if tid in ("blender_skills", "caveman", "unity_mcp") or icmd.startswith("git clone "):
             _add("git", tname)
+
+        if tid in ("flutter_dart_mcp", "flutter_dart_skills") or cmd in ("dart", "flutter") or icmd.startswith(("dart ", "flutter ")):
+            _add("flutter", tname)
+
+        if tid == "mobile_mcp":
+            _add("android_sdk", tname)
 
     return req
 
@@ -477,6 +486,37 @@ def inspect_runtimes(fetch_versions: bool = True) -> tuple[RuntimeReadiness, ...
     git_ok = bool(git_exe and os.path.isfile(git_exe))
     git_ver = _quick_cmd_version(git_exe, ["--version"]) if (git_ok and fetch_versions) else ""
 
+    from .plugins import resolve_dart_executable
+
+    flutter_exe = resolve_executable_no_cwd("flutter")
+    dart_exe = resolve_dart_executable()
+    flutter_ok = bool((flutter_exe and os.path.isfile(flutter_exe)) or (dart_exe and os.path.isfile(dart_exe)))
+    flutter_primary = flutter_exe if (flutter_exe and os.path.isfile(flutter_exe)) else dart_exe
+    flutter_ver = ""
+    if flutter_ok and fetch_versions:
+        if dart_exe and os.path.isfile(dart_exe):
+            flutter_ver = _quick_cmd_version(dart_exe, ["--version"])
+        elif flutter_exe and os.path.isfile(flutter_exe):
+            flutter_ver = _quick_cmd_version(flutter_exe, ["--version"])
+
+    adb_exe = resolve_executable_no_cwd("adb")
+    if not adb_exe or not os.path.isfile(adb_exe):
+        sdk_candidates: list[pathlib.Path] = []
+        for env_k in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+            ev = os.environ.get(env_k, "").strip()
+            if ev:
+                sdk_candidates.append(pathlib.Path(ev))
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            sdk_candidates.append(pathlib.Path(local_app) / "Android" / "Sdk")
+        for sdk_root in sdk_candidates:
+            cand_adb = sdk_root / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")
+            if cand_adb.is_file():
+                adb_exe = str(cand_adb)
+                break
+    android_ok = bool(adb_exe and os.path.isfile(adb_exe))
+    android_ver = _quick_cmd_version(adb_exe, ["version"]) if (android_ok and fetch_versions) else ""
+
     return (
         RuntimeReadiness(
             id="uv",
@@ -504,6 +544,24 @@ def inspect_runtimes(fetch_versions: bool = True) -> tuple[RuntimeReadiness, ...
             version=git_ver,
             download_url=OFFICIAL_URLS["git"],
             winget_id=WINGET_IDS["git"],
+        ),
+        RuntimeReadiness(
+            id="flutter",
+            name="Flutter & Dart CLI",
+            installed=flutter_ok,
+            exe_path=flutter_primary if flutter_ok else "",
+            version=flutter_ver,
+            download_url=OFFICIAL_URLS["flutter"],
+            winget_id="",
+        ),
+        RuntimeReadiness(
+            id="android_sdk",
+            name="Android SDK / ADB",
+            installed=android_ok,
+            exe_path=adb_exe if android_ok else "",
+            version=android_ver,
+            download_url=OFFICIAL_URLS["android_sdk"],
+            winget_id=WINGET_IDS["android_sdk"],
         ),
     )
 

@@ -686,6 +686,41 @@ def _try_clean_corrupt_npx_cache(err_text: str) -> bool:
         return False
 
 
+def _try_clean_corrupt_dart_mcp_cache(exe_bin: str, args: list[str], err_text: str) -> bool:
+    """Detect and purge a corrupt Windows `dart mcp-server` app-bundle cache so the next run rebuilds cleanly."""
+    from .storage import rmtree_robust
+
+    if os.name != "nt":
+        return False
+    if "dart" not in pathlib.Path(exe_bin).stem.lower() or "mcp-server" not in args:
+        return False
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app:
+        return False
+    bundle_dir = pathlib.Path(local_app) / "Dart" / "install" / "app-bundles" / "dart_mcp_server"
+    if not bundle_dir.is_dir():
+        return False
+    low = (err_text or "").lower()
+    dart_cache_cues = (
+        "app-bundles",
+        "dart_mcp_server",
+        "snapshot",
+        "kernel",
+        "pub",
+        "cache",
+        "cannot find",
+        "file system exception",
+        "pathnotfoundexception",
+    )
+    if low and not any(cue in low for cue in dart_cache_cues):
+        return False
+    try:
+        rmtree_robust(bundle_dir)
+        return not bundle_dir.exists()
+    except OSError:
+        return False
+
+
 def _run_stdio_handshake(
     cmd_bin: str,
     args: list[str],
@@ -717,7 +752,8 @@ def _run_stdio_handshake(
     exe_bin, eff_args = _unwrap_node_batch(cmd_bin, list(args))
     cmd_low = f"{cmd_bin} {exe_bin} {' '.join(eff_args[:2])}".lower()
     is_npx_runner = "npx" in cmd_low
-    is_pkg_runner = is_npx_runner or "uvx" in cmd_low
+    is_dart_mcp = "dart" in pathlib.Path(exe_bin).stem.lower() and "mcp-server" in eff_args
+    is_pkg_runner = is_npx_runner or "uvx" in cmd_low or is_dart_mcp
     if is_npx_runner and _retry_npx:
         _prune_corrupt_npx_cache_dirs()
     timeout_s = 30.0 if is_pkg_runner else 10.0
@@ -782,7 +818,10 @@ def _run_stdio_handshake(
                 rc = proc.wait(timeout=0.35)
         et.join(timeout=0.3)
         err_txt = "\n".join(err_lines)[:400].strip()
-        if _retry_npx and _try_clean_corrupt_npx_cache(err_txt):
+        if _retry_npx and (
+            _try_clean_corrupt_npx_cache(err_txt)
+            or _try_clean_corrupt_dart_mcp_cache(exe_bin, eff_args, err_txt)
+        ):
             retry_after_clean = True
         else:
             if rc is None:

@@ -550,6 +550,7 @@ _IGNORED_SKILL_SUBDIRS: frozenset[str] = frozenset(
         "inactive-skills",
         "disabled-skills",
         ".git",
+        ".agents",
         "node_modules",
         "__pycache__",
         "references",

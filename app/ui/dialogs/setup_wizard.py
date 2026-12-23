@@ -478,6 +478,8 @@ class SetupWizardDialog(QDialog):
             "uv": tr(lang, "setup_rt_uv_hint"),
             "node": tr(lang, "setup_rt_node_hint"),
             "git": tr(lang, "setup_rt_git_hint"),
+            "flutter": tr(lang, "setup_rt_flutter_hint"),
+            "android_sdk": tr(lang, "setup_rt_android_sdk_hint"),
         }
         shown_rts = [rt for rt in snap.runtimes if (rt.id in req_rt_map) or self._show_all_runtimes]
         if not shown_rts:

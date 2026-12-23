@@ -2,6 +2,19 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.0] - 2026-12-24
+
+Curated catalog expansion (`rev 164`) for Flutter & mobile development (`Mobile MCP` and `Flutter & Dart Official Skills`), dynamic `Flutter & Dart CLI` and `Android SDK / ADB` environment diagnostics, and automatic Windows `dart mcp-server` bundle-cache recovery.
+
+- **Curated Library Expansion (`assets/catalog.json`, `assets/catalog.sha256`):**
+  - Added **Mobile MCP** (`mobile_mcp`, pinned `npx -y @mobilenext/mobile-mcp@1.0.23`) for controlling Android emulators, iOS simulators, and physical devices (screenshots, taps, swipes, UI tree, APK install, crash logs) with full EN & TR parity.
+  - Added **Flutter & Dart Official Skills** (`flutter_dart_skills`, `flutter/agent-plugins` `v1.0.9`, 25 official skills) as a per-skill configurable `skill_pack` with full EN & TR parity.
+  - Added `.agents` to `_IGNORED_SKILL_SUBDIRS` in `app/mcp_config.py` so cloned plugin repos mirror only their official `skills/` entries.
+- **Flutter & Android CLI Readiness Diagnostics (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/i18n.py`):**
+  - Added dynamic `Flutter & Dart CLI` (`flutter`, `dart`) and `Android SDK / ADB` (`adb` via PATH / `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `%LOCALAPPDATA%\Android\Sdk` + Android Studio installer links) probes in Setup Wizard, surfaced automatically when Flutter or Mobile MCP tools are in the workspace.
+- **Windows Dart MCP Cache Auto-Heal (`app/diagnostics.py`):**
+  - Increased `dart mcp-server` first-run handshake timeout to `30s` and added `_try_clean_corrupt_dart_mcp_cache()` to automatically purge corrupt `%LOCALAPPDATA%\Dart\install\app-bundles\dart_mcp_server` caches and retry cleanly.
+
 ## [1.9.1] - 2026-12-19
 
 Full-strength Always-On `Caveman` (`Lite` / `Full` / `Ultra` `ultracave`) enforcement from message #1 and automatic composable Always-On activation rules for all enabled skill packs and rules (`Superpowers`, `Blender Skills`, `Anthropic Official Skills`, `Vercel Agent Skills`, and custom GitHub rules/packs).
