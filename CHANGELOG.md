@@ -2,6 +2,14 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.1] - 2026-12-24
+
+Bundles Google's official **Android CLI** skill plugin into the curated library catalog (`rev 165`) with automatic Android SDK / ADB readiness diagnostics.
+
+- **Android CLI (Official Skill) (`assets/catalog.json`, `assets/catalog.sha256`, `app/environment.py`):**
+  - Added `android_cli_skills` (`https://github.com/android/android-cli-plugin.git`, `v1.1.0`) as a configurable `skill_pack` with full EN & TR parity.
+  - Linked `android_cli_skills` to the dynamic `Android SDK / ADB` runtime probe in Setup Wizard.
+
 ## [1.10.0] - 2026-12-24
 
 Curated catalog expansion (`rev 164`) for Flutter & mobile development (`Mobile MCP` and `Flutter & Dart Official Skills`), dynamic `Flutter & Dart CLI` and `Android SDK / ADB` environment diagnostics, and automatic Windows `dart mcp-server` bundle-cache recovery.

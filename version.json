@@ -1,5 +1,5 @@
 {
-  "version": "1.10.0",
+  "version": "1.10.1",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.0 release: expands the curated library catalog (rev 164, 96 library / 113 total tools) with Mobile MCP (@mobilenext/mobile-mcp@1.0.23) and Flutter & Dart Official Skills (25 official skills from flutter/agent-plugins), adds dynamic Flutter & Dart CLI and Android SDK / ADB runtime readiness checks in Setup Wizard, filters internal .agents skill subdirs, and adds Windows Dart MCP app-bundle cache auto-heal (%LOCALAPPDATA%\\Dart\\install\\app-bundles\\dart_mcp_server)."
+  "changelog": "v1.10.1 release: bundles Android CLI (Official Skill) (android/android-cli-plugin) directly into the curated catalog (rev 165, 97 library / 114 total tools) and links it to the dynamic Android SDK / ADB runtime readiness probe in Setup Wizard."
 }
