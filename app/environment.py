@@ -13,11 +13,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
-from typing import Any
+from typing import Any, Callable
 
 from .security import build_isolated_child_env, resolve_executable_no_cwd, without_pyinstaller_dll_dir
 from .updater import _SafeCrossOriginRedirectHandler, get_current_app_version
@@ -571,6 +572,7 @@ def install_uv_windows(
     *,
     dest_dir: pathlib.Path | None = None,
     download_url: str = "",
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str]:
     """Download official Astral uv/uvx binaries into ``%USERPROFILE%\\.local\\bin`` and add to User PATH."""
     is_tr = lang == "tr"
@@ -586,16 +588,48 @@ def install_uv_windows(
     target_dir = dest_dir or (pathlib.Path.home() / ".local" / "bin")
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    def _emit(pct: int, text: str) -> None:
+        if progress_cb is not None:
+            with contextlib.suppress(Exception):
+                progress_cb(pct, text)
+
+    _emit(2, "uv / uvx indiriliyor..." if is_tr else "Downloading uv / uvx...")
     ua = f"AIconomy/{get_current_app_version()}"
     opener = urllib.request.build_opener(_SafeCrossOriginRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": ua})
     try:
         with opener.open(req, timeout=45) as resp:
-            raw_zip = resp.read(64 * 1024 * 1024)
+            total_hdr = int(resp.headers.get("Content-Length") or 0) if getattr(resp, "headers", None) else 0
+            chunks: list[bytes] = []
+            read_bytes = 0
+            max_bytes = 64 * 1024 * 1024
+            last_emit = 0.0
+            while read_bytes < max_bytes:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                read_bytes += len(chunk)
+                now = time.monotonic()
+                if total_hdr > 0 and (now - last_emit >= 0.12 or read_bytes >= total_hdr):
+                    dl_pct = min(100, int(read_bytes * 100 / total_hdr))
+                    bar_pct = max(5, min(85, int(5 + dl_pct * 0.80)))
+                    mb_done = read_bytes / (1024 * 1024)
+                    mb_tot = total_hdr / (1024 * 1024)
+                    _emit(
+                        bar_pct,
+                        f"uv / uvx indiriliyor... %{dl_pct} ({mb_done:.1f} / {mb_tot:.1f} MB)"
+                        if is_tr
+                        else f"Downloading uv / uvx... {dl_pct}% ({mb_done:.1f} / {mb_tot:.1f} MB)",
+                    )
+                    last_emit = now
+            raw_zip = b"".join(chunks)
     except Exception as exc:
         return False, (
             f"uv indirilemedi: {exc}" if is_tr else f"Failed to download uv: {exc}"
         )
+
+    _emit(90, "uv / uvx arşivi çıkarılıyor..." if is_tr else "Extracting uv / uvx archive...")
 
     extracted: list[str] = []
     try:
@@ -634,6 +668,7 @@ def install_uv_windows(
         if is_tr
         else f"Installed uv / uvx successfully{ver_note}: {target_dir}"
     )
+    _emit(100, msg)
     return True, msg
 
 
@@ -642,13 +677,143 @@ def is_winget_available() -> bool:
     return bool(wg and os.path.isfile(wg))
 
 
+def find_android_studio_exe() -> str:
+    """Locate installed Android Studio executable (`studio64.exe` / `studio.exe`) on Windows."""
+    candidates: list[pathlib.Path] = []
+    for env_k in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_k, "").strip()
+        if base:
+            candidates.append(pathlib.Path(base) / "Android" / "Android Studio" / "bin" / "studio64.exe")
+            candidates.append(pathlib.Path(base) / "Android" / "Android Studio" / "bin" / "studio.exe")
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(pathlib.Path(local_app) / "Programs" / "Android Studio" / "bin" / "studio64.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def launch_android_studio(lang: str = "en") -> tuple[bool, str]:
+    """Launch Android Studio cleanly (stripping PyInstaller env) so its first-run SDK wizard can install `adb`."""
+    from .host_apps import clean_desktop_launch_env
+
+    is_tr = lang == "tr"
+    exe = find_android_studio_exe()
+    if not exe:
+        return False, (
+            "Android Studio bulunamadı." if is_tr else "Android Studio executable not found."
+        )
+    try:
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen(
+                [exe],
+                cwd=str(pathlib.Path(exe).parent),
+                env=clean_desktop_launch_env(),
+                creationflags=detached,
+                close_fds=True,
+            )
+        return True, (
+            "Android Studio açıldı — ilk açılış sihirbazından Android SDK (adb) kurulumunu tamamlayıp Yeniden Tara'ya tıklayın."
+            if is_tr
+            else "Android Studio launched — complete its Android SDK (adb) setup wizard, then click Rescan."
+        )
+    except Exception as exc:
+        return False, (
+            f"Android Studio başlatılamadı: {exc}" if is_tr else f"Could not launch Android Studio: {exc}"
+        )
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_WINGET_SIZE_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)\s*/\s*(\d+(?:[.,]\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)",
+    re.IGNORECASE,
+)
+_WINGET_PCT_RE = re.compile(r"\b(\d{1,3})\s*%")
+_UNIT_MULT: dict[str, float] = {
+    "b": 1.0,
+    "kb": 1024.0,
+    "kib": 1024.0,
+    "mb": 1024.0**2,
+    "mib": 1024.0**2,
+    "gb": 1024.0**3,
+    "gib": 1024.0**3,
+}
+
+
+def parse_winget_progress_line(line: str, display_name: str, is_tr: bool = False) -> tuple[int, str] | None:
+    """Parse a single winget stdout/stderr progress or phase line into ``(bar_percent, status_label)``."""
+    clean = _ANSI_ESCAPE_RE.sub("", line or "").strip()
+    if not clean:
+        return None
+
+    m_sz = _WINGET_SIZE_RE.search(clean)
+    if m_sz:
+        try:
+            cur_v = float(m_sz.group(1).replace(",", "."))
+            cur_u = m_sz.group(2)
+            tot_v = float(m_sz.group(3).replace(",", "."))
+            tot_u = m_sz.group(4)
+            cur_b = cur_v * _UNIT_MULT.get(cur_u.lower(), 1.0)
+            tot_b = tot_v * _UNIT_MULT.get(tot_u.lower(), 1.0)
+            if tot_b > 0:
+                dl_pct = max(0, min(100, int(cur_b * 100.0 / tot_b)))
+                bar_pct = max(5, min(85, int(5 + dl_pct * 0.80)))
+                lbl = (
+                    f"{display_name} indiriliyor... %{dl_pct} ({m_sz.group(1)} {cur_u} / {m_sz.group(3)} {tot_u})"
+                    if is_tr
+                    else f"Downloading {display_name}... {dl_pct}% ({m_sz.group(1)} {cur_u} / {m_sz.group(3)} {tot_u})"
+                )
+                return bar_pct, lbl
+        except ValueError:
+            pass
+
+    m_pct = _WINGET_PCT_RE.search(clean)
+    if m_pct:
+        dl_pct = max(0, min(100, int(m_pct.group(1))))
+        bar_pct = max(5, min(85, int(5 + dl_pct * 0.80)))
+        lbl = (
+            f"{display_name} indiriliyor... %{dl_pct}"
+            if is_tr
+            else f"Downloading {display_name}... {dl_pct}%"
+        )
+        return bar_pct, lbl
+
+    low = clean.lower()
+    if "successfully installed" in low or "başarıyla yüklendi" in low:
+        return 100, (f"{display_name} kurulumu tamamlandı." if is_tr else f"{display_name} installation complete.")
+    if "starting package install" in low or "paket yüklemesi başlatılıyor" in low:
+        return 92, (
+            f"{display_name} kuruluyor... (Windows yükleyicisi çalışıyor)"
+            if is_tr
+            else f"Installing {display_name}... (running installer)"
+        )
+    if "successfully verified installer hash" in low or "yükleyici karması başarıyla doğrulandı" in low:
+        return 88, (
+            f"{display_name} dosyası doğrulandı, kurulum başlatılıyor..."
+            if is_tr
+            else f"{display_name} hash verified, starting installer..."
+        )
+    if low.startswith("downloading ") or "indiriliyor" in low:
+        return 6, (f"{display_name} indiriliyor..." if is_tr else f"Downloading {display_name}...")
+    if low.startswith("found ") or "bulundu" in low:
+        return 4, (
+            f"{display_name} paketi bulundu, indirme başlatılıyor..."
+            if is_tr
+            else f"Found {display_name} package, starting download..."
+        )
+    return None
+
+
 def install_winget_package(
     pkg_id: str,
     display_name: str,
     fallback_url: str = "",
     lang: str = "en",
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str]:
-    """Install a Windows software prerequisite via ``winget`` or guide the user to its official download page."""
+    """Install a Windows software prerequisite via ``winget`` with live download/install progress reporting."""
     is_tr = lang == "tr"
     wg = resolve_executable_no_cwd("winget")
     if not (wg and os.path.isfile(wg)):
@@ -661,6 +826,12 @@ def install_winget_package(
             else f"winget not found; opened the official {display_name} download page."
         )
 
+    def _emit(pct: int, text: str) -> None:
+        if progress_cb is not None:
+            with contextlib.suppress(Exception):
+                progress_cb(pct, text)
+
+    _emit(2, f"{display_name} paketi aranıyor..." if is_tr else f"Locating {display_name} package...")
     cmd = [
         wg,
         "install",
@@ -671,19 +842,60 @@ def install_winget_package(
         "--accept-source-agreements",
         "--disable-interactivity",
     ]
+    collected: list[str] = []
+    rc = -1
     try:
         with without_pyinstaller_dll_dir():
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
                 creationflags=NO_WINDOW,
                 env=build_isolated_child_env({}),
                 close_fds=True,
             )
+        deadline = time.monotonic() + 900.0
+        buf = ""
+        last_pct = 2
+        if proc.stdout is not None:
+            while True:
+                if time.monotonic() > deadline:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                    return False, (
+                        f"{display_name} kurulumu zaman aşımına uğradı."
+                        if is_tr
+                        else f"{display_name} installation timed out."
+                    )
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\r" in buf or "\n" in buf:
+                    idx_r = buf.find("\r")
+                    idx_n = buf.find("\n")
+                    sep_idx = min(i for i in (idx_r, idx_n) if i >= 0)
+                    line = buf[:sep_idx]
+                    buf = buf[sep_idx + 1 :]
+                    stripped = _ANSI_ESCAPE_RE.sub("", line).strip()
+                    if stripped:
+                        collected.append(stripped)
+                        if len(collected) > 200:
+                            del collected[:100]
+                        parsed = parse_winget_progress_line(stripped, display_name, is_tr=is_tr)
+                        if parsed is not None:
+                            pct, lbl = parsed
+                            if pct >= last_pct:
+                                last_pct = pct
+                                _emit(pct, lbl)
+            if buf.strip():
+                stripped = _ANSI_ESCAPE_RE.sub("", buf).strip()
+                collected.append(stripped)
+                parsed = parse_winget_progress_line(stripped, display_name, is_tr=is_tr)
+                if parsed is not None:
+                    _emit(max(last_pct, parsed[0]), parsed[1])
+        rc = proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         return False, (
             f"{display_name} kurulumu zaman aşımına uğradı."
@@ -698,16 +910,32 @@ def install_winget_package(
         )
 
     refresh_process_path_from_registry()
-    comb = (proc.stdout + "\n" + proc.stderr).strip()
+    comb = "\n".join(collected).strip()
     low = comb.lower()
-    if proc.returncode == 0 or "already installed" in low or "no available upgrade found" in low:
+    if rc == 0 or "already installed" in low or "no available upgrade found" in low:
+        if pkg_id == WINGET_IDS.get("android_sdk"):
+            adb_now = resolve_executable_no_cwd("adb")
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            default_adb = pathlib.Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe" if local_app else None
+            has_adb = bool((adb_now and os.path.isfile(adb_now)) or (default_adb and default_adb.is_file()))
+            if not has_adb and find_android_studio_exe():
+                launched, _lmsg = launch_android_studio(lang=lang)
+                if launched:
+                    done_msg = (
+                        "Android Studio kuruldu ve SDK kurulumu için otomatik açıldı — sihirbazı bitirip Yeniden Tara'ya tıklayın."
+                        if is_tr
+                        else "Android Studio installed and launched automatically for SDK setup — finish its wizard, then click Rescan."
+                    )
+                    _emit(100, done_msg)
+                    return True, done_msg
+        _emit(100, f"{display_name} kuruldu ve PATH yenilendi." if is_tr else f"{display_name} installed and PATH refreshed.")
         return True, (
             f"{display_name} kuruldu ve PATH yenilendi."
             if is_tr
             else f"{display_name} installed and PATH refreshed."
         )
 
-    first_err = next((ln.strip() for ln in reversed(comb.splitlines()) if ln.strip()), f"exit {proc.returncode}")
+    first_err = next((ln.strip() for ln in reversed(collected) if ln.strip()), f"exit {rc}")
     if fallback_url:
         with contextlib.suppress(Exception):
             webbrowser.open(fallback_url)

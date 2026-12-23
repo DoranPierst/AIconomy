@@ -24,6 +24,7 @@ from ...environment import (
     EnvironmentSnapshot,
     WINGET_IDS,
     enable_unity_mcp_auto_start,
+    find_android_studio_exe,
     initialize_ai_client_config,
     inspect_full_environment,
     install_and_enable_blender_addon,
@@ -32,6 +33,7 @@ from ...environment import (
     install_uv_windows,
     install_winget_package,
     launch_ai_client_app,
+    launch_android_studio,
     open_official_download,
     required_runtimes_for_tools,
     run_auto_setup_fixes,
@@ -57,12 +59,14 @@ class SetupWizardDialog(QDialog):
         self.main_win = parent
         self.lang = parent.lang
         self._busy = False
+        self._last_action_msg = ""
         self._show_other_clients = False
         self._show_all_runtimes = False
         self._show_all_engines = False
         self._snapshot: EnvironmentSnapshot | None = initial_snapshot
         self._bridge = WorkerBridge(self)
         self._bridge.env_scan_done.connect(self._on_scan_done)
+        self._bridge.setup_action_progress.connect(self._on_action_progress)
         self._bridge.setup_action_done.connect(self._on_action_done)
 
         self.setWindowTitle(tr(self.lang, "setup_title"))
@@ -177,11 +181,41 @@ class SetupWizardDialog(QDialog):
 
     def _set_busy(self, busy: bool, status_text: str = "") -> None:
         self._busy = busy
+        if busy:
+            self.prog.setRange(0, 0)
+            self.prog.setFixedHeight(6)
+            self.prog.setTextVisible(False)
+        else:
+            self.prog.setRange(0, 0)
+            self.prog.setFixedHeight(6)
+            self.prog.setTextVisible(False)
         self.prog.setVisible(busy)
         self.btn_rescan.setEnabled(not busy)
         self._update_auto_fix_btn_state()
         if status_text:
             self.status_lbl.setText(status_text)
+
+    def _emit_progress(self, pct: int, text: str) -> None:
+        safe_emit(self._bridge.setup_action_progress, int(pct), str(text))
+
+    def _on_action_progress(self, pct: int, text: str) -> None:
+        if not self._busy:
+            return
+        if pct >= 0:
+            clamped = max(0, min(100, int(pct)))
+            if self.prog.maximum() != 100:
+                self.prog.setRange(0, 100)
+                self.prog.setFixedHeight(16)
+                self.prog.setTextVisible(True)
+                self.prog.setFormat("%p%")
+            self.prog.setValue(clamped)
+        else:
+            if self.prog.maximum() != 0:
+                self.prog.setRange(0, 0)
+                self.prog.setFixedHeight(6)
+                self.prog.setTextVisible(False)
+        if text:
+            self.status_lbl.setText(text)
 
     def refresh_scan(self) -> None:
         if self._busy:
@@ -200,12 +234,16 @@ class SetupWizardDialog(QDialog):
         self._set_busy(False)
         self._render_snapshot(snap)
         self.main_win._apply_env_snapshot(snap)
-        req_rts = set(self._required_runtimes_map().keys())
-        missing_cnt = snap.missing_summary_count(self._workspace_tool_ids(), required_runtimes=req_rts)
-        if missing_cnt == 0:
-            self.status_lbl.setText(tr(self.lang, "setup_all_ok"))
+        if self._last_action_msg:
+            self.status_lbl.setText(self._last_action_msg)
+            self._last_action_msg = ""
         else:
-            self.status_lbl.setText(tr(self.lang, "setup_issues_found", n=missing_cnt))
+            req_rts = set(self._required_runtimes_map().keys())
+            missing_cnt = snap.missing_summary_count(self._workspace_tool_ids(), required_runtimes=req_rts)
+            if missing_cnt == 0:
+                self.status_lbl.setText(tr(self.lang, "setup_all_ok"))
+            else:
+                self.status_lbl.setText(tr(self.lang, "setup_issues_found", n=missing_cnt))
         self._update_auto_fix_btn_state()
 
     def _run_bg_action(self, action_id: str, busy_msg: str, fn: Callable[[], tuple[bool, str]]) -> None:
@@ -223,6 +261,7 @@ class SetupWizardDialog(QDialog):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_action_done(self, action_id: str, ok: bool, msg: str) -> None:
+        self._last_action_msg = msg
         self._set_busy(False, msg)
         self.main_win.logs.add("INFO" if ok else "WARN", tr(self.lang, "setup_log_src"), msg)
         self.main_win.set_status(msg)
@@ -446,7 +485,9 @@ class SetupWizardDialog(QDialog):
                             lambda pid=cl.winget_id, nm=cl.name, u=cl.download_url: self._run_bg_action(
                                 f"wg_{pid}",
                                 tr(lang, "setup_installing", name=nm),
-                                lambda: install_winget_package(pid, nm, u, lang=lang),
+                                lambda pid=pid, nm=nm, u=u: install_winget_package(
+                                    pid, nm, u, lang=lang, progress_cb=self._emit_progress
+                                ),
                             ),
                         )
                     )
@@ -512,30 +553,50 @@ class SetupWizardDialog(QDialog):
                             lambda: self._run_bg_action(
                                 "install_uv",
                                 tr(lang, "setup_installing", name="uv / uvx"),
-                                lambda: install_uv_windows(lang=lang),
+                                lambda: install_uv_windows(lang=lang, progress_cb=self._emit_progress),
                             ),
                         )
                     )
                 else:
-                    if rt.winget_id and snap.winget_available:
+                    studio_exe = find_android_studio_exe() if rt.id == "android_sdk" else ""
+                    if studio_exe:
+                        badge_txt = tr(lang, "setup_st_sdk_pending")
+                        badge_kind = "warn"
+                        hint_txt = tr(lang, "setup_rt_android_studio_open_hint")
+                        sub = f"{used_by_note} — {hint_txt}" if users_list else hint_txt
                         btns.append(
                             (
-                                tr(lang, "setup_btn_auto_install"),
+                                tr(lang, "setup_btn_open_android_studio"),
                                 "primaryBtn",
-                                lambda pid=rt.winget_id, nm=rt.name, u=rt.download_url: self._run_bg_action(
-                                    f"wg_{pid}",
-                                    tr(lang, "setup_installing", name=nm),
-                                    lambda: install_winget_package(pid, nm, u, lang=lang),
+                                lambda: self._run_bg_action(
+                                    "open_android_studio",
+                                    tr(lang, "setup_btn_open_android_studio"),
+                                    lambda: launch_android_studio(lang=lang),
                                 ),
                             )
                         )
-                    btns.append(
-                        (
-                            tr(lang, "setup_btn_download"),
-                            "",
-                            lambda rid=rt.id: open_official_download(rid),
+                    else:
+                        if rt.winget_id and snap.winget_available:
+                            btns.append(
+                                (
+                                    tr(lang, "setup_btn_auto_install"),
+                                    "primaryBtn",
+                                    lambda pid=rt.winget_id, nm=rt.name, u=rt.download_url: self._run_bg_action(
+                                        f"wg_{pid}",
+                                        tr(lang, "setup_installing", name=nm),
+                                        lambda pid=pid, nm=nm, u=u: install_winget_package(
+                                            pid, nm, u, lang=lang, progress_cb=self._emit_progress
+                                        ),
+                                    ),
+                                )
+                            )
+                        btns.append(
+                            (
+                                tr(lang, "setup_btn_download"),
+                                "",
+                                lambda rid=rt.id: open_official_download(rid),
+                            )
                         )
-                    )
             self._add_status_row(r_lay, rt.name, sub, badge_txt, badge_kind, btns)
         self.body_lay.addWidget(r_card)
 
@@ -589,7 +650,13 @@ class SetupWizardDialog(QDialog):
                             lambda: self._run_bg_action(
                                 "install_unity_hub",
                                 tr(lang, "setup_installing", name="Unity Hub"),
-                                lambda: install_winget_package(WINGET_IDS["unity"], "Unity Hub", "https://unity.com/download", lang=lang),
+                                lambda: install_winget_package(
+                                    WINGET_IDS["unity"],
+                                    "Unity Hub",
+                                    "https://unity.com/download",
+                                    lang=lang,
+                                    progress_cb=self._emit_progress,
+                                ),
                             ),
                         )
                     )
@@ -684,7 +751,13 @@ class SetupWizardDialog(QDialog):
                             lambda: self._run_bg_action(
                                 "install_blender",
                                 tr(lang, "setup_installing", name="Blender"),
-                                lambda: install_winget_package(WINGET_IDS["blender"], "Blender", "https://www.blender.org/download/", lang=lang),
+                                lambda: install_winget_package(
+                                    WINGET_IDS["blender"],
+                                    "Blender",
+                                    "https://www.blender.org/download/",
+                                    lang=lang,
+                                    progress_cb=self._emit_progress,
+                                ),
                             ),
                         )
                     )

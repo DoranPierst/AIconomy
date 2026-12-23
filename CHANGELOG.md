@@ -2,6 +2,18 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.2] - 2026-12-24
+
+Live download percentage & phase streaming in Setup Wizard, automatic Android Studio launch after `winget` install for SDK setup, and preserved post-action status feedback.
+
+- **Live Setup Wizard Progress (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/ui/workers.py`):**
+  - Replaced blocking `subprocess.run()` in `install_winget_package()` with live streaming output + `parse_winget_progress_line()` showing real download `%`, `MB / GB`, hash verification, and installer phases directly on a determinate `0–100%` progress bar (timeout extended from `300s` to `900s` for large SDKs).
+  - Added streamed `Content-Length` download percentage reporting for `install_uv_windows()`.
+- **Zero-Friction Android Studio SDK Handoff (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/i18n.py`):**
+  - Automatically launches Android Studio (`launch_android_studio()`) immediately after `winget install Google.AndroidStudio` finishes if `adb.exe` is not yet present so the user goes straight into the SDK Setup Wizard without guessing.
+  - Detects installed Android Studio without `adb.exe` and surfaces **`SDK Pending`** + **Open Android Studio** instead of repeating **Install Automatically**.
+  - Preserves action outcome messages in `SetupWizardDialog` across the automatic post-action rescan instead of overwriting them immediately.
+
 ## [1.10.1] - 2026-12-24
 
 Bundles Google's official **Android CLI** skill plugin into the curated library catalog (`rev 165`) with automatic Android SDK / ADB readiness diagnostics.

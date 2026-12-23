@@ -2868,8 +2868,20 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(fskills_tool.gear_kind, "skill_pack")
         self.assertTrue(fskills_tool.has_gear)
 
-        from app.environment import required_runtimes_for_tools
+        from app.environment import parse_winget_progress_line, required_runtimes_for_tools
         from app.diagnostics import _try_clean_corrupt_dart_mcp_cache
+
+        p_sz = parse_winget_progress_line("  ██████░░  512 MB / 1.00 GB", "Android SDK / ADB", is_tr=True)
+        self.assertIsNotNone(p_sz)
+        self.assertEqual(p_sz[0], 45)
+        self.assertIn("%50", p_sz[1])
+        self.assertIn("512 MB / 1.00 GB", p_sz[1])
+        p_hash = parse_winget_progress_line("Successfully verified installer hash", "Android SDK / ADB", is_tr=False)
+        self.assertEqual(p_hash[0], 88)
+        p_inst = parse_winget_progress_line("Starting package install...", "Android SDK / ADB", is_tr=True)
+        self.assertEqual(p_inst[0], 92)
+        p_done = parse_winget_progress_line("Successfully installed", "Android SDK / ADB", is_tr=True)
+        self.assertEqual(p_done[0], 100)
 
         req_mob = required_runtimes_for_tools([mob_tool])
         self.assertEqual(set(req_mob.keys()), {"node", "android_sdk"})

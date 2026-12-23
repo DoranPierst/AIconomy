@@ -1,5 +1,5 @@
 {
-  "version": "1.10.1",
+  "version": "1.10.2",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.1 release: bundles Android CLI (Official Skill) (android/android-cli-plugin) directly into the curated catalog (rev 165, 97 library / 114 total tools) and links it to the dynamic Android SDK / ADB runtime readiness probe in Setup Wizard."
+  "changelog": "v1.10.2 release: adds live download percentage, MB/GB progress, and install phase streaming to Setup Wizard (winget & uv), automatically launches Android Studio right after winget installation when Android SDK / adb is not yet downloaded, shows 'SDK Pending' + 'Open Android Studio' when Studio is already installed without adb, and preserves action result messages across post-action rescans."
 }
