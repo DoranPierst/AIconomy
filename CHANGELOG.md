@@ -2,6 +2,13 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.6] - 2026-12-25
+
+Bundles Cloudflare's official **Cloudflare Official Skills** (`cloudflare/skills`, 25 platform skills) into the curated library catalog (`rev 166`).
+
+- **Cloudflare Official Skills (`assets/catalog.json`, `assets/catalog.sha256`):**
+  - Added `cloudflare_skills` (`https://github.com/cloudflare/skills.git`, `v1.0.4`, 25 official skills covering Workers best practices, Agents SDK, Durable Objects, Wrangler, Next.js/frameworks on Cloudflare, and web performance) as a per-skill configurable `skill_pack` with full EN & TR parity.
+
 ## [1.10.5] - 2026-12-24
 
 Dismissible profile-switch suggestion banners, immediate stale-suggestion cleanup when Unity/Blender closes, and accurate banner headers.

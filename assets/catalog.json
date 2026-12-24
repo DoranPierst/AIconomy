@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 165,
+  "catalog_revision": 166,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -4602,6 +4602,52 @@
         "free_local"
       ],
       "options": []
+    },
+    {
+      "id": "cloudflare_skills",
+      "name": "Cloudflare Official Skills",
+      "category": "cloud_devops",
+      "kind": "skill_pack",
+      "version": "v1.0.4",
+      "repo_url": "https://github.com/cloudflare/skills",
+      "schema_tokens": 1100,
+      "summary": "25 official Cloudflare platform skills: Workers best practices, Agents SDK, Durable Objects, Wrangler, Next.js/frameworks on Cloudflare, and web perf.",
+      "details": "Official Cloudflare Agent Skills pack (cloudflare/skills). Mirrors SKILL.md guides into active AI client folders with per-skill selection so agents build, test, and deploy Workers, storage, and AI apps accurately.",
+      "when_to_use": "Enable when building or deploying apps on Cloudflare Workers, Pages, Durable Objects, D1/R2/KV, or Agents SDK; disable on non-Cloudflare projects.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": true,
+        "CUR": true
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": true,
+      "gear_kind": "skill_pack",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "git clone https://github.com/cloudflare/skills.git",
+      "mcp_server_key": "",
+      "mcp_command": "",
+      "mcp_args": [],
+      "tags": [
+        "cloud_devops",
+        "coding_lsp",
+        "web_browser",
+        "free_local"
+      ],
+      "options": []
     }
   ],
   "tr_text": {
@@ -5177,6 +5223,11 @@
       "summary": "Resmi Google Android CLI skill eklentisi: Android proje oluşturma, SDK ve emülatör yönetimi, canlı UI ağacı inceleme ve Android doküman araması.",
       "details": "Resmi Android Developer Tools ekibi eklentisidir (android/android-cli-plugin). AGY, Codex, Claude Code ve Cursor ajanlarına Android CLI, ADB, sanal cihazlar, Journeys testleri ve Android Studio akışlarını öğretir.",
       "when_to_use": "Android veya Flutter-Android uygulamalarını Android CLI / SDK ile geliştirip test ederken açın; Android dışı projelerde kapatın."
+    },
+    "cloudflare_skills": {
+      "summary": "25 resmi Cloudflare platform skill'i: Workers en iyi pratikleri, Agents SDK, Durable Objects, Wrangler, Next.js/framework rehberleri ve web performansı.",
+      "details": "Resmi Cloudflare Agent Skills paketidir (cloudflare/skills). SKILL.md rehberlerini aktif yapay zeka istemci klasörlerine yansıtır ve alt-skill seçimiyle token tasarrufu sağlar.",
+      "when_to_use": "Cloudflare Workers, Pages, Durable Objects, D1/R2/KV veya Agents SDK ile geliştirme yaparken açın; Cloudflare dışı projelerde kapatın."
     }
   }
 }

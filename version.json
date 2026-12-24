@@ -1,5 +1,5 @@
 {
-  "version": "1.10.5",
+  "version": "1.10.6",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.5 release: adds a Dismiss button to profile-switch suggestion banners (with per-session suppression until the app is reopened), auto-clears stale Unity/Blender profile suggestions immediately on 3s live scans and when auto-detect is disabled, and removes the contradictory 'Host app not running' prefix from profile/client notifications."
+  "changelog": "v1.10.6 release: bundles Cloudflare Official Skills (cloudflare/skills v1.0.4, 25 platform skills) into the curated library catalog (rev 166) with per-skill selection and full EN/TR parity."
 }

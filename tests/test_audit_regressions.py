@@ -387,7 +387,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
 
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 97)
+        self.assertEqual(len(lib_specs), 98)
         for sp in lib_specs:
             self.assertNotEqual(sp.health_url, "None", f"{sp.id} has literal 'None' health_url")
             if sp.mcp_command == "npx":
@@ -2789,11 +2789,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
 
         doc = load_catalog_document(force_reload=True)
-        self.assertEqual(int(doc.get("catalog_revision", 0)), 165)
+        self.assertEqual(int(doc.get("catalog_revision", 0)), 166)
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 97)
+        self.assertEqual(len(lib_specs), 98)
         all_specs = build_default_catalog()
-        self.assertEqual(len(all_specs), 114)
+        self.assertEqual(len(all_specs), 115)
 
         by_id = {t.id: t for t in lib_specs}
         new_ids = (
@@ -2808,6 +2808,7 @@ class AuditRegressionTests(unittest.TestCase):
             "mobile_mcp",
             "flutter_dart_skills",
             "android_cli_skills",
+            "cloudflare_skills",
         )
         for tid in new_ids:
             self.assertIn(tid, by_id, f"Missing new catalog tool: {tid}")
