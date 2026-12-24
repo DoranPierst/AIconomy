@@ -293,11 +293,17 @@ class HostController:
         )
         blender_transition = blender_now and not prev.get("blender")
 
-        if not unity_now and not blender_now and getattr(win, "_suggested_auto_profile", None):
-            win._suggested_auto_profile = None
+        dismissed: set[tuple[str, str]] = getattr(win, "_dismissed_profile_suggestions", set())
+        if not unity_now and dismissed:
+            dismissed.difference_update({k for k in dismissed if k[0] == "unity"})
+        if not blender_now and dismissed:
+            dismissed.difference_update({k for k in dismissed if k[0] == "blender"})
+
+        if self._clear_stale_suggested_profile(unity_open=unity_now, blender_open=blender_now):
             self.refresh_host_dep_banner()
 
         if unity_transition or blender_transition:
+            src_app = "unity" if unity_transition else "blender"
             prof_id, prof_lbl, ctx_lbl, is_proj_specific = win.resolve_matching_profile_for_context(
                 u_proj if unity_transition else "",
                 unity_open=unity_transition,
@@ -318,17 +324,64 @@ class HostController:
                         win.logs.add("INFO", tr(win.lang, "log_src_profile"), sw_msg)
                         win.set_status(sw_msg)
                         win._refresh_logs_tab()
-                else:
+                elif (src_app, prof_id) not in dismissed:
                     win._suggested_auto_profile = {
                         "profile_id": prof_id,
                         "profile_title": prof_lbl,
                         "context": ctx_lbl,
+                        "source_app": src_app,
                     }
                     win.set_status(tr(win.lang, "msg_dcc_detected", app=ctx_lbl, prof=prof_lbl))
                     self.refresh_host_dep_banner()
 
         win.last_detected_apps = cur_state
         self.update_vram_visibility()
+
+    def _clear_stale_suggested_profile(self, *, unity_open: bool, blender_open: bool) -> bool:
+        """Clear `_suggested_auto_profile` when its triggering host app is no longer open or auto-detect is off."""
+        win = self._win
+        sugg = getattr(win, "_suggested_auto_profile", None)
+        if not isinstance(sugg, dict) or not sugg.get("profile_id"):
+            return False
+        if not win.meta.get("auto_detect_apps", True):
+            win._suggested_auto_profile = None
+            return True
+        src_app = str(sugg.get("source_app") or "").lower()
+        is_closed = (
+            (src_app == "unity" and not unity_open)
+            or (src_app == "blender" and not blender_open)
+            or (src_app not in ("unity", "blender") and not unity_open and not blender_open)
+        )
+        if is_closed:
+            win._suggested_auto_profile = None
+            return True
+        return False
+
+    def reconcile_suggested_profile_with_live_map(self, live_map: dict[str, str]) -> bool:
+        """Keep `_suggested_auto_profile` in sync with 3s live process scans so closed apps clear immediately."""
+        win = self._win
+        unity_open = live_map.get("unity_open") == "1"
+        blender_open = live_map.get("blender_open") == "1"
+        dismissed: set[tuple[str, str]] = getattr(win, "_dismissed_profile_suggestions", set())
+        if not unity_open and dismissed:
+            dismissed.difference_update({k for k in dismissed if k[0] == "unity"})
+        if not blender_open and dismissed:
+            dismissed.difference_update({k for k in dismissed if k[0] == "blender"})
+        return self._clear_stale_suggested_profile(unity_open=unity_open, blender_open=blender_open)
+
+    def dismiss_suggested_profile(self) -> None:
+        """Dismiss the current profile-switch suggestion banner until the host app is reopened."""
+        win = self._win
+        sugg = getattr(win, "_suggested_auto_profile", None)
+        if isinstance(sugg, dict) and sugg.get("profile_id"):
+            dismissed = getattr(win, "_dismissed_profile_suggestions", None)
+            if not isinstance(dismissed, set):
+                dismissed = set()
+                win._dismissed_profile_suggestions = dismissed
+            src_app = str(sugg.get("source_app") or "").lower()
+            dismissed.add((src_app, str(sugg["profile_id"])))
+        win._suggested_auto_profile = None
+        self.refresh_host_dep_banner()
 
     def refresh_host_dep_banner(self) -> None:
         win = self._win
@@ -344,7 +397,7 @@ class HostController:
         missing: list[dict[str, Any]] = []
         sugg = getattr(win, "_suggested_auto_profile", None)
         if isinstance(sugg, dict) and sugg.get("profile_id"):
-            if win.meta.get("active_profile") == sugg["profile_id"]:
+            if not win.meta.get("auto_detect_apps", True) or win.meta.get("active_profile") == sugg["profile_id"]:
                 win._suggested_auto_profile = None
             else:
                 p_lbl = str(sugg.get("profile_title") or "")
@@ -395,7 +448,10 @@ class HostController:
             return
 
         titles = "  |  ".join(m["title"] for m in missing)
-        win.host_dep_lbl.setText(tr(win.lang, "banner_host_missing", titles=titles))
+        has_host_missing = any(m.get("host") not in ("profile", "clients") for m in missing)
+        win.host_dep_lbl.setText(
+            tr(win.lang, "banner_host_missing", titles=titles) if has_host_missing else titles
+        )
         for m in missing:
             btn = QPushButton(m["btn_label"])
             btn.setObjectName("warnBtn")
@@ -403,6 +459,12 @@ class HostController:
             btn.setToolTip(m["detail"])
             btn.clicked.connect(lambda _=False, info=m: self.handle_launch_host_app(info))
             win.host_dep_btns_lay.addWidget(btn)
+            if m.get("action") == "apply_suggested_profile":
+                dismiss_btn = QPushButton(tr(win.lang, "banner_dismiss"))
+                dismiss_btn.setObjectName("ghostBtn")
+                dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                dismiss_btn.clicked.connect(self.dismiss_suggested_profile)
+                win.host_dep_btns_lay.addWidget(dismiss_btn)
         win.host_dep_banner.show()
 
     def handle_launch_host_app(self, dep_info: dict[str, Any]) -> None:

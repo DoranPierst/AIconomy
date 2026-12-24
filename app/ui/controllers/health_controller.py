@@ -173,6 +173,7 @@ class HealthController:
                 return
         if isinstance(live_map, dict):
             win._latest_live_map = live_map
+            win.host_ctrl.reconcile_suggested_profile_with_live_map(live_map)
         by_id = {t.id: t for t in win.tools}
         state_changed = False
 

@@ -1,5 +1,5 @@
 {
-  "version": "1.10.4",
+  "version": "1.10.5",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.4 release: adds live percentage progress streaming for plugin installs/updates (git clone --progress, npm, uv) in the Plugins tab, plus a Stop/Cancel button across both the Plugins tab and Setup Wizard that cleanly terminates active installer process trees on demand."
+  "changelog": "v1.10.5 release: adds a Dismiss button to profile-switch suggestion banners (with per-session suppression until the app is reopened), auto-clears stale Unity/Blender profile suggestions immediately on 3s live scans and when auto-detect is disabled, and removes the contradictory 'Host app not running' prefix from profile/client notifications."
 }

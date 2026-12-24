@@ -1,6 +1,6 @@
 [project]
 name = "aiconomy"
-version = "1.10.4"
+version = "1.10.5"
 description = "AIconomy — Native Windows desktop control center for MCP servers, AI coding clients, Browser OAuth & zero-plaintext DPAPI credentials, skills, and context token budgets (PySide6)"
 requires-python = ">=3.11"
 dependencies = [

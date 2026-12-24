@@ -5198,6 +5198,103 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertTrue(ok_un)
             self.assertFalse((home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR).exists())
 
+    def test_host_profile_suggestion_banner_dismiss_autoclear_and_prefix(self) -> None:
+        from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton
+        from app.ui.controllers.host_controller import HostController
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.lang = "tr"
+                self.meta: dict[str, Any] = {
+                    "theme": "dark",
+                    "auto_detect_apps": True,
+                    "auto_switch_profiles": False,
+                    "active_profile": "",
+                }
+                self._env_snapshot = None
+                self.runtime_started = False
+                self._latest_live_map: dict[str, str] = {}
+                self.projects_map: dict[str, str] = {}
+                self.last_detected_apps: dict[str, Any] = {"unity": False, "blender": False, "unity_project_path": ""}
+                self._dcc_busy = False
+                self._suggested_auto_profile = None
+                self._dismissed_profile_suggestions: set[tuple[str, str]] = set()
+                self.host_dep_banner = QFrame()
+                self.host_dep_lbl = QLabel("")
+                self.host_dep_btns_lay = QHBoxLayout()
+                self.host_dep_banner.setLayout(self.host_dep_btns_lay)
+                self.status_msgs: list[str] = []
+
+            def workspace_tools(self) -> list[Any]:
+                return []
+
+            def resolve_matching_profile_for_context(self, proj_path: str, *, unity_open: bool, blender_open: bool):
+                if unity_open:
+                    return ("proj_train", "project-train-unity", "project-train-unity", True)
+                return ("", "", "", False)
+
+            def set_status(self, msg: str) -> None:
+                self.status_msgs.append(msg)
+
+            def update_vram_visibility(self) -> None:
+                pass
+
+        win = _FakeWin()
+        ctrl = HostController(win)  # type: ignore[arg-type]
+        ctrl.update_vram_visibility = lambda: None  # type: ignore[method-assign]
+
+        # 1. Unity opens -> suggestion banner appears WITHOUT "Bağımlı program kapalı:" prefix and WITH a Dismiss button
+        ctrl.on_dcc_done({"unity": True, "blender": False, "unity_project_path": r"C:\Dev\project-train-unity"})
+        self.assertIsNotNone(win._suggested_auto_profile)
+        self.assertEqual(win._suggested_auto_profile["source_app"], "unity")
+        self.assertFalse(win.host_dep_banner.isHidden())
+        self.assertNotIn("Bağımlı program kapalı", win.host_dep_lbl.text())
+        self.assertIn("project-train-unity", win.host_dep_lbl.text())
+        btn_texts = [
+            win.host_dep_btns_lay.itemAt(i).widget().text()
+            for i in range(win.host_dep_btns_lay.count())
+            if isinstance(win.host_dep_btns_lay.itemAt(i).widget(), QPushButton)
+        ]
+        self.assertIn("Kapat", btn_texts)
+        self.assertTrue(any("Profiline Geç" in txt for txt in btn_texts))
+
+        # 2. Clicking Dismiss hides banner and suppresses re-showing while Unity stays open
+        ctrl.dismiss_suggested_profile()
+        self.assertIsNone(win._suggested_auto_profile)
+        self.assertTrue(win.host_dep_banner.isHidden())
+        ctrl.on_dcc_done({"unity": True, "blender": False, "unity_project_path": r"C:\Dev\project-train-unity"})
+        self.assertIsNone(win._suggested_auto_profile)
+
+        # 3. Unity closes and reopens -> suggestion shows again; then 3s live scan sees Unity closed (even with Blender open) -> clears
+        ctrl.on_dcc_done({"unity": False, "blender": False, "unity_project_path": ""})
+        ctrl.on_dcc_done({"unity": True, "blender": False, "unity_project_path": r"C:\Dev\project-train-unity"})
+        self.assertIsNotNone(win._suggested_auto_profile)
+        cleared = ctrl.reconcile_suggested_profile_with_live_map({"unity_open": "0", "blender_open": "1"})
+        self.assertTrue(cleared)
+        self.assertIsNone(win._suggested_auto_profile)
+        ctrl.refresh_host_dep_banner()
+        self.assertTrue(win.host_dep_banner.isHidden())
+
+        # 4. Disabling auto_detect_apps clears any pending suggestion immediately on refresh
+        win._suggested_auto_profile = {
+            "profile_id": "proj_train",
+            "profile_title": "project-train-unity",
+            "context": "project-train-unity",
+            "source_app": "unity",
+        }
+        win.meta["auto_detect_apps"] = False
+        ctrl.refresh_host_dep_banner()
+        self.assertIsNone(win._suggested_auto_profile)
+        self.assertTrue(win.host_dep_banner.isHidden())
+
+        win.host_dep_banner.close()
+        win.host_dep_banner.deleteLater()
+        win.host_dep_lbl.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

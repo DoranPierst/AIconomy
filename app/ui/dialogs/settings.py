@@ -246,6 +246,9 @@ class SettingsDialog(QDialog):
         self.main_win.meta["auto_detect_apps"] = checked
         if hasattr(self, "auto_switch_prof_cb"):
             self.auto_switch_prof_cb.setEnabled(checked)
+        if not checked:
+            self.main_win._suggested_auto_profile = None
+            self.main_win.host_ctrl.refresh_host_dep_banner()
         self.main_win._save_state()
 
     def _on_autoswitch_prof_toggled(self, checked: bool) -> None:

@@ -2,6 +2,17 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.5] - 2026-12-24
+
+Dismissible profile-switch suggestion banners, immediate stale-suggestion cleanup when Unity/Blender closes, and accurate banner headers.
+
+- **Dismissible Profile Suggestion Banner (`app/ui/controllers/host_controller.py`):**
+  - Added a **Dismiss** (`Kapat`) button next to the profile-switch action on `host_dep_banner` and tracked dismissed `(source_app, profile_id)` pairs so dismissed suggestions do not re-appear until the host app is closed and reopened.
+  - Stopped wrapping profile-switch and AI-client notifications in the `"Host app not running:"` (`"Bağımlı program kapalı:"`) prefix.
+- **Immediate Stale Suggestion Cleanup (`app/ui/controllers/host_controller.py`, `app/ui/controllers/health_controller.py`, `app/ui/dialogs/settings.py`):**
+  - Tracked `source_app` (`unity` / `blender`) on `_suggested_auto_profile` and reconciled it against every 3-second `on_health_results()` live process scan so closed apps clear immediately even when another DCC app remains open.
+  - Cleared any pending profile suggestion immediately when `auto_detect_apps` is disabled in Settings.
+
 ## [1.10.4] - 2026-12-24
 
 Live percentage progress for plugin installations/updates and a Stop/Cancel button across both the Plugins tab and Setup Wizard.
