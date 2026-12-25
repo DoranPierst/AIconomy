@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 import psutil
 
@@ -38,12 +40,12 @@ OAUTH_TOOL_SPECS: dict[str, OAuthSupportSpec] = {
     "cloudflare_mcp": OAuthSupportSpec(
         kind="remote_mcp",
         provider_label="Cloudflare OAuth",
-        remote_mcp_url="https://observability.mcp.cloudflare.com/sse",
+        remote_mcp_url="https://observability.mcp.cloudflare.com/mcp",
     ),
     "linear_mcp": OAuthSupportSpec(
         kind="remote_mcp",
         provider_label="Linear OAuth",
-        remote_mcp_url="https://mcp.linear.app/sse",
+        remote_mcp_url="https://mcp.linear.app/mcp",
     ),
     "sentry_mcp": OAuthSupportSpec(
         kind="remote_mcp",
@@ -58,7 +60,7 @@ OAUTH_TOOL_SPECS: dict[str, OAuthSupportSpec] = {
     "atlassian_mcp": OAuthSupportSpec(
         kind="remote_mcp",
         provider_label="Atlassian OAuth",
-        remote_mcp_url="https://mcp.atlassian.com/v1/sse",
+        remote_mcp_url="https://mcp.atlassian.com/v1/mcp",
     ),
     "supabase_mcp": OAuthSupportSpec(
         kind="remote_mcp",
@@ -68,7 +70,7 @@ OAUTH_TOOL_SPECS: dict[str, OAuthSupportSpec] = {
     "netlify_mcp": OAuthSupportSpec(
         kind="remote_mcp",
         provider_label="Netlify OAuth",
-        remote_mcp_url="https://netlify-mcp.netlify.app/sse",
+        remote_mcp_url="https://netlify-mcp.netlify.app/mcp",
     ),
     "stripe_mcp": OAuthSupportSpec(
         kind="remote_mcp",
@@ -430,7 +432,29 @@ def check_cli_oauth_ready(
     return ok
 
 
-def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str]:
+_OAUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
+
+
+def _extract_oauth_auth_url(line: str, remote_mcp_url: str, *, expect_url_next: bool) -> str:
+    """Extract an OAuth authorization URL emitted by `mcp-remote` while ignoring the remote server URL itself."""
+    base_clean = (remote_mcp_url or "").strip().rstrip("/").lower()
+    for m in _OAUTH_URL_RE.finditer(line or ""):
+        cand = m.group(0).rstrip(".,;:")
+        cand_low = cand.lower().rstrip("/")
+        if cand_low == base_clean:
+            continue
+        if expect_url_next or any(tok in cand_low for tok in ("authorize", "oauth", "login", "consent", "client_id=")):
+            return cand
+    return ""
+
+
+def launch_browser_oauth_flow(
+    tool_id: str,
+    lang: str = "en",
+    *,
+    on_url: Callable[[str], None] | None = None,
+    on_error: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
     """Trigger the non-blocking browser OAuth consent flow for a supported tool."""
     is_tr = lang == "tr"
     invalidate_cli_oauth_cache(tool_id)
@@ -463,7 +487,10 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
                         cmd_str,
                         stdin=subprocess.PIPE,
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         env=child_env,
                         creationflags=NO_WINDOW,
                         close_fds=True,
@@ -473,15 +500,62 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
                         [npx_bin, *mr_args],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         env=child_env,
                         creationflags=NO_WINDOW,
                         close_fds=True,
                     )
 
-            def _reap_oauth_helper(p: subprocess.Popen[bytes]) -> None:
+            def _monitor_oauth_helper(p: subprocess.Popen[str]) -> None:
+                found_url = False
+                expect_url_next = False
+                err_lines: list[str] = []
+
+                def _read_stderr() -> None:
+                    nonlocal found_url, expect_url_next
+                    if p.stderr is None:
+                        return
+                    try:
+                        for raw_line in p.stderr:
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            low = line.lower()
+                            if "authorize this client" in low or "visit:" in low:
+                                expect_url_next = True
+                            if not found_url:
+                                auth_url = _extract_oauth_auth_url(
+                                    line, spec.remote_mcp_url, expect_url_next=expect_url_next
+                                )
+                                if auth_url:
+                                    found_url = True
+                                    expect_url_next = False
+                                    if on_url is not None:
+                                        try:
+                                            on_url(auth_url)
+                                        except Exception:
+                                            pass
+                                    continue
+                            if any(tok in low for tok in ("error", "failed", "410", "404", "enotfound", "econnrefused")):
+                                if len(err_lines) < 4:
+                                    err_lines.append(line[:240])
+                    except Exception:
+                        pass
+
+                reader = threading.Thread(target=_read_stderr, daemon=True)
+                reader.start()
                 try:
-                    p.wait(timeout=120)
+                    rc = p.wait(timeout=120)
+                    reader.join(timeout=1.5)
+                    if not found_url and rc != 0 and on_error is not None:
+                        detail = err_lines[0] if err_lines else f"exit code {rc}"
+                        try:
+                            on_error(detail)
+                        except Exception:
+                            pass
                 except subprocess.TimeoutExpired:
                     try:
                         parent = psutil.Process(p.pid)
@@ -500,7 +574,7 @@ def launch_browser_oauth_flow(tool_id: str, lang: str = "en") -> tuple[bool, str
                         except Exception:
                             pass
 
-            threading.Thread(target=_reap_oauth_helper, args=(proc,), daemon=True).start()
+            threading.Thread(target=_monitor_oauth_helper, args=(proc,), daemon=True).start()
             msg = (
                 f"{spec.provider_label} tarayıcı yetkilendirmesi başlatıldı (tarayıcınızda İzin Ver'e tıklayın)."
                 if is_tr

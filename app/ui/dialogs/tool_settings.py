@@ -40,6 +40,8 @@ class ToolGearDialog(QDialog):
     """Configure a tool's active mode, parameter, real CLI options, API key shortcut, and defaults."""
 
     _oauth_probe_done = Signal(int, bool)
+    _oauth_url_ready = Signal(str)
+    _oauth_err_ready = Signal(str)
     _gpu_vram_ready = Signal(int)
 
     def __init__(
@@ -56,6 +58,8 @@ class ToolGearDialog(QDialog):
         self.reset_requested = False
         self._oauth_probe_gen = 0
         self._oauth_probe_done.connect(self._on_oauth_probe_done)
+        self._oauth_url_ready.connect(self._on_oauth_url_ready)
+        self._oauth_err_ready.connect(self._on_oauth_err_ready)
         self._gpu_vram_mb = int(getattr(parent, "_gpu_total_mb", 0) or 0)
         self._gpu_vram_ready.connect(self._on_gpu_vram_ready)
         self.setWindowTitle(tr(self.lang, "gear_title", name=tool.name))
@@ -193,6 +197,8 @@ class ToolGearDialog(QDialog):
 
             self._oauth_status_lbl = QLabel("")
             self._oauth_status_lbl.setWordWrap(True)
+            self._oauth_status_lbl.setOpenExternalLinks(True)
+            self._oauth_status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
             self._oauth_status_lbl.setStyleSheet("font-size: 11px;")
             a_outer.addWidget(self._oauth_status_lbl)
             lay.addWidget(a_card)
@@ -413,7 +419,12 @@ class ToolGearDialog(QDialog):
     def _handle_oauth_login(self) -> None:
         if not getattr(self.main_win, "sync_live_environment", True):
             return
-        ok, msg = launch_browser_oauth_flow(self.tool.id, lang=self.lang)
+        ok, msg = launch_browser_oauth_flow(
+            self.tool.id,
+            lang=self.lang,
+            on_url=lambda url: safe_emit(self._oauth_url_ready, url),
+            on_error=lambda err: safe_emit(self._oauth_err_ready, err),
+        )
         self.main_win.logs.add("INFO" if ok else "WARN", self.tool.name, msg)
         self.main_win.set_status(msg)
         self.main_win._refresh_logs_tab()
@@ -421,6 +432,34 @@ class ToolGearDialog(QDialog):
             col = "#10b981" if ok else "#ef4444"
             self._oauth_status_lbl.setText(f"<span style='color:{col}; font-weight:600;'>{msg}</span>")
             self._oauth_status_lbl.show()
+
+    def _on_oauth_url_ready(self, auth_url: str) -> None:
+        import html as _html
+
+        if self._oauth_status_lbl is None or not auth_url:
+            return
+        safe_url = _html.escape(auth_url, quote=True)
+        short_url = _html.escape(auth_url if len(auth_url) <= 88 else auth_url[:85] + "...")
+        lbl_open = "Tarayıcı açılmazsa buraya tıklayın:" if self.lang == "tr" else "If the browser did not open, click here:"
+        self._oauth_status_lbl.setText(
+            f"<span style='color:#10b981; font-weight:600;'>{lbl_open}</span><br>"
+            f"<a href='{safe_url}' style='color:#38bdf8;'>{short_url}</a>"
+        )
+        self._oauth_status_lbl.show()
+
+    def _on_oauth_err_ready(self, err_detail: str) -> None:
+        import html as _html
+
+        if self._oauth_status_lbl is None or not err_detail:
+            return
+        prefix = "OAuth bağlantı hatası:" if self.lang == "tr" else "OAuth connection error:"
+        safe_err = _html.escape(err_detail)
+        self._oauth_status_lbl.setText(
+            f"<span style='color:#ef4444; font-weight:600;'>{prefix} {safe_err}</span>"
+        )
+        self._oauth_status_lbl.show()
+        self.main_win.logs.add("WARN", self.tool.name, f"{prefix} {err_detail}")
+        self.main_win._refresh_logs_tab()
 
     def _refresh_key_status(self) -> None:
         if self._key_status_lbl is None:

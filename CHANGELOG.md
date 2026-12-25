@@ -2,6 +2,14 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.7] - 2026-12-25
+
+Fixes Cloudflare, Linear, Atlassian, and Netlify Browser OAuth endpoints (`/sse` -> `/mcp`) and surfaces clickable OAuth links and error feedback in Tool Settings.
+
+- **Remote OAuth Endpoint Migration & Live URL Capture (`app/oauth.py`, `app/ui/dialogs/tool_settings.py`):**
+  - Updated `cloudflare_mcp`, `linear_mcp`, `atlassian_mcp`, and `netlify_mcp` from deprecated `/sse` endpoints (`410 Gone` / `404`) to Streamable HTTP `/mcp` endpoints.
+  - Streamed `mcp-remote` stderr in `launch_browser_oauth_flow()` to capture and display a clickable fallback OAuth authorization link in Tool Settings if the browser does not open automatically, and surfaced real connection errors instead of failing silently.
+
 ## [1.10.6] - 2026-12-25
 
 Bundles Cloudflare's official **Cloudflare Official Skills** (`cloudflare/skills`, 25 platform skills) into the curated library catalog (`rev 166`).

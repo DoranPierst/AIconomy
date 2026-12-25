@@ -1,5 +1,5 @@
 {
-  "version": "1.10.6",
+  "version": "1.10.7",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.6 release: bundles Cloudflare Official Skills (cloudflare/skills v1.0.4, 25 platform skills) into the curated library catalog (rev 166) with per-skill selection and full EN/TR parity."
+  "changelog": "v1.10.7 release: migrates deprecated Cloudflare, Linear, Atlassian, and Netlify remote OAuth MCP endpoints from /sse to Streamable HTTP /mcp, and displays clickable fallback OAuth authorization links plus live connection errors inside Tool Settings."
 }

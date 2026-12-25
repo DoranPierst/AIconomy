@@ -5296,6 +5296,24 @@ class AuditRegressionTests(unittest.TestCase):
         win.host_dep_lbl.deleteLater()
         app.processEvents()
 
+    def test_remote_oauth_mcp_endpoints_and_url_extraction(self) -> None:
+        from app.oauth import OAUTH_TOOL_SPECS, _extract_oauth_auth_url
+
+        for tid in ("cloudflare_mcp", "linear_mcp", "atlassian_mcp", "netlify_mcp"):
+            spec = OAUTH_TOOL_SPECS[tid]
+            self.assertTrue(spec.remote_mcp_url.endswith("/mcp"), f"{tid}: {spec.remote_mcp_url}")
+
+        remote = "https://observability.mcp.cloudflare.com/mcp"
+        self.assertEqual(
+            _extract_oauth_auth_url(f"Connecting to remote server: {remote}", remote, expect_url_next=False),
+            "",
+        )
+        auth_u = "https://dash.cloudflare.com/oauth2/auth?client_id=abc&response_type=code"
+        self.assertEqual(
+            _extract_oauth_auth_url(auth_u, remote, expect_url_next=True),
+            auth_u,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
