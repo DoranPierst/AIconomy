@@ -2,6 +2,14 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.8] - 2026-12-26
+
+Bundles **Earshot Sound Engine & Skills** (`Leonxlnx/earshot`, 922 sounds + automatic `earshot` CLI install) and **Clipwing Real SFX Skills** (`Clipwing/skills`) into the curated library catalog (`rev 167`).
+
+- **Audio & Real SFX Curated Packs (`assets/catalog.json`, `assets/catalog.sha256`, `app/plugins.py`, `app/environment.py`):**
+  - Added `earshot_skills` (`https://github.com/Leonxlnx/earshot.git`, `v1.0.0`, 2 skills: `earshot`, `real-sound`) with automatic companion `uv tool install --upgrade --reinstall` of the `earshot` CLI on install and clean `uv tool uninstall earshot` on removal, plus `uv` + `git` runtime checks in Setup Wizard.
+  - Added `clipwing_sfx_skills` (`https://github.com/Clipwing/skills.git`, `v1.0.0`, 2 skills: `real-sfx`, `hyperframes-to-after-effects`) as a per-skill configurable `skill_pack` with full EN & TR parity.
+
 ## [1.10.7] - 2026-12-25
 
 Fixes Cloudflare, Linear, Atlassian, and Netlify Browser OAuth endpoints (`/sse` -> `/mcp`) and surfaces clickable OAuth links and error feedback in Tool Settings.

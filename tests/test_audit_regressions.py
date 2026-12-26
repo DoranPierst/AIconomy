@@ -387,7 +387,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(verify_catalog_bytes(cat_crlf + b" ", cat_sha))
 
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 98)
+        self.assertEqual(len(lib_specs), 100)
         for sp in lib_specs:
             self.assertNotEqual(sp.health_url, "None", f"{sp.id} has literal 'None' health_url")
             if sp.mcp_command == "npx":
@@ -2789,11 +2789,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
 
         doc = load_catalog_document(force_reload=True)
-        self.assertEqual(int(doc.get("catalog_revision", 0)), 166)
+        self.assertEqual(int(doc.get("catalog_revision", 0)), 167)
         lib_specs = build_library_catalog()
-        self.assertEqual(len(lib_specs), 98)
+        self.assertEqual(len(lib_specs), 100)
         all_specs = build_default_catalog()
-        self.assertEqual(len(all_specs), 115)
+        self.assertEqual(len(all_specs), 117)
 
         by_id = {t.id: t for t in lib_specs}
         new_ids = (
@@ -2809,6 +2809,8 @@ class AuditRegressionTests(unittest.TestCase):
             "flutter_dart_skills",
             "android_cli_skills",
             "cloudflare_skills",
+            "earshot_skills",
+            "clipwing_sfx_skills",
         )
         for tid in new_ids:
             self.assertIn(tid, by_id, f"Missing new catalog tool: {tid}")
@@ -2888,6 +2890,8 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(set(req_mob.keys()), {"node", "android_sdk"})
         req_acli = required_runtimes_for_tools([by_id["android_cli_skills"]])
         self.assertEqual(set(req_acli.keys()), {"git", "android_sdk"})
+        req_ear = required_runtimes_for_tools([by_id["earshot_skills"]])
+        self.assertEqual(set(req_ear.keys()), {"git", "uv"})
         req_flt = required_runtimes_for_tools([dart_tool, fskills_tool])
         self.assertEqual(set(req_flt.keys()), {"flutter", "git"})
 

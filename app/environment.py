@@ -230,7 +230,7 @@ def required_runtimes_for_tools(tools: list[Any] | tuple[Any, ...] | None) -> di
         cmd = str(getattr(t, "mcp_command", "") or "").strip().lower()
         icmd = str(getattr(t, "install_cmd", "") or "").strip().lower()
 
-        if tid in ("serena", "unity_mcp", "blender_mcp", "renderdoc_mcp") or cmd in ("uv", "uvx") or icmd.startswith(("uv ", "uvx ")):
+        if tid in ("serena", "unity_mcp", "blender_mcp", "renderdoc_mcp", "earshot_skills") or cmd in ("uv", "uvx") or icmd.startswith(("uv ", "uvx ")):
             _add("uv", tname)
 
         is_remote_oauth = False

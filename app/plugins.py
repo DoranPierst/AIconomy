@@ -1742,6 +1742,31 @@ def install_library_tool(
             if proc.returncode != 0:
                 first_err = (proc.stderr.strip() or proc.stdout.strip() or "git clone error").splitlines()[0]
                 return False, "", f"git: {first_err}", raw
+
+            if tool.id == "earshot_skills" and (dest_dir / "pyproject.toml").is_file():
+                uv_exe = resolve_executable_no_cwd("uv")
+                if not uv_exe:
+                    return (
+                        False,
+                        "",
+                        "Earshot CLI kurulumu için uv paket yöneticisi gerekli. Lütfen Kurulum Sihirbazından uv kurun."
+                        if is_tr
+                        else "uv package manager is required to install the Earshot CLI. Please install uv from Setup Wizard.",
+                        raw,
+                    )
+                uv_cmd = [uv_exe, "tool", "install", "--upgrade", "--reinstall", str(dest_dir)]
+                uv_proc = _run_isolated_cmd(uv_cmd, timeout=240)
+                raw = raw + "\n\n" + _fmt_cmd_raw(uv_cmd, uv_proc, is_tr)
+                if uv_proc.returncode != 0:
+                    err_u = (uv_proc.stderr.strip() or uv_proc.stdout.strip() or "uv tool install error").splitlines()[0]
+                    return False, "", f"earshot CLI (uv): {err_u}", raw
+                msg = (
+                    f"Earshot skill paketi + CLI kuruldu: {dest_dir}"
+                    if is_tr
+                    else f"Installed Earshot skill pack + CLI: {dest_dir}"
+                )
+                return True, (tool.latest_version or tool.version), msg, raw
+
             msg = f"Git deposu kuruldu: {dest_dir}" if is_tr else f"Cloned repository to {dest_dir}"
             return True, (tool.latest_version or tool.version), msg, raw
 
@@ -1974,6 +1999,8 @@ def uninstall_library_tool(
                 projects_map=projects_map,
             )
             dest_dir = agents_root / "skills" / tool.id
+            if tool.id == "earshot_skills":
+                _uninstall_uv_tool_or_fallback("earshot", is_tr)
             msg = f"Skill klasörü silindi: {dest_dir}" if is_tr else f"Removed skill folder: {dest_dir}"
             return True, msg, str(dest_dir)
 

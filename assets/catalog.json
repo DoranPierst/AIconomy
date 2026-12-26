@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 166,
+  "catalog_revision": 167,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -4648,6 +4648,96 @@
         "free_local"
       ],
       "options": []
+    },
+    {
+      "id": "earshot_skills",
+      "name": "Earshot Sound Engine & Skills",
+      "category": "game_3d",
+      "kind": "skill_pack",
+      "version": "v1.0.0",
+      "repo_url": "https://github.com/Leonxlnx/earshot",
+      "schema_tokens": 350,
+      "summary": "Procedural & real-model sound effects engine (922 sounds) + 2 agent skills (earshot, real-sound) for UI, games, foley, and audio critique.",
+      "details": "Open-source Earshot sound engine and agent skill pack (Leonxlnx/earshot). AIconomy clones the skill pack and automatically installs the local `earshot` Python CLI via uv so agents can generate, audit, and match SFX without AI audio slop.",
+      "when_to_use": "Enable when designing UI sounds, game foley, ambience, or evaluating audio quality in games, apps, or motion videos; disable on non-audio projects.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": true,
+        "CUR": true
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": true,
+      "gear_kind": "skill_pack",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "git clone https://github.com/Leonxlnx/earshot.git",
+      "mcp_server_key": "",
+      "mcp_command": "",
+      "mcp_args": [],
+      "tags": [
+        "audio_sfx",
+        "automation",
+        "free_local"
+      ],
+      "options": []
+    },
+    {
+      "id": "clipwing_sfx_skills",
+      "name": "Clipwing Real SFX Skills",
+      "category": "design_ui",
+      "kind": "skill_pack",
+      "version": "v1.0.0",
+      "repo_url": "https://github.com/Clipwing/skills",
+      "schema_tokens": 300,
+      "summary": "2 motion-video agent skills (real-sfx, hyperframes-to-after-effects): frame-accurate real SFX sync without touching speech or music.",
+      "details": "Open-source Clipwing agent skills (Clipwing/skills). Syncs real recorded whooshes, hits, risers, UI cues, and foley onto exact video frames while preserving dialogue and music, plus HyperFrames-to-After Effects workflows.",
+      "when_to_use": "Enable when adding frame-accurate real sound effects to motion videos, promos, UI animations, or After Effects projects; disable on non-video projects.",
+      "clients": {
+        "AGY": true,
+        "CDX": true,
+        "CLD": true,
+        "CUR": true
+      },
+      "scope_selectable": true,
+      "project_scope": "GLOBAL",
+      "fixed_location_label": "",
+      "modes": [],
+      "mode_index": 0,
+      "has_gear": true,
+      "gear_kind": "skill_pack",
+      "port": null,
+      "health_url": null,
+      "param_label": "",
+      "param_value": "",
+      "param_help": "",
+      "param_arg_flag": "",
+      "param_env_var": "",
+      "vault_key_name": "",
+      "vault_key_required": false,
+      "vault_key_desc": "",
+      "install_cmd": "git clone https://github.com/Clipwing/skills.git",
+      "mcp_server_key": "",
+      "mcp_command": "",
+      "mcp_args": [],
+      "tags": [
+        "audio_sfx",
+        "automation",
+        "free_local"
+      ],
+      "options": []
     }
   ],
   "tr_text": {
@@ -5228,6 +5318,16 @@
       "summary": "25 resmi Cloudflare platform skill'i: Workers en iyi pratikleri, Agents SDK, Durable Objects, Wrangler, Next.js/framework rehberleri ve web performansı.",
       "details": "Resmi Cloudflare Agent Skills paketidir (cloudflare/skills). SKILL.md rehberlerini aktif yapay zeka istemci klasörlerine yansıtır ve alt-skill seçimiyle token tasarrufu sağlar.",
       "when_to_use": "Cloudflare Workers, Pages, Durable Objects, D1/R2/KV veya Agents SDK ile geliştirme yaparken açın; Cloudflare dışı projelerde kapatın."
+    },
+    "earshot_skills": {
+      "summary": "922 seslik yerel ses efekt motoru + 2 ajan skill'i (earshot, real-sound): UI, oyun foley, ambiyans üretimi ve ses kalitesi değerlendirme.",
+      "details": "Açık kaynak Earshot ses motoru ve skill paketidir (Leonxlnx/earshot). AIconomy skill paketini klonlar ve yerel `earshot` Python CLI aracını uv ile otomatik kurar.",
+      "when_to_use": "Oyun, uygulama veya motion video için AI slop olmayan UI/foley/ambiyans sesleri üretirken açın; ses dışı projelerde kapatın."
+    },
+    "clipwing_sfx_skills": {
+      "summary": "2 motion-video ajan skill'i (real-sfx, hyperframes-to-after-effects): konuşma ve müziğe dokunmadan gerçek SFX'i videonun tam karesine oturtur.",
+      "details": "Açık kaynak Clipwing skill paketidir (Clipwing/skills). Gerçek kaydedilmiş whoosh, hit, UI ve foley seslerini konuşma/müziği bozmadan videonun tam karesine senkronlar.",
+      "when_to_use": "Tanıtım, UI animasyonu, ekran kaydı veya After Effects videolarına tam kare senkronlu gerçek SFX eklerken açın; video dışı projelerde kapatın."
     }
   }
 }
