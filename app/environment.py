@@ -51,6 +51,9 @@ OFFICIAL_URLS: dict[str, str] = {
     "renderdoc": "https://renderdoc.org/builds",
     "flutter": "https://docs.flutter.dev/get-started/install/windows",
     "android_sdk": "https://developer.android.com/studio",
+    "gh": "https://cli.github.com/",
+    "az": "https://learn.microsoft.com/en-us/cli/azure/install-azure-cli",
+    "gcloud": "https://cloud.google.com/sdk/docs/install",
 }
 
 WINGET_IDS: dict[str, str] = {
@@ -59,6 +62,9 @@ WINGET_IDS: dict[str, str] = {
     "unity": "Unity.UnityHub",
     "blender": "BlenderFoundation.Blender",
     "android_sdk": "Google.AndroidStudio",
+    "gh": "GitHub.cli",
+    "az": "Microsoft.AzureCLI",
+    "gcloud": "Google.CloudSDK",
     "AGY": "Google.Antigravity",
     "CDX": "OpenAI.Codex",
     "CLD": "Anthropic.ClaudeCode",
@@ -145,6 +151,7 @@ class EnvironmentSnapshot:
         self,
         enabled_tool_ids: set[str] | None = None,
         required_runtimes: set[str] | None = None,
+        oauth_cli_runtimes: set[str] | None = None,
     ) -> int:
         cnt = 0
         if not self.installed_client_codes:
@@ -159,6 +166,11 @@ class EnvironmentSnapshot:
             eff_rts = {"uv"} if enabled_tool_ids else set()
         for rid in ("uv", "node", "git", "flutter", "android_sdk"):
             if rid in eff_rts:
+                rt_obj = self.runtime_by_id(rid)
+                if rt_obj is not None and not rt_obj.installed:
+                    cnt += 1
+        for rid in ("gh", "az", "gcloud"):
+            if oauth_cli_runtimes and rid in oauth_cli_runtimes:
                 rt_obj = self.runtime_by_id(rid)
                 if rt_obj is not None and not rt_obj.installed:
                     cnt += 1
@@ -249,7 +261,29 @@ def required_runtimes_for_tools(tools: list[Any] | tuple[Any, ...] | None) -> di
         if tid in ("mobile_mcp", "android_cli_skills"):
             _add("android_sdk", tname)
 
+        if supports_oauth(tid):
+            ospec_cli = get_oauth_spec(tid)
+            if ospec_cli is not None and ospec_cli.kind == "cli_login" and ospec_cli.cli_binary in ("gh", "az", "gcloud"):
+                _add(ospec_cli.cli_binary, tname)
+
     return req
+
+
+def active_oauth_cli_runtimes(tools: list[Any] | tuple[Any, ...] | None) -> set[str]:
+    """Return CLI runtime IDs ('gh', 'az', 'gcloud') required by tools currently configured in OAuth mode."""
+    if not tools:
+        return set()
+    from .oauth import get_oauth_spec, supports_oauth
+
+    out: set[str] = set()
+    for t in tools:
+        tid = str(getattr(t, "id", "") or "")
+        if getattr(t, "auth_mode", "key") != "oauth" or not supports_oauth(tid):
+            continue
+        ospec = get_oauth_spec(tid)
+        if ospec is not None and ospec.kind == "cli_login" and ospec.cli_binary in ("gh", "az", "gcloud"):
+            out.add(ospec.cli_binary)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +553,18 @@ def inspect_runtimes(fetch_versions: bool = True) -> tuple[RuntimeReadiness, ...
     android_ok = bool(adb_exe and os.path.isfile(adb_exe))
     android_ver = _quick_cmd_version(adb_exe, ["version"]) if (android_ok and fetch_versions) else ""
 
+    gh_exe = resolve_executable_no_cwd("gh")
+    gh_ok = bool(gh_exe and os.path.isfile(gh_exe))
+    gh_ver = _quick_cmd_version(gh_exe, ["--version"]) if (gh_ok and fetch_versions) else ""
+
+    az_exe = resolve_executable_no_cwd("az")
+    az_ok = bool(az_exe and os.path.isfile(az_exe))
+    az_ver = ""
+
+    gcloud_exe = resolve_executable_no_cwd("gcloud")
+    gcloud_ok = bool(gcloud_exe and os.path.isfile(gcloud_exe))
+    gcloud_ver = ""
+
     return (
         RuntimeReadiness(
             id="uv",
@@ -564,6 +610,33 @@ def inspect_runtimes(fetch_versions: bool = True) -> tuple[RuntimeReadiness, ...
             version=android_ver,
             download_url=OFFICIAL_URLS["android_sdk"],
             winget_id=WINGET_IDS["android_sdk"],
+        ),
+        RuntimeReadiness(
+            id="gh",
+            name="GitHub CLI (gh)",
+            installed=gh_ok,
+            exe_path=gh_exe if gh_ok else "",
+            version=gh_ver,
+            download_url=OFFICIAL_URLS["gh"],
+            winget_id=WINGET_IDS["gh"],
+        ),
+        RuntimeReadiness(
+            id="az",
+            name="Azure CLI (az)",
+            installed=az_ok,
+            exe_path=az_exe if az_ok else "",
+            version=az_ver,
+            download_url=OFFICIAL_URLS["az"],
+            winget_id=WINGET_IDS["az"],
+        ),
+        RuntimeReadiness(
+            id="gcloud",
+            name="Google Cloud CLI (gcloud)",
+            installed=gcloud_ok,
+            exe_path=gcloud_exe if gcloud_ok else "",
+            version=gcloud_ver,
+            download_url=OFFICIAL_URLS["gcloud"],
+            winget_id=WINGET_IDS["gcloud"],
         ),
     )
 

@@ -26,9 +26,15 @@ from ...catalog import (
     localized_tool_modes,
     localized_tool_text,
 )
+from ...environment import (
+    OFFICIAL_URLS,
+    WINGET_IDS,
+    install_winget_package,
+    is_winget_available,
+)
 from ...i18n import tr
 from ...oauth import check_cli_oauth_ready, get_oauth_spec, launch_browser_oauth_flow, supports_oauth
-from ...security import auto_vault_key_for_tool, contains_embedded_secret
+from ...security import auto_vault_key_for_tool, contains_embedded_secret, resolve_executable_no_cwd
 from ..widgets import create_option_help_badge
 from ..workers import safe_emit
 
@@ -42,6 +48,7 @@ class ToolGearDialog(QDialog):
     _oauth_probe_done = Signal(int, bool)
     _oauth_url_ready = Signal(str)
     _oauth_err_ready = Signal(str)
+    _oauth_cli_install_done = Signal(bool, str)
     _gpu_vram_ready = Signal(int)
 
     def __init__(
@@ -57,9 +64,11 @@ class ToolGearDialog(QDialog):
         self.lang = parent.lang
         self.reset_requested = False
         self._oauth_probe_gen = 0
+        self._oauth_cli_installing = False
         self._oauth_probe_done.connect(self._on_oauth_probe_done)
         self._oauth_url_ready.connect(self._on_oauth_url_ready)
         self._oauth_err_ready.connect(self._on_oauth_err_ready)
+        self._oauth_cli_install_done.connect(self._on_oauth_cli_install_done)
         self._gpu_vram_mb = int(getattr(parent, "_gpu_total_mb", 0) or 0)
         self._gpu_vram_ready.connect(self._on_gpu_vram_ready)
         self.setWindowTitle(tr(self.lang, "gear_title", name=tool.name))
@@ -160,6 +169,7 @@ class ToolGearDialog(QDialog):
         self.auth_cmb: QComboBox | None = None
         self._oauth_status_lbl: QLabel | None = None
         self._oauth_btn: QPushButton | None = None
+        self._oauth_install_cli_btn: QPushButton | None = None
         self._oauth_spec = get_oauth_spec(tool.id) if supports_oauth(tool.id) else None
         if self._oauth_spec is not None:
             a_card = QFrame()
@@ -187,6 +197,13 @@ class ToolGearDialog(QDialog):
             self.auth_cmb.currentIndexChanged.connect(lambda _idx: self._refresh_auth_ui())
             a_top.addWidget(self.auth_cmb)
             a_top.addStretch()
+
+            self._oauth_install_cli_btn = QPushButton("")
+            self._oauth_install_cli_btn.setObjectName("warnBtn")
+            self._oauth_install_cli_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._oauth_install_cli_btn.clicked.connect(self._handle_install_oauth_cli)
+            self._oauth_install_cli_btn.hide()
+            a_top.addWidget(self._oauth_install_cli_btn)
 
             self._oauth_btn = QPushButton(tr(self.lang, "gear_oauth_btn"))
             self._oauth_btn.setObjectName("primaryBtn")
@@ -381,6 +398,8 @@ class ToolGearDialog(QDialog):
             self._vault_card.setVisible(not is_oauth)
         if self._oauth_btn is not None:
             self._oauth_btn.setVisible(is_oauth)
+        if self._oauth_install_cli_btn is not None:
+            self._oauth_install_cli_btn.setVisible(False)
         if self._oauth_status_lbl is not None:
             self._oauth_status_lbl.setVisible(is_oauth)
             if is_oauth and self._oauth_spec is not None:
@@ -405,16 +424,74 @@ class ToolGearDialog(QDialog):
     def _on_oauth_probe_done(self, gen: int, cli_ok: bool) -> None:
         if gen != self._oauth_probe_gen or self._oauth_status_lbl is None or self._oauth_spec is None:
             return
+        cli_bin = self._oauth_spec.cli_binary
+        missing_cli_bin = bool(
+            self._oauth_spec.kind == "cli_login"
+            and cli_bin in WINGET_IDS
+            and not resolve_executable_no_cwd(cli_bin)
+        )
+        if self._oauth_install_cli_btn is not None:
+            can_wg = missing_cli_bin and is_winget_available()
+            self._oauth_install_cli_btn.setText(tr(self.lang, "gear_oauth_btn_install_cli", cli=cli_bin))
+            self._oauth_install_cli_btn.setVisible(can_wg)
+            self._oauth_install_cli_btn.setEnabled(not self._oauth_cli_installing)
         if cli_ok:
             txt = tr(self.lang, "gear_oauth_cli_ok", provider=self._oauth_spec.provider_label)
             col = "#10b981"
         elif self._oauth_spec.kind == "remote_mcp":
             txt = tr(self.lang, "gear_oauth_remote_ready")
             col = "#38bdf8"
+        elif missing_cli_bin:
+            txt = tr(self.lang, "gear_oauth_cli_install_needed", cli=cli_bin)
+            col = "#f59e0b"
         else:
             txt = tr(self.lang, "gear_oauth_cli_missing")
             col = "#f59e0b"
         self._oauth_status_lbl.setText(f"<span style='color:{col}; font-weight:600;'>{txt}</span>")
+
+    def _handle_install_oauth_cli(self) -> None:
+        if self._oauth_cli_installing or self._oauth_spec is None:
+            return
+        cli_bin = self._oauth_spec.cli_binary
+        wg_id = WINGET_IDS.get(cli_bin, "")
+        if not wg_id:
+            return
+        self._oauth_cli_installing = True
+        if self._oauth_install_cli_btn is not None:
+            self._oauth_install_cli_btn.setEnabled(False)
+        if self._oauth_btn is not None:
+            self._oauth_btn.setEnabled(False)
+        busy_msg = tr(self.lang, "setup_installing", name=f"{cli_bin} CLI")
+        if self._oauth_status_lbl is not None:
+            self._oauth_status_lbl.setText(f"<span style='color:#38bdf8; font-weight:600;'>{busy_msg}</span>")
+        lang_snap = self.lang
+        dl_url = OFFICIAL_URLS.get(cli_bin, "")
+
+        def _worker() -> None:
+            try:
+                ok, msg = install_winget_package(wg_id, f"{cli_bin} CLI", dl_url, lang=lang_snap)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            safe_emit(self._oauth_cli_install_done, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_oauth_cli_install_done(self, ok: bool, msg: str) -> None:
+        self._oauth_cli_installing = False
+        if self._oauth_btn is not None:
+            self._oauth_btn.setEnabled(True)
+        self.main_win.logs.add("INFO" if ok else "WARN", self.tool.name, msg)
+        self.main_win.set_status(msg)
+        self.main_win._refresh_logs_tab()
+        if ok:
+            self._refresh_auth_ui()
+            if getattr(self.main_win, "host_ctrl", None) is not None:
+                self.main_win.host_ctrl.run_env_readiness_scan()
+        else:
+            if self._oauth_install_cli_btn is not None:
+                self._oauth_install_cli_btn.setEnabled(True)
+            if self._oauth_status_lbl is not None:
+                self._oauth_status_lbl.setText(f"<span style='color:#ef4444; font-weight:600;'>{msg}</span>")
 
     def _handle_oauth_login(self) -> None:
         if not getattr(self.main_win, "sync_live_environment", True):

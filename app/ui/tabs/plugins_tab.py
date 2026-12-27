@@ -1,6 +1,7 @@
 """Curated 100-Tool Plugins Library & Workspace Manager tab mixin (zero auto-downloads, EN & TR, K9 thread-safe)."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from PySide6.QtCore import QTimer, Qt
@@ -42,6 +43,34 @@ from ...tokens import fmt_tokens
 from ..dialogs.add_repo import AddRepoDialog
 from ..dialogs.tool_info import ToolInfoDialog
 from ..theme import active_tag_combo_qss, tag_button_qss
+
+
+_URL_HOST_PREFIX_RE = re.compile(r"https?://[^\s/]+/", re.IGNORECASE)
+
+
+def _plugin_search_rank(t: ToolSpec, q_low: str, lang: str) -> int | None:
+    """Return relevance rank (0 = best) for library search, stripping URL host noise (e.g. https://github.com/)."""
+    name_low = (t.name or "").lower()
+    id_low = (t.id or "").lower()
+    if name_low.startswith(q_low) or id_low.startswith(q_low):
+        return 0
+    if q_low in name_low or q_low in id_low:
+        return 1
+    summary = localized_tool_text(t, "summary", lang).lower()
+    t_cat = getattr(t, "category", "coding_dev")
+    cat_lbl = category_label(t_cat, lang).lower()
+    tags_joined = " ".join(tag_label(tg, lang).lower() for tg in t.tags)
+    if (
+        q_low in summary
+        or q_low in cat_lbl
+        or q_low in tags_joined
+        or q_low in (t.vault_key_name or "").lower()
+    ):
+        return 2
+    cleaned_cmd = _URL_HOST_PREFIX_RE.sub("", (t.install_cmd or "").lower())
+    if q_low in cleaned_cmd:
+        return 3
+    return None
 
 
 class PluginsTabMixin:
@@ -354,28 +383,27 @@ class PluginsTabMixin:
             if "UPDATES" in selected_flt and not (in_ws and t.has_update):
                 continue
             if q:
-                summary = localized_tool_text(t, "summary", self.lang).lower()
-                cat_lbl = category_label(t_cat, self.lang).lower()
-                tags_joined = " ".join(tag_label(tg, self.lang).lower() for tg in t.tags)
-                if (
-                    q not in t.name.lower()
-                    and q not in t.id.lower()
-                    and q not in summary
-                    and q not in cat_lbl
-                    and q not in tags_joined
-                    and q not in t.install_cmd.lower()
-                    and q not in t.vault_key_name.lower()
-                ):
+                if _plugin_search_rank(t, q, self.lang) is None:
                     continue
             out.append(t)
 
-        out.sort(
-            key=lambda x: (
-                0 if (getattr(x, "in_workspace", True) and x.has_update) else 1,
-                0 if getattr(x, "in_workspace", True) else 1,
-                x.name.lower(),
+        if q:
+            out.sort(
+                key=lambda x: (
+                    _plugin_search_rank(x, q, self.lang) or 0,
+                    0 if (getattr(x, "in_workspace", True) and x.has_update) else 1,
+                    0 if getattr(x, "in_workspace", True) else 1,
+                    x.name.lower(),
+                )
             )
-        )
+        else:
+            out.sort(
+                key=lambda x: (
+                    0 if (getattr(x, "in_workspace", True) and x.has_update) else 1,
+                    0 if getattr(x, "in_workspace", True) else 1,
+                    x.name.lower(),
+                )
+            )
         return out
 
     def _build_plugin_card(

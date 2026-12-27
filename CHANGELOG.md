@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.10.9] - 2026-12-27
+
+Relevance-ranked Plugins library search, Setup Wizard visibility for OAuth CLI runtimes (`gh`, `az`, `gcloud`), and 1-click inline CLI installation inside Tool Settings.
+
+- **Smart Plugins Search Relevance (`app/ui/tabs/plugins_tab.py`):**
+  - Added `_plugin_search_rank()` stripping URL host prefixes (`https://github.com/`) from `install_cmd` so searching `"github"` no longer surfaces unrelated cloned repositories ahead of **GitHub Official MCP** / **GitHub Actions MCP**, and ranking name/ID prefix matches at the top.
+- **OAuth CLI Visibility in Setup Wizard & Tool Settings (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/ui/dialogs/tool_settings.py`, `app/ui/controllers/host_controller.py`, `app/i18n.py`):**
+  - Added `GitHub CLI (gh)`, `Azure CLI (az)`, and `Google Cloud CLI (gcloud)` to `inspect_runtimes()`, `WINGET_IDS`, and `required_runtimes_for_tools()` so Setup Wizard automatically surfaces them with an explicit *"Required if using Browser OAuth"* notice and 1-click `winget` install whenever a CLI-OAuth tool is in the workspace.
+  - Added an inline 1-click **`Install {cli} CLI`** button inside Tool Settings' OAuth card whenever the required CLI binary is missing on PATH.
+
 ## [1.10.8] - 2026-12-26
 
 Bundles **Earshot Sound Engine & Skills** (`Leonxlnx/earshot`, 922 sounds + automatic `earshot` CLI install) and **Clipwing Real SFX Skills** (`Clipwing/skills`) into the curated library catalog (`rev 167`).

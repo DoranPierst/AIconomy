@@ -1,5 +1,5 @@
 {
-  "version": "1.10.8",
+  "version": "1.10.9",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.8 release: bundles Earshot Sound Engine & Skills (Leonxlnx/earshot, 922 sounds + automatic uv CLI install/uninstall) and Clipwing Real SFX Skills (Clipwing/skills, frame-accurate SFX sync) into the curated library catalog (rev 167)."
+  "changelog": "v1.10.9 release: fixes Plugins library search relevance (strips https://github.com/ URL noise and ranks title matches first), surfaces CLI OAuth prerequisites (GitHub CLI gh, Azure CLI az, Google Cloud CLI gcloud) in Setup Wizard with 1-click winget install, and adds an inline 1-click CLI install button inside Tool Settings."
 }

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from ...environment import (
     EnvironmentSnapshot,
     WINGET_IDS,
+    active_oauth_cli_runtimes,
     enable_unity_mcp_auto_start,
     find_android_studio_exe,
     initialize_ai_client_config,
@@ -259,7 +260,10 @@ class SetupWizardDialog(QDialog):
             self._last_action_msg = ""
         else:
             req_rts = set(self._required_runtimes_map().keys())
-            missing_cnt = snap.missing_summary_count(self._workspace_tool_ids(), required_runtimes=req_rts)
+            oauth_clis = active_oauth_cli_runtimes(self.main_win.workspace_tools())
+            missing_cnt = snap.missing_summary_count(
+                self._workspace_tool_ids(), required_runtimes=req_rts, oauth_cli_runtimes=oauth_clis
+            )
             if missing_cnt == 0:
                 self.status_lbl.setText(tr(self.lang, "setup_all_ok"))
             else:
@@ -568,7 +572,11 @@ class SetupWizardDialog(QDialog):
             "git": tr(lang, "setup_rt_git_hint"),
             "flutter": tr(lang, "setup_rt_flutter_hint"),
             "android_sdk": tr(lang, "setup_rt_android_sdk_hint"),
+            "gh": tr(lang, "setup_rt_gh_hint"),
+            "az": tr(lang, "setup_rt_az_hint"),
+            "gcloud": tr(lang, "setup_rt_gcloud_hint"),
         }
+        active_oauth_clis = active_oauth_cli_runtimes(self.main_win.workspace_tools())
         shown_rts = [rt for rt in snap.runtimes if (rt.id in req_rt_map) or self._show_all_runtimes]
         if not shown_rts:
             none_rt_lbl = QLabel(tr(lang, "setup_rt_none_needed"))
@@ -589,8 +597,13 @@ class SetupWizardDialog(QDialog):
                 badge_kind = "ok"
                 sub = f"{rt.exe_path}  ·  {used_by_note}" if rt.exe_path else used_by_note
             else:
-                badge_txt = tr(lang, "setup_st_missing") if users_list else tr(lang, "setup_st_not_installed")
-                badge_kind = "warn" if users_list else "muted"
+                is_opt_oauth_cli = rt.id in ("gh", "az", "gcloud") and rt.id not in active_oauth_clis
+                if users_list and is_opt_oauth_cli:
+                    badge_txt = tr(lang, "setup_st_optional_oauth")
+                    badge_kind = "warn"
+                else:
+                    badge_txt = tr(lang, "setup_st_missing") if users_list else tr(lang, "setup_st_not_installed")
+                    badge_kind = "warn" if users_list else "muted"
                 sub = f"{used_by_note} — {rt_hints.get(rt.id, '')}" if users_list else rt_hints.get(rt.id, "")
                 if rt.id == "uv":
                     btns.append(

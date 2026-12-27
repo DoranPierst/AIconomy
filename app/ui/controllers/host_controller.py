@@ -13,6 +13,7 @@ from ...catalog import ToolSpec, profile_title
 from ...environment import (
     EnvironmentSnapshot,
     WINGET_IDS,
+    active_oauth_cli_runtimes,
     enable_unity_mcp_auto_start,
     find_unity_hub_exe,
     initialize_ai_client_config,
@@ -87,7 +88,10 @@ class HostController:
         ws = win.workspace_tools()
         ws_ids = {t.id for t in ws}
         req_rts = set(required_runtimes_for_tools(ws).keys())
-        return win._env_snapshot.missing_summary_count(ws_ids, required_runtimes=req_rts)
+        oauth_clis = active_oauth_cli_runtimes(ws)
+        return win._env_snapshot.missing_summary_count(
+            ws_ids, required_runtimes=req_rts, oauth_cli_runtimes=oauth_clis
+        )
 
     def update_setup_button_label(self) -> None:
         win = self._win

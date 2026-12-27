@@ -5318,6 +5318,54 @@ class AuditRegressionTests(unittest.TestCase):
             auth_u,
         )
 
+    def test_library_search_ranking_and_oauth_cli_runtimes(self) -> None:
+        from app.catalog import build_default_catalog
+        from app.environment import (
+            BlenderReadiness,
+            EnvironmentSnapshot,
+            RuntimeReadiness,
+            UnityReadiness,
+            WINGET_IDS,
+            active_oauth_cli_runtimes,
+            required_runtimes_for_tools,
+        )
+        from app.ui.tabs.plugins_tab import _plugin_search_rank
+
+        by_id = {t.id: t for t in build_default_catalog()}
+        gh_mcp = by_id["github_mcp"]
+        gh_act = by_id["gh_actions_mcp"]
+        cf_sk = by_id["cloudflare_skills"]
+        ear_sk = by_id["earshot_skills"]
+
+        # Searching "github" must rank GitHub tools at tier 0 and ignore unrelated https://github.com/ clone URLs
+        self.assertEqual(_plugin_search_rank(gh_mcp, "github", "tr"), 0)
+        self.assertEqual(_plugin_search_rank(gh_act, "github", "tr"), 0)
+        self.assertIsNone(_plugin_search_rank(cf_sk, "github", "tr"))
+        self.assertIsNone(_plugin_search_rank(ear_sk, "github", "tr"))
+
+        # GitHub MCP always surfaces 'gh' in Setup Wizard runtimes, but only counts as missing when OAuth mode is active
+        self.assertEqual(WINGET_IDS.get("gh"), "GitHub.cli")
+        req_gh = required_runtimes_for_tools([gh_mcp])
+        self.assertIn("gh", req_gh)
+        gh_mcp.auth_mode = "key"
+        self.assertEqual(active_oauth_cli_runtimes([gh_mcp]), set())
+        gh_mcp.auth_mode = "oauth"
+        self.assertEqual(active_oauth_cli_runtimes([gh_mcp]), {"gh"})
+
+        snap = EnvironmentSnapshot(
+            clients=(),
+            runtimes=(
+                RuntimeReadiness("node", "Node.js", True, "node.exe", "v20", "", ""),
+                RuntimeReadiness("gh", "GitHub CLI (gh)", False, "", "", "", "GitHub.cli"),
+            ),
+            unity=UnityReadiness(False, "", False, "", False, "", False, False, False, False),
+            blender=BlenderReadiness(False, "", "", False, (), False),
+            winget_available=True,
+        )
+        cnt_key = snap.missing_summary_count({"github_mcp"}, required_runtimes={"node", "gh"}, oauth_cli_runtimes=set())
+        cnt_oauth = snap.missing_summary_count({"github_mcp"}, required_runtimes={"node", "gh"}, oauth_cli_runtimes={"gh"})
+        self.assertEqual(cnt_oauth, cnt_key + 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
