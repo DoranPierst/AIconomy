@@ -54,6 +54,13 @@ OFFICIAL_URLS: dict[str, str] = {
     "gh": "https://cli.github.com/",
     "az": "https://learn.microsoft.com/en-us/cli/azure/install-azure-cli",
     "gcloud": "https://cloud.google.com/sdk/docs/install",
+    "godot": "https://godotengine.org/download/windows/",
+    "blockbench": "https://www.blockbench.net/downloads",
+    "unreal": "https://www.unrealengine.com/en-US/download",
+    "docker": "https://www.docker.com/products/docker-desktop/",
+    "obsidian": "https://obsidian.md/download",
+    "ffmpeg": "https://ffmpeg.org/download.html",
+    "figma": "https://www.figma.com/downloads/",
 }
 
 WINGET_IDS: dict[str, str] = {
@@ -65,6 +72,13 @@ WINGET_IDS: dict[str, str] = {
     "gh": "GitHub.cli",
     "az": "Microsoft.AzureCLI",
     "gcloud": "Google.CloudSDK",
+    "godot": "GodotEngine.GodotEngine",
+    "blockbench": "JannisX11.Blockbench",
+    "unreal": "EpicGames.EpicGamesLauncher",
+    "docker": "Docker.DockerDesktop",
+    "obsidian": "Obsidian.Obsidian",
+    "ffmpeg": "Gyan.FFmpeg",
+    "figma": "Figma.Figma",
     "AGY": "Google.Antigravity",
     "CDX": "OpenAI.Codex",
     "CLD": "Anthropic.ClaudeCode",
@@ -129,12 +143,25 @@ class BlenderReadiness:
 
 
 @dataclasses.dataclass(frozen=True)
+class CompanionAppReadiness:
+    id: str
+    name: str
+    tool_ids: tuple[str, ...]
+    installed: bool
+    exe_path: str
+    download_url: str
+    winget_id: str = ""
+    show_in_all_engines: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class EnvironmentSnapshot:
     clients: tuple[ClientReadiness, ...]
     runtimes: tuple[RuntimeReadiness, ...]
     unity: UnityReadiness
     blender: BlenderReadiness
     winget_available: bool
+    companion_apps: tuple[CompanionAppReadiness, ...] = ()
 
     @property
     def installed_client_codes(self) -> set[str]:
@@ -191,6 +218,10 @@ class EnvironmentSnapshot:
                 cnt += 1
             elif enabled_tool_ids is not None and not self.blender.installed:
                 cnt += 1
+        if enabled_tool_ids is not None:
+            for comp in self.companion_apps:
+                if (set(comp.tool_ids) & enabled_tool_ids) and not comp.installed:
+                    cnt += 1
         return cnt
 
     def count_auto_fixable(
@@ -1821,6 +1852,118 @@ def inspect_blender_readiness(*, appdata_dir: pathlib.Path | None = None) -> Ble
 # ---------------------------------------------------------------------------
 
 
+def detect_companion_app_exe(app_id: str, home_dir: pathlib.Path | None = None) -> str:
+    """Detect whether a desktop engine/app companion (Godot, Blockbench, Unreal, Docker, Obsidian, FFmpeg, Figma) is installed."""
+    home = home_dir or pathlib.Path.home()
+    local_app = (
+        home / "AppData" / "Local"
+        if home_dir is not None
+        else pathlib.Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    )
+    prog_files = pathlib.Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    prog_x86 = pathlib.Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+
+    if app_id == "godot":
+        for cmd in ("godot", "godot4", "Godot"):
+            found = resolve_executable_no_cwd(cmd)
+            if found and os.path.isfile(found):
+                return found
+        for base in (local_app / "Microsoft" / "WinGet" / "Packages", prog_files / "Godot", home / "Godot", pathlib.Path(r"C:\Godot")):
+            if base.is_dir():
+                for cand in base.rglob("Godot*.exe"):
+                    if cand.is_file() and "console" not in cand.name.lower():
+                        return str(cand)
+        return ""
+
+    if app_id == "blockbench":
+        found = resolve_executable_no_cwd("blockbench")
+        if found and os.path.isfile(found):
+            return found
+        for cand in (
+            local_app / "Programs" / "Blockbench" / "Blockbench.exe",
+            prog_files / "Blockbench" / "Blockbench.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+        return ""
+
+    if app_id == "unreal":
+        for epic_root in (prog_files / "Epic Games", pathlib.Path(r"D:\Epic Games"), pathlib.Path(r"E:\Epic Games")):
+            if epic_root.is_dir():
+                for ue_dir in sorted(epic_root.glob("UE_*"), reverse=True):
+                    ed = ue_dir / "Engine" / "Binaries" / "Win64" / "UnrealEditor.exe"
+                    if ed.is_file():
+                        return str(ed)
+        for cand in (
+            prog_x86 / "Epic Games" / "Launcher" / "Portal" / "Binaries" / "Win64" / "EpicGamesLauncher.exe",
+            prog_files / "Epic Games" / "Launcher" / "Portal" / "Binaries" / "Win64" / "EpicGamesLauncher.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+        return ""
+
+    if app_id == "docker":
+        found = resolve_executable_no_cwd("docker")
+        if found and os.path.isfile(found):
+            return found
+        cand = prog_files / "Docker" / "Docker" / "Docker Desktop.exe"
+        return str(cand) if cand.is_file() else ""
+
+    if app_id == "obsidian":
+        for cand in (
+            local_app / "Programs" / "obsidian" / "Obsidian.exe",
+            local_app / "Obsidian" / "Obsidian.exe",
+            prog_files / "Obsidian" / "Obsidian.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+        return ""
+
+    if app_id == "ffmpeg":
+        found = resolve_executable_no_cwd("ffmpeg")
+        return found if (found and os.path.isfile(found)) else ""
+
+    if app_id == "figma":
+        for cand in (
+            local_app / "Figma" / "Figma.exe",
+            prog_files / "Figma" / "Figma.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+        return ""
+
+    return ""
+
+
+def inspect_companion_apps(home_dir: pathlib.Path | None = None) -> tuple[CompanionAppReadiness, ...]:
+    """Inspect local availability of plugin-specific desktop engines and companion applications."""
+    specs: tuple[tuple[str, str, tuple[str, ...], bool], ...] = (
+        ("godot", "Godot Engine", ("godot_mcp",), True),
+        ("blockbench", "Blockbench", ("blockbench_mcp",), True),
+        ("unreal", "Unreal Engine 5 / Epic Games Launcher", ("unreal_mcp",), True),
+        ("docker", "Docker Desktop", ("docker_mcp",), False),
+        ("obsidian", "Obsidian", ("obsidian_mcp",), False),
+        ("ffmpeg", "FFmpeg", ("ffmpeg_media_mcp",), False),
+        ("figma", "Figma", ("figma_context_mcp",), False),
+    )
+    out: list[CompanionAppReadiness] = []
+    for app_id, name, tool_ids, show_in_all in specs:
+        exe = detect_companion_app_exe(app_id, home_dir=home_dir)
+        out.append(
+            CompanionAppReadiness(
+                id=app_id,
+                name=name,
+                tool_ids=tool_ids,
+                installed=bool(exe),
+                exe_path=exe,
+                download_url=OFFICIAL_URLS[app_id],
+                winget_id=WINGET_IDS.get(app_id, ""),
+                show_in_all_engines=show_in_all,
+            )
+        )
+    return tuple(out)
+
+
 def inspect_full_environment(
     projects_map: dict[str, str] | None = None,
     *,
@@ -1831,12 +1974,14 @@ def inspect_full_environment(
     runtimes = inspect_runtimes(fetch_versions=fetch_versions)
     unity = inspect_unity_readiness(projects_map, home_dir=home_dir)
     blender = inspect_blender_readiness()
+    companions = inspect_companion_apps(home_dir=home_dir)
     return EnvironmentSnapshot(
         clients=clients,
         runtimes=runtimes,
         unity=unity,
         blender=blender,
         winget_available=is_winget_available(),
+        companion_apps=companions,
     )
 
 

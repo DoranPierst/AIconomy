@@ -1,5 +1,5 @@
 {
-  "version": "1.10.9",
+  "version": "1.11.0",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.10.9 release: fixes Plugins library search relevance (strips https://github.com/ URL noise and ranks title matches first), surfaces CLI OAuth prerequisites (GitHub CLI gh, Azure CLI az, Google Cloud CLI gcloud) in Setup Wizard with 1-click winget install, and adds an inline 1-click CLI install button inside Tool Settings."
+  "changelog": "v1.11.0 release: upgrades Export/Import Settings JSON to a full AI-editable true/false snapshot (listing ALL enabled and disabled Blender skills, per-pack subskills, available modes, and tool summaries with seamless re-import), and adds dynamic Setup Wizard detection & 1-click winget/download installers for Godot, Blockbench, Unreal, Docker, Obsidian, FFmpeg, and Figma."
 }

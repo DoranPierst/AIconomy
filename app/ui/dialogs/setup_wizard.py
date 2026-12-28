@@ -671,6 +671,12 @@ class SetupWizardDialog(QDialog):
         show_unity = need_unity or self._show_all_engines
         show_blender = need_blender or self._show_all_engines
         show_renderdoc = need_renderdoc or self._show_all_engines
+        ws_tool_names = {t.id: t.name for t in self.main_win.workspace_tools()}
+        shown_companions = [
+            comp
+            for comp in getattr(snap, "companion_apps", ())
+            if (set(comp.tool_ids) & ws_ids) or (self._show_all_engines and comp.show_in_all_engines)
+        ]
 
         d_card, d_lay = self._make_section_card(
             tr(lang, "setup_sec_dcc"),
@@ -682,7 +688,7 @@ class SetupWizardDialog(QDialog):
         cb_all.toggled.connect(self._on_toggle_show_all_engines)
         d_lay.addWidget(cb_all)
 
-        if not show_unity and not show_blender and not show_renderdoc and not need_trellis:
+        if not show_unity and not show_blender and not show_renderdoc and not need_trellis and not shown_companions:
             none_lbl = QLabel(tr(lang, "setup_sec_dcc_none_needed"))
             none_lbl.setWordWrap(True)
             none_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; padding: 4px 0px;")
@@ -925,6 +931,55 @@ class SetupWizardDialog(QDialog):
                     )
                 ]
                 self._add_status_row(d_lay, "TRELLIS (local GPU)", tr_sub, tr_badge, tr_kind, tr_btns)
+
+        for comp in shown_companions:
+            matched_names = [ws_tool_names[tid] for tid in comp.tool_ids if tid in ws_tool_names]
+            is_needed = bool(matched_names)
+            c_btns: list[tuple[str, str, Callable[[], None]]] = []
+            if comp.installed:
+                c_badge, c_kind = tr(lang, "setup_st_ready"), "ok"
+                used_txt = (
+                    tr(lang, "setup_rt_used_by", tools=", ".join(matched_names))
+                    if matched_names
+                    else tr(lang, "setup_rt_optional_unused")
+                )
+                c_sub = f"{comp.exe_path}  ·  {used_txt}" if comp.exe_path else used_txt
+            else:
+                c_badge = tr(lang, "setup_st_missing") if is_needed else tr(lang, "setup_st_not_installed")
+                c_kind = "warn" if is_needed else "muted"
+                c_sub = (
+                    tr(lang, "setup_companion_missing_hint", tools=", ".join(matched_names), app=comp.name)
+                    if is_needed
+                    else tr(lang, "setup_companion_optional_hint", app=comp.name)
+                )
+                if comp.winget_id and snap.winget_available:
+                    c_btns.append(
+                        (
+                            tr(lang, "setup_btn_auto_install"),
+                            "primaryBtn",
+                            lambda pid=comp.winget_id, nm=comp.name, u=comp.download_url: self._run_bg_action(
+                                f"wg_{pid}",
+                                tr(lang, "setup_installing", name=nm),
+                                lambda pid=pid, nm=nm, u=u: install_winget_package(
+                                    pid,
+                                    nm,
+                                    u,
+                                    lang=lang,
+                                    progress_cb=self._emit_progress,
+                                    cancel_event=self._cancel_event,
+                                ),
+                                cancellable=True,
+                            ),
+                        )
+                    )
+                c_btns.append(
+                    (
+                        tr(lang, "setup_btn_download"),
+                        "" if c_btns else ("primaryBtn" if is_needed else ""),
+                        lambda cid=comp.id: open_official_download(cid),
+                    )
+                )
+            self._add_status_row(d_lay, comp.name, c_sub, c_badge, c_kind, c_btns)
 
         self.body_lay.addWidget(d_card)
         self.body_lay.addStretch()

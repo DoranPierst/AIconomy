@@ -2,6 +2,17 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.0] - 2026-12-28
+
+Full AI-editable Settings JSON export/import (including all enabled AND disabled Blender skills & per-pack sub-skills) and dynamic Setup Wizard companion-app installers for Godot, Blockbench, Unreal, Docker, Obsidian, FFmpeg, and Figma.
+
+- **AI-Editable Full-Skills JSON Export & Import (`app/storage.py`, `app/ui/mixins/tray_updater_mixin.py`):**
+  - `export_to_file()` now writes `_ai_edit_guide`, a complete `blender_skills` `true`/`false` map covering all 94+ Blender skills (enabled + disabled + on-disk), per-pack `subskills` `true`/`false` maps for every installed skill pack (Superpowers, Anthropic, Flutter, Cloudflare, Vercel, Earshot, Clipwing, etc.), `available_modes`, `kind`, and `summary`.
+  - `StateStore.load_into()` seamlessly imports `blender_skills` and `tools.<id>.subskills` `true`/`false` maps (while remaining 100% backwards-compatible with legacy exports) and auto-promotes already-installed tools when an AI flips `enabled: true`.
+- **Dynamic Companion App Installers in Setup Wizard (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`, `app/i18n.py`):**
+  - Added local executable detection, official download URLs, and verified `winget` IDs for **Godot Engine** (`godot_mcp`), **Blockbench** (`blockbench_mcp`), **Unreal Engine 5 / Epic Games Launcher** (`unreal_mcp`), **Docker Desktop** (`docker_mcp`), **Obsidian** (`obsidian_mcp`), **FFmpeg** (`ffmpeg_media_mcp`), and **Figma** (`figma_context_mcp`).
+  - Setup Wizard Section 3 automatically surfaces the companion app whenever a matching MCP tool is in the workspace with an explicit explanation and 1-click **Install Automatically** (`winget` with live progress & Stop) + **Download Page** buttons.
+
 ## [1.10.9] - 2026-12-27
 
 Relevance-ranked Plugins library search, Setup Wizard visibility for OAuth CLI runtimes (`gh`, `az`, `gcloud`), and 1-click inline CLI installation inside Tool Settings.

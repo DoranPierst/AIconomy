@@ -236,7 +236,13 @@ class TrayUpdaterMixin:
 
     def export_to_file(self, target_path: pathlib.Path) -> None:
         self._save_state()
-        payload = self.store.serialize(self.tools, self.active_skills, self.meta, self.default_ids)
+        payload = self.store.serialize(
+            self.tools,
+            self.active_skills,
+            self.meta,
+            self.default_ids,
+            for_export=True,
+        )
         target_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _import_settings(self) -> None:

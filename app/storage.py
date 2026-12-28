@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from .catalog import (
+    BLENDER_SKILLS_94,
     CheckOption,
     DEFAULT_ACTIVE_BLENDER_SKILLS,
     ToolSpec,
@@ -965,7 +966,13 @@ class StateStore:
             # Existing users who already had a state file shouldn't see the first-run welcome banner
             meta["first_run_dismissed"] = True
 
-            if isinstance(raw.get("active_blender_skills"), list):
+            if isinstance(raw.get("blender_skills"), dict):
+                active_skills = {
+                    str(k).strip()
+                    for k, v in raw["blender_skills"].items()
+                    if str(k).strip() and bool(v)
+                }
+            elif isinstance(raw.get("active_blender_skills"), list):
                 active_skills = set(raw["active_blender_skills"])
             saved_meta = raw.get("meta", {})
             saved_projs = saved_meta.get("projects", {})
@@ -1021,6 +1028,8 @@ class StateStore:
                     if tdata.get("auth_mode") in ("key", "oauth"):
                         t.auth_mode = str(tdata["auth_mode"])
                     t.enabled = bool(tdata.get("enabled", t.enabled))
+                    if t.enabled and t.installed and not t.in_workspace:
+                        t.in_workspace = True
                     if not t.in_workspace:
                         t.enabled = False
                     if isinstance(tdata.get("clients"), dict):
@@ -1060,8 +1069,17 @@ class StateStore:
                         for opt in t.options:
                             if opt.key in opt_map:
                                 opt.enabled = bool(opt_map[opt.key])
+                    raw_sub_map = tdata.get("subskills")
                     raw_dis_sub = tdata.get("disabled_subskills")
-                    if isinstance(raw_dis_sub, list):
+                    if isinstance(raw_sub_map, dict):
+                        t.disabled_subskills = sorted(
+                            {
+                                str(k).strip()
+                                for k, v in raw_sub_map.items()
+                                if str(k).strip() and not bool(v)
+                            }
+                        )
+                    elif isinstance(raw_dis_sub, list):
                         t.disabled_subskills = sorted({str(s).strip() for s in raw_dis_sub if str(s).strip()})
                     if t.kind == "skill_pack" and t.id != "blender_skills" and not t.mcp_server_key:
                         t.has_gear = True
@@ -1125,9 +1143,19 @@ class StateStore:
                                 else str(tdata.get("gear_kind", "standard") or "standard")
                             ),
                             disabled_subskills=(
-                                sorted({str(s).strip() for s in tdata.get("disabled_subskills", []) if str(s).strip()})
-                                if isinstance(tdata.get("disabled_subskills"), list)
-                                else []
+                                sorted(
+                                    {
+                                        str(k).strip()
+                                        for k, v in tdata["subskills"].items()
+                                        if str(k).strip() and not bool(v)
+                                    }
+                                )
+                                if isinstance(tdata.get("subskills"), dict)
+                                else (
+                                    sorted({str(s).strip() for s in tdata.get("disabled_subskills", []) if str(s).strip()})
+                                    if isinstance(tdata.get("disabled_subskills"), list)
+                                    else []
+                                )
                             ),
                             param_label=str(tdata.get("param_label", "")),
                             param_value=str(tdata.get("param_value", "")),
@@ -1170,13 +1198,27 @@ class StateStore:
             return active_skills, meta
 
     def serialize(
-        self, tools: list[ToolSpec], active_skills: set[str], meta: dict[str, Any], default_ids: set[str]
+        self,
+        tools: list[ToolSpec],
+        active_skills: set[str],
+        meta: dict[str, Any],
+        default_ids: set[str],
+        *,
+        for_export: bool = False,
+        home_dir: pathlib.Path | None = None,
     ) -> dict[str, Any]:
         with self._store_lock:
             normalize_custom_presets(meta)
             self.flush_pending_vault_migrations(meta, self.vault)
             by_id_all = {t.id: t for t in tools}
             self._scrub_custom_presets_in_meta(meta, by_id_all, self.vault)
+            eff_home = home_dir or pathlib.Path.home()
+            discover_pack_fn = None
+            if for_export:
+                from .mcp_config import discover_custom_skill_pack_items
+
+                discover_pack_fn = discover_custom_skill_pack_items
+
             tools_dict: dict[str, Any] = {}
             for t in tools:
                 self._migrate_tool_secret_in_ram(t, self.vault, meta=meta)
@@ -1195,8 +1237,36 @@ class StateStore:
                     "param_value": safe_pv,
                     "options": {o.key: o.enabled for o in t.options},
                 }
-                if getattr(t, "disabled_subskills", None):
-                    entry["disabled_subskills"] = sorted({str(s).strip() for s in t.disabled_subskills if str(s).strip()})
+                dis_sub_set = {
+                    str(s).strip()
+                    for s in (getattr(t, "disabled_subskills", None) or [])
+                    if str(s).strip()
+                }
+                emitted_subskills_map = False
+                if for_export:
+                    entry["kind"] = normalize_tool_kind(t.kind)
+                    if t.summary:
+                        entry["summary"] = t.summary
+                    if t.modes:
+                        entry["available_modes"] = list(t.modes)
+                    if t.id == "blender_skills":
+                        entry["skills_ref"] = "Edit top-level 'blender_skills' (true/false map for all Blender skills)."
+                    elif (
+                        discover_pack_fn is not None
+                        and t.kind == "skill_pack"
+                        and not t.mcp_server_key
+                    ):
+                        pack_items = discover_pack_fn(t.id, agents_root=eff_home / ".agents")
+                        all_sub_ids = sorted(
+                            {str(it.get("id") or "").strip() for it in pack_items if str(it.get("id") or "").strip()}
+                            | dis_sub_set
+                        )
+                        if all_sub_ids:
+                            entry["subskills"] = {sid: (sid not in dis_sub_set) for sid in all_sub_ids}
+                            emitted_subskills_map = True
+
+                if dis_sub_set and not emitted_subskills_map:
+                    entry["disabled_subskills"] = sorted(dis_sub_set)
                 if t.vault_key_name.startswith("AICONOMY_PARAM_"):
                     entry["vault_key_name"] = t.vault_key_name
                 if t.id not in default_ids:
@@ -1237,6 +1307,35 @@ class StateStore:
                         }
                     )
                 tools_dict[t.id] = entry
+
+            if for_export:
+                all_blender_names: set[str] = set(BLENDER_SKILLS_94) | {
+                    str(s).strip() for s in active_skills if str(s).strip()
+                }
+                bs_root = eff_home / ".gemini" / "config" / "plugins" / "blender-skills"
+                for sub_nm in ("skills", "skills_disabled"):
+                    sd = bs_root / sub_nm
+                    if sd.is_dir():
+                        try:
+                            for child in sd.iterdir():
+                                if child.is_dir() and child.name != "references" and (child / "SKILL.md").is_file():
+                                    all_blender_names.add(child.name)
+                        except OSError:
+                            pass
+                blender_map = {nm: (nm in active_skills) for nm in sorted(all_blender_names)}
+                return {
+                    "_ai_edit_guide": (
+                        "AI-editable AIconomy settings snapshot. Both enabled (true) and disabled (false) tools and skills are listed. "
+                        "Flip tools.<id>.enabled (and in_workspace: true if adding a library tool), tools.<id>.clients, tools.<id>.options, "
+                        "tools.<id>.mode_index (see available_modes), tools.<id>.subskills (true/false), and top-level blender_skills (true/false), "
+                        "then re-import this JSON in AIconomy to apply all changes."
+                    ),
+                    "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
+                    "blender_skills": blender_map,
+                    "meta": meta,
+                    "tools": tools_dict,
+                }
+
             return {
                 "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
                 "active_blender_skills": sorted(active_skills),

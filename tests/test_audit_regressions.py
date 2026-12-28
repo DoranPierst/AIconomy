@@ -5366,6 +5366,124 @@ class AuditRegressionTests(unittest.TestCase):
         cnt_oauth = snap.missing_summary_count({"github_mcp"}, required_runtimes={"node", "gh"}, oauth_cli_runtimes={"gh"})
         self.assertEqual(cnt_oauth, cnt_key + 1)
 
+    def test_ai_editable_full_skills_json_export_and_import_roundtrip(self) -> None:
+        from app.catalog import BLENDER_SKILLS_94, build_default_catalog
+        from app.storage import StateStore, WindowsDpapiVault
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            home = root / "home"
+            # Seed a custom skill pack (superpowers) with 3 skills on disk
+            sp_root = home / ".agents" / "skills_disabled" / "superpowers" / "skills"
+            for sk in ("brainstorming", "systematic-debugging", "writing-plans"):
+                d = sp_root / sk
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SKILL.md").write_text(f"---\nname: {sk}\ndescription: {sk}\n---\n# {sk}\n", encoding="utf-8")
+            # Seed an extra 95th Blender skill on disk under skills_disabled
+            extra_bs = home / ".gemini" / "config" / "plugins" / "blender-skills" / "skills_disabled" / "extra-custom-skill"
+            extra_bs.mkdir(parents=True, exist_ok=True)
+            (extra_bs / "SKILL.md").write_text("---\nname: extra-custom-skill\n---\n", encoding="utf-8")
+
+            vault = WindowsDpapiVault(root / "v.json")
+            store = StateStore(root / "state.json", vault=vault)
+            tools = build_default_catalog()
+            default_ids = {t.id for t in tools}
+            by_id = {t.id: t for t in tools}
+            by_id["superpowers"].in_workspace = True
+            by_id["superpowers"].installed = True
+            by_id["superpowers"].enabled = True
+            by_id["superpowers"].disabled_subskills = ["writing-plans"]
+            by_id["context7"].in_workspace = False
+            by_id["context7"].installed = True
+            by_id["context7"].enabled = False
+
+            active_bs = {"blender-director", "hard-surface"}
+            exported = store.serialize(
+                tools, active_bs, {"theme": "dark"}, default_ids, for_export=True, home_dir=home
+            )
+
+            # 1. Export must include AI edit guide, ALL Blender skills (active + disabled + on-disk), modes, and subskills
+            self.assertIn("_ai_edit_guide", exported)
+            self.assertNotIn("active_blender_skills", exported)
+            bs_map = exported["blender_skills"]
+            self.assertGreaterEqual(len(bs_map), len(BLENDER_SKILLS_94) + 1)
+            self.assertTrue(bs_map["blender-director"])
+            self.assertTrue(bs_map["hard-surface"])
+            self.assertFalse(bs_map["animation"])
+            self.assertFalse(bs_map["extra-custom-skill"])
+
+            sp_exp = exported["tools"]["superpowers"]
+            self.assertEqual(
+                sp_exp["subskills"],
+                {"brainstorming": True, "systematic-debugging": True, "writing-plans": False},
+            )
+            self.assertNotIn("disabled_subskills", sp_exp)
+            self.assertIn("available_modes", exported["tools"]["caveman"])
+            self.assertIn("summary", exported["tools"]["context7"])
+
+            # 2. Simulate an AI editing the exported JSON (flip Blender skills, flip subskills, enable installed tool)
+            exported["blender_skills"]["blender-director"] = False
+            exported["blender_skills"]["animation"] = True
+            exported["blender_skills"]["extra-custom-skill"] = True
+            exported["tools"]["superpowers"]["subskills"]["writing-plans"] = True
+            exported["tools"]["superpowers"]["subskills"]["brainstorming"] = False
+            exported["tools"]["context7"]["enabled"] = True  # installed=True, in_workspace=False -> auto-promotes
+
+            store.state_file.write_text(json.dumps(exported, ensure_ascii=False, indent=2), encoding="utf-8")
+            fresh_tools = build_default_catalog()
+            loaded_bs, _meta = store.load_into(fresh_tools, vault=vault, home_dir=home)
+            fresh_by_id = {t.id: t for t in fresh_tools}
+
+            self.assertEqual(loaded_bs, {"hard-surface", "animation", "extra-custom-skill"})
+            self.assertEqual(fresh_by_id["superpowers"].disabled_subskills, ["brainstorming"])
+            self.assertTrue(fresh_by_id["context7"].in_workspace)
+            self.assertTrue(fresh_by_id["context7"].enabled)
+
+    def test_companion_apps_setup_wizard_detection_and_missing_count(self) -> None:
+        from app.environment import (
+            BlenderReadiness,
+            CompanionAppReadiness,
+            EnvironmentSnapshot,
+            OFFICIAL_URLS,
+            UnityReadiness,
+            WINGET_IDS,
+            detect_companion_app_exe,
+            inspect_companion_apps,
+        )
+
+        for cid in ("godot", "blockbench", "unreal", "docker", "obsidian", "ffmpeg", "figma"):
+            self.assertTrue(OFFICIAL_URLS.get(cid, "").startswith("https://"), f"Missing URL: {cid}")
+            self.assertTrue(bool(WINGET_IDS.get(cid)), f"Missing winget ID: {cid}")
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            bb_exe = fake_home / "AppData" / "Local" / "Programs" / "Blockbench" / "Blockbench.exe"
+            bb_exe.parent.mkdir(parents=True, exist_ok=True)
+            bb_exe.write_bytes(b"MZ")
+            with mock.patch("app.environment.resolve_executable_no_cwd", return_value=""):
+                self.assertEqual(detect_companion_app_exe("blockbench", home_dir=fake_home), str(bb_exe))
+                comps = inspect_companion_apps(home_dir=fake_home)
+                by_cid = {c.id: c for c in comps}
+                self.assertTrue(by_cid["blockbench"].installed)
+                self.assertIn("godot_mcp", by_cid["godot"].tool_ids)
+
+        snap = EnvironmentSnapshot(
+            clients=(),
+            runtimes=(),
+            unity=UnityReadiness(False, "", False, "", False, "", False, False, False, False),
+            blender=BlenderReadiness(False, "", "", False, (), False),
+            winget_available=True,
+            companion_apps=(
+                CompanionAppReadiness("godot", "Godot Engine", ("godot_mcp",), False, "", OFFICIAL_URLS["godot"], WINGET_IDS["godot"], True),
+                CompanionAppReadiness("blockbench", "Blockbench", ("blockbench_mcp",), True, "C:/Blockbench.exe", OFFICIAL_URLS["blockbench"], WINGET_IDS["blockbench"], True),
+            ),
+        )
+        base_cnt = snap.missing_summary_count(set(), required_runtimes=set())
+        godot_cnt = snap.missing_summary_count({"godot_mcp"}, required_runtimes=set())
+        bb_cnt = snap.missing_summary_count({"blockbench_mcp"}, required_runtimes=set())
+        self.assertEqual(godot_cnt, base_cnt + 1)
+        self.assertEqual(bb_cnt, base_cnt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
