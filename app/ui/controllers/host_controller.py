@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QPushButton
 from ...catalog import ToolSpec, profile_title
 from ...environment import (
     EnvironmentSnapshot,
+    OFFICIAL_URLS,
     WINGET_IDS,
     active_oauth_cli_runtimes,
     enable_unity_mcp_auto_start,
@@ -578,6 +579,20 @@ class HostController:
             return
         if action == "download_renderdoc":
             open_official_download("renderdoc")
+            return
+        if action == "install_companion":
+            cid = str(dep_info.get("companion_id") or "")
+            cname = str(dep_info.get("companion_name") or cid or "App")
+            wg_id = WINGET_IDS.get(cid, "")
+            dl_url = OFFICIAL_URLS.get(cid, "")
+            if wg_id:
+                self.run_inline_setup_action(
+                    f"install_companion_{cid}",
+                    tr(win.lang, "setup_installing", name=cname),
+                    lambda p=wg_id, n=cname, u=dl_url: install_winget_package(p, n, u, lang=lang_snap),
+                )
+            elif cid:
+                open_official_download(cid)
             return
         if action == "install_unity_upm":
             p_path = str(dep_info.get("project_path") or "")

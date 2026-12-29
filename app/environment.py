@@ -152,6 +152,7 @@ class CompanionAppReadiness:
     download_url: str
     winget_id: str = ""
     show_in_all_engines: bool = False
+    required_for_tool: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -220,7 +221,7 @@ class EnvironmentSnapshot:
                 cnt += 1
         if enabled_tool_ids is not None:
             for comp in self.companion_apps:
-                if (set(comp.tool_ids) & enabled_tool_ids) and not comp.installed:
+                if comp.required_for_tool and (set(comp.tool_ids) & enabled_tool_ids) and not comp.installed:
                     cnt += 1
         return cnt
 
@@ -1937,17 +1938,17 @@ def detect_companion_app_exe(app_id: str, home_dir: pathlib.Path | None = None) 
 
 def inspect_companion_apps(home_dir: pathlib.Path | None = None) -> tuple[CompanionAppReadiness, ...]:
     """Inspect local availability of plugin-specific desktop engines and companion applications."""
-    specs: tuple[tuple[str, str, tuple[str, ...], bool], ...] = (
-        ("godot", "Godot Engine", ("godot_mcp",), True),
-        ("blockbench", "Blockbench", ("blockbench_mcp",), True),
-        ("unreal", "Unreal Engine 5 / Epic Games Launcher", ("unreal_mcp",), True),
-        ("docker", "Docker Desktop", ("docker_mcp",), False),
-        ("obsidian", "Obsidian", ("obsidian_mcp",), False),
-        ("ffmpeg", "FFmpeg", ("ffmpeg_media_mcp",), False),
-        ("figma", "Figma", ("figma_context_mcp",), False),
+    specs: tuple[tuple[str, str, tuple[str, ...], bool, bool], ...] = (
+        ("godot", "Godot Engine", ("godot_mcp",), True, True),
+        ("blockbench", "Blockbench", ("blockbench_mcp",), True, True),
+        ("unreal", "Unreal Engine 5 / Epic Games Launcher", ("unreal_mcp",), True, True),
+        ("docker", "Docker Desktop", ("docker_mcp",), False, True),
+        ("obsidian", "Obsidian", ("obsidian_mcp",), False, True),
+        ("ffmpeg", "FFmpeg", ("ffmpeg_media_mcp",), False, True),
+        ("figma", "Figma", ("figma_context_mcp",), False, False),
     )
     out: list[CompanionAppReadiness] = []
-    for app_id, name, tool_ids, show_in_all in specs:
+    for app_id, name, tool_ids, show_in_all, req_for_tool in specs:
         exe = detect_companion_app_exe(app_id, home_dir=home_dir)
         out.append(
             CompanionAppReadiness(
@@ -1959,6 +1960,7 @@ def inspect_companion_apps(home_dir: pathlib.Path | None = None) -> tuple[Compan
                 download_url=OFFICIAL_URLS[app_id],
                 winget_id=WINGET_IDS.get(app_id, ""),
                 show_in_all_engines=show_in_all,
+                required_for_tool=req_for_tool,
             )
         )
     return tuple(out)

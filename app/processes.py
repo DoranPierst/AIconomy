@@ -354,6 +354,13 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                 "mcp-for-blender.exe",
                 "trellis-server.exe",
                 "qrenderdoc.exe",
+                "blockbench.exe",
+                "unrealeditor.exe",
+                "ue4editor.exe",
+                "docker desktop.exe",
+                "dockerd.exe",
+                "com.docker.backend.exe",
+                "obsidian.exe",
             ):
                 continue
             exe = proc.exe() or ""
@@ -414,6 +421,38 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                     f"RenderDoc açık: {exe} (PID {pid})"
                     if is_tr
                     else f"RenderDoc open: {exe} (PID {pid})"
+                )
+
+            elif nm == "blockbench.exe":
+                live["blockbench_open"] = "1"
+                live["blockbench"] = (
+                    f"Blockbench açık: {exe} (PID {pid})"
+                    if is_tr
+                    else f"Blockbench open: {exe} (PID {pid})"
+                )
+
+            elif nm in ("unrealeditor.exe", "ue4editor.exe"):
+                live["unreal_open"] = "1"
+                live["unreal"] = (
+                    f"Unreal Editor açık: {exe} (PID {pid})"
+                    if is_tr
+                    else f"Unreal Editor open: {exe} (PID {pid})"
+                )
+
+            elif nm in ("docker desktop.exe", "dockerd.exe", "com.docker.backend.exe"):
+                live["docker_open"] = "1"
+                live["docker"] = (
+                    f"Docker çalışıyor: {exe or nm} (PID {pid})"
+                    if is_tr
+                    else f"Docker running: {exe or nm} (PID {pid})"
+                )
+
+            elif nm == "obsidian.exe":
+                live["obsidian_open"] = "1"
+                live["obsidian"] = (
+                    f"Obsidian açık: {exe} (PID {pid})"
+                    if is_tr
+                    else f"Obsidian open: {exe} (PID {pid})"
                 )
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             continue
@@ -1675,5 +1714,32 @@ def probe_tool_health(
         pkg_ok, pkg_err = inspect_stdio_package_integrity(tool, lang=lang)
         if not pkg_ok:
             return False, "warn", tr(lang, "st_corrupt_pkg"), -1, pkg_err, loc_detail
+
+    _companion_host_rules: dict[str, tuple[str, str, bool]] = {
+        "blockbench_mcp": ("blockbench", "Blockbench", True),
+        "unreal_mcp": ("unreal", "Unreal Editor", True),
+        "docker_mcp": ("docker", "Docker Desktop", True),
+        "obsidian_mcp": ("obsidian", "Obsidian", True),
+        "godot_mcp": ("godot", "Godot", False),
+        "ffmpeg_media_mcp": ("ffmpeg", "FFmpeg", False),
+    }
+    if tool.id in _companion_host_rules:
+        from .environment import detect_companion_app_exe
+
+        comp_id, comp_label, needs_running = _companion_host_rules[tool.id]
+        if not detect_companion_app_exe(comp_id):
+            miss_app = (
+                f"Bilgisayarda {comp_label} kurulu değil. Kurulum merkezinden tek tıkla kurabilirsiniz."
+                if lang == "tr"
+                else f"{comp_label} is not installed on this PC. Open Setup to install it."
+            )
+            return False, "warn", tr(lang, "st_app_not_installed", app=comp_label), -1, miss_app, loc_detail
+        if needs_running and live_map.get(f"{comp_id}_open") != "1":
+            closed_app = (
+                f"{tool.name} çalışabilmek için {comp_label} açık olmalıdır."
+                if lang == "tr"
+                else f"{comp_label} must be running for {tool.name} to connect."
+            )
+            return False, "idle", tr(lang, "st_app_closed", app=comp_label), -1, closed_app, loc_detail
 
     return True, "ok", tr(lang, "st_ready"), 2, tool.mcp_command or tool.install_cmd or "stdio", loc_detail

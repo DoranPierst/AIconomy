@@ -576,6 +576,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "st_unity_closed": "Unity closed (:{port})",
         "st_missing_cmd": "Missing runtime ({cmd})",
         "st_app_not_installed": "{app} not installed",
+        "st_app_closed": "{app} closed",
         "st_addon_missing": "Addon not installed",
         # Setup & Readiness Center
         "btn_setup": "Setup",
@@ -1462,6 +1463,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "st_unity_closed": "Unity kapalı (:{port})",
         "st_missing_cmd": "{cmd} eksik",
         "st_app_not_installed": "{app} kurulu değil",
+        "st_app_closed": "{app} kapalı",
         "st_addon_missing": "Eklenti kurulu değil",
         # Setup & Readiness Center
         "btn_setup": "Kurulum",

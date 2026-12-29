@@ -95,6 +95,7 @@ def get_missing_host_dependencies(
 ) -> list[dict[str, Any]]:
     """Return enabled tools whose host app, bridge addon/UPM package, auto-start, or runtime is missing/closed."""
     from .environment import (
+        detect_companion_app_exe,
         discover_unity_hub_projects,
         find_unity_hub_exe,
         find_unity_mcp_server_exe,
@@ -467,6 +468,54 @@ def get_missing_host_dependencies(
                 }
             )
 
+    # Companion desktop apps & CLI engines (live-open check for Blockbench/Unreal/Docker/Obsidian; install check for Godot/FFmpeg)
+    _comp_deps: tuple[tuple[str, str, str, bool], ...] = (
+        ("blockbench_mcp", "blockbench", "Blockbench", True),
+        ("unreal_mcp", "unreal", "Unreal Editor", True),
+        ("docker_mcp", "docker", "Docker Desktop", True),
+        ("obsidian_mcp", "obsidian", "Obsidian", True),
+        ("godot_mcp", "godot", "Godot Engine", False),
+        ("ffmpeg_media_mcp", "ffmpeg", "FFmpeg", False),
+    )
+    for tid, cid, app_lbl, needs_running in _comp_deps:
+        ct = by_id.get(tid)
+        if not (ct and ct.enabled):
+            continue
+        if not detect_companion_app_exe(cid):
+            missing.append(
+                {
+                    "action": "install_companion",
+                    "companion_id": cid,
+                    "companion_name": app_lbl,
+                    "host": cid,
+                    "title": f"{app_lbl} kurulu değil" if is_tr else f"{app_lbl} not installed",
+                    "detail": (
+                        f"{ct.name} açık ancak bilgisayarda {app_lbl} bulunamadı. Tek tıkla kurulabilir."
+                        if is_tr
+                        else f"{ct.name} is enabled, but {app_lbl} is not installed on this PC."
+                    ),
+                    "btn_label": f"{app_lbl} Kur" if is_tr else f"Install {app_lbl}",
+                    "headless": False,
+                    "scope": ct.project_scope,
+                }
+            )
+        elif needs_running and live_map.get(f"{cid}_open") != "1":
+            missing.append(
+                {
+                    "action": "launch",
+                    "host": cid,
+                    "title": f"{app_lbl} kapalı" if is_tr else f"{app_lbl} closed",
+                    "detail": (
+                        f"{ct.name} açık; bağlanabilmek için {app_lbl} uygulamasını başlatın."
+                        if is_tr
+                        else f"{ct.name} is enabled; launch {app_lbl} so the MCP bridge can connect."
+                    ),
+                    "btn_label": f"{app_lbl} Başlat" if is_tr else f"Launch {app_lbl}",
+                    "headless": False,
+                    "scope": ct.project_scope,
+                }
+            )
+
     return missing
 
 
@@ -618,6 +667,31 @@ def launch_host_app_for_tool(
             f"TRELLIS GPU sunucusu arka planda başlatıldı (:{eff_port}, res {eff_res})."
             if is_tr
             else f"Started TRELLIS GPU server in the background (:{eff_port}, res {eff_res})."
+        )
+
+    if host_kind in ("blockbench", "unreal", "docker", "obsidian"):
+        from .environment import detect_companion_app_exe
+
+        app_names = {
+            "blockbench": "Blockbench",
+            "unreal": "Unreal Engine",
+            "docker": "Docker Desktop",
+            "obsidian": "Obsidian",
+        }
+        disp = app_names[host_kind]
+        exe_str = ""
+        if host_kind == "docker":
+            dd_cand = pathlib.Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Docker" / "Docker" / "Docker Desktop.exe"
+            if dd_cand.is_file():
+                exe_str = str(dd_cand)
+        if not exe_str:
+            exe_str = detect_companion_app_exe(host_kind)
+        if not exe_str or not pathlib.Path(exe_str).is_file():
+            return False, (f"{disp} kurulumu bulunamadı." if is_tr else f"{disp} executable was not found.")
+        with without_pyinstaller_dll_dir():
+            subprocess.Popen([exe_str], startupinfo=si_minimized, env=clean_desktop_launch_env(), close_fds=True)
+        return True, (
+            f"{disp} başlatıldı." if is_tr else f"Launched {disp}."
         )
 
     return False, (f"Bilinmeyen hedef program: {host_kind}" if is_tr else f"Unknown host application: {host_kind}")

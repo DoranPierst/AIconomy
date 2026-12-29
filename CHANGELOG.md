@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.1] - 2026-12-29
+
+Live host-app health detection, status badges, and 1-click Launch/Install banners across all companion desktop engines & apps (`Blockbench`, `Unreal Editor`, `Docker Desktop`, `Obsidian`, `Godot`, `FFmpeg`).
+
+- **Live Running-Process Detection & Launchers (`app/processes.py`, `app/host_apps.py`, `app/ui/controllers/host_controller.py`, `app/i18n.py`):**
+  - Added live process tracking for `Blockbench`, `Unreal Editor`, `Docker Desktop / dockerd`, and `Obsidian` so their MCP tools show accurate `closed` / `not installed` states and surface 1-click **Launch** or **Install** banners just like Blender and Unity.
+  - Added missing-installation health warnings and 1-click **Install** banners for `Godot Engine` (`godot_mcp`) and `FFmpeg` (`ffmpeg_media_mcp`) without falsely requiring a pre-opened GUI window (since Godot MCP launches Godot directly).
+- **Optional Figma Desktop Check (`app/environment.py`, `app/ui/dialogs/setup_wizard.py`):**
+  - Marked `Figma` as optional (`required_for_tool=False`) since `figma_context_mcp` uses the cloud Figma REST API and does not require Figma Desktop installed.
+
 ## [1.11.0] - 2026-12-28
 
 Full AI-editable Settings JSON export/import (including all enabled AND disabled Blender skills & per-pack sub-skills) and dynamic Setup Wizard companion-app installers for Godot, Blockbench, Unreal, Docker, Obsidian, FFmpeg, and Figma.

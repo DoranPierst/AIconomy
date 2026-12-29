@@ -5484,6 +5484,63 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(godot_cnt, base_cnt + 1)
         self.assertEqual(bb_cnt, base_cnt)
 
+    def test_companion_live_host_health_and_banners_across_engines(self) -> None:
+        from app.catalog import build_default_catalog
+        from app.host_apps import get_missing_host_dependencies
+        from app.processes import probe_tool_health
+
+        by_id = {t.id: t for t in build_default_catalog()}
+        bb = by_id["blockbench_mcp"]
+        gd = by_id["godot_mcp"]
+        dk = by_id["docker_mcp"]
+        for t in (bb, gd, dk):
+            t.in_workspace = True
+            t.installed = True
+            t.enabled = True
+
+        with (
+            mock.patch("app.processes.resolve_executable_no_cwd", return_value="C:/bin/tool.exe"),
+            mock.patch("app.host_apps.resolve_executable_no_cwd", return_value="C:/bin/tool.exe"),
+            mock.patch("app.diagnostics.inspect_stdio_package_integrity", return_value=(True, "")),
+        ):
+            # 1. None installed -> warn + install_companion banners
+            with mock.patch("app.environment.detect_companion_app_exe", return_value=""):
+                ok_bb, st_bb, lbl_bb, *_ = probe_tool_health(bb, 0, {}, {}, lang="tr", runtime_active=True)
+                ok_gd, st_gd, lbl_gd, *_ = probe_tool_health(gd, 0, {}, {}, lang="tr", runtime_active=True)
+                self.assertFalse(ok_bb)
+                self.assertEqual(st_bb, "warn")
+                self.assertIn("Blockbench", lbl_bb)
+                self.assertFalse(ok_gd)
+                self.assertEqual(st_gd, "warn")
+                self.assertIn("Godot", lbl_gd)
+                deps = get_missing_host_dependencies([bb, gd, dk], {}, {}, lang="tr")
+                dep_actions = {(d["host"], d["action"]) for d in deps}
+                self.assertIn(("blockbench", "install_companion"), dep_actions)
+                self.assertIn(("godot", "install_companion"), dep_actions)
+                self.assertIn(("docker", "install_companion"), dep_actions)
+
+            # 2. Installed but closed -> Blockbench & Docker show 'closed' + launch banner; Godot is OK (no false nag!)
+            with mock.patch("app.environment.detect_companion_app_exe", return_value="C:/Apps/app.exe"):
+                ok_bb2, st_bb2, lbl_bb2, *_ = probe_tool_health(bb, 0, {}, {}, lang="tr", runtime_active=True)
+                ok_gd2, st_gd2, _lbl_gd2, *_ = probe_tool_health(gd, 0, {}, {}, lang="tr", runtime_active=True)
+                self.assertFalse(ok_bb2)
+                self.assertEqual(st_bb2, "idle")
+                self.assertIn("kapalı", lbl_bb2)
+                self.assertTrue(ok_gd2)
+                self.assertEqual(st_gd2, "ok")
+                deps2 = get_missing_host_dependencies([bb, gd, dk], {}, {}, lang="tr")
+                dep_actions2 = {(d["host"], d["action"]) for d in deps2}
+                self.assertIn(("blockbench", "launch"), dep_actions2)
+                self.assertIn(("docker", "launch"), dep_actions2)
+                self.assertNotIn(("godot", "launch"), dep_actions2)
+
+                # 3. Blockbench & Docker running -> OK and zero missing banners
+                live_ok = {"blockbench_open": "1", "docker_open": "1"}
+                ok_bb3, st_bb3, *_ = probe_tool_health(bb, 0, {}, live_ok, lang="tr", runtime_active=True)
+                self.assertTrue(ok_bb3)
+                self.assertEqual(st_bb3, "ok")
+                self.assertEqual(get_missing_host_dependencies([bb, gd, dk], live_ok, {}, lang="tr"), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

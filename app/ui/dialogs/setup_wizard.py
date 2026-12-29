@@ -934,7 +934,7 @@ class SetupWizardDialog(QDialog):
 
         for comp in shown_companions:
             matched_names = [ws_tool_names[tid] for tid in comp.tool_ids if tid in ws_tool_names]
-            is_needed = bool(matched_names)
+            is_needed = bool(matched_names) and getattr(comp, "required_for_tool", True)
             c_btns: list[tuple[str, str, Callable[[], None]]] = []
             if comp.installed:
                 c_badge, c_kind = tr(lang, "setup_st_ready"), "ok"
