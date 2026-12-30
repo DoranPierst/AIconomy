@@ -5541,6 +5541,127 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertEqual(st_bb3, "ok")
                 self.assertEqual(get_missing_host_dependencies([bb, gd, dk], live_ok, {}, lang="tr"), [])
 
+    def test_import_missing_tools_disk_audit_prompt_and_plugins_install_btn(self) -> None:
+        from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+        from app.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            data_dir = root / "data"
+            home = root / "home"
+            home.mkdir(parents=True, exist_ok=True)
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            # Seed an imported JSON where AI flipped enabled=True on uninstalled library skill packs
+            import_doc = {
+                "meta": {"lang": "tr", "theme": "dark"},
+                "tools": {
+                    "android_cli_skills": {
+                        "name": "Android CLI (Official Skill)",
+                        "in_workspace": True,
+                        "installed": True,
+                        "enabled": True,
+                        "clients": {"AGY": True},
+                    },
+                    "cloudflare_skills": {
+                        "name": "Cloudflare Official Skills",
+                        "in_workspace": False,
+                        "installed": False,
+                        "enabled": True,
+                        "clients": {"AGY": True},
+                    },
+                },
+            }
+            imp_path = root / "ai_edited.json"
+            imp_path.write_text(json.dumps(import_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            win = MainWindow(data_dir=data_dir, sync_live_environment=False)
+            try:
+                # 1. Import reconciles against empty fake home -> BOTH packs detected as NOT installed on disk
+                missing = win.import_from_file(imp_path, home_dir=home)
+                missing_ids = {t.id for t in missing}
+                self.assertIn("android_cli_skills", missing_ids)
+                self.assertIn("cloudflare_skills", missing_ids)
+
+                by_id = {t.id: t for t in win.tools}
+                acli = by_id["android_cli_skills"]
+                cf = by_id["cloudflare_skills"]
+                self.assertTrue(acli.in_workspace)
+                self.assertFalse(acli.installed)
+                self.assertTrue(acli.enabled)
+                # AI flipping only enabled=True must promote in_workspace=True so it appears in missing list
+                self.assertTrue(cf.in_workspace)
+                self.assertFalse(cf.installed)
+                self.assertTrue(cf.enabled)
+
+                # 2. Plugins tab card for uninstalled workspace tool MUST show 'İndir ve Kur', NEVER fake 'Kurulu'
+                win.tabs.setCurrentIndex(1)
+                win._refresh_plugins_tab(force_cards=True)
+                app.processEvents()
+                card_entry = win._plugin_card_cache.get("android_cli_skills")
+                self.assertIsNotNone(card_entry)
+                card_w = card_entry[1]
+                btn_txts = [b.text() for b in card_w.findChildren(QPushButton)]
+                lbl_txts = [l.text() for l in card_w.findChildren(QLabel)]
+                self.assertTrue(any("İndir" in txt or "Kur" in txt for txt in btn_txts), f"Buttons: {btn_txts}")
+                self.assertNotIn("Kurulu", lbl_txts)
+
+                # 3. Clicking 'No' on prompt leaves tools uninstalled; clicking 'Yes' installs & keeps enabled=True
+                from PySide6.QtWidgets import QMessageBox
+
+                class _DeclineBox:
+                    Icon = QMessageBox.Icon
+                    ButtonRole = QMessageBox.ButtonRole
+
+                    def __init__(self, *_a: Any, **_k: Any) -> None:
+                        self._btns: list[str] = []
+
+                    def setIcon(self, *_a: Any) -> None:
+                        pass
+
+                    def setWindowTitle(self, *_a: Any) -> None:
+                        pass
+
+                    def setText(self, *_a: Any) -> None:
+                        pass
+
+                    def addButton(self, txt: str, *_a: Any) -> str:
+                        self._btns.append(txt)
+                        return txt
+
+                    def setDefaultButton(self, *_a: Any) -> None:
+                        pass
+
+                    def exec(self) -> int:
+                        return 0
+
+                    def clickedButton(self) -> str:
+                        return self._btns[-1]
+
+                with mock.patch("app.ui.mixins.tray_updater_mixin.QMessageBox", _DeclineBox):
+                    accepted = win._prompt_install_missing_imported_tools(missing)
+                self.assertFalse(accepted)
+                self.assertFalse(acli.installed)
+
+                class _AcceptBox(_DeclineBox):
+                    def clickedButton(self) -> str:
+                        return self._btns[0]
+
+                with mock.patch("app.ui.mixins.tray_updater_mixin.QMessageBox", _AcceptBox):
+                    accepted2 = win._prompt_install_missing_imported_tools(missing)
+                self.assertTrue(accepted2)
+                self.assertTrue(acli.installed)
+                self.assertTrue(acli.enabled)
+                self.assertTrue(cf.installed)
+                self.assertTrue(cf.enabled)
+            finally:
+                win.close()
+                win.deleteLater()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

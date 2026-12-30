@@ -622,30 +622,62 @@ class PluginsTabMixin:
                     )
                     row.addWidget(un_btn)
         else:
-            ws_lbl = QLabel(tr(self.lang, "plug_badge_in_ws"))
-            ws_lbl.setFixedHeight(26)
-            ws_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ws_lbl.setStyleSheet(ws_badge_style)
-            row.addWidget(ws_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
-
+            is_inst = bool(getattr(t, "installed", False))
+            installing_ids = getattr(self, "_installing_tool_ids", set())
             uninstalling_ids = getattr(self, "_uninstalling_tool_ids", set())
             updating_ids = getattr(self, "_updating_tool_ids", set())
+            is_busy_this = t.id in installing_ids
             is_uninst = t.id in uninstalling_ids
             is_upd = t.id in updating_ids
 
-            if t.has_update:
-                upd_one = QPushButton(tr(self.lang, "plug_btn_update"))
-                upd_one.setObjectName("warnBtn")
-                upd_one.setEnabled(not is_uninst and not is_upd and not self.updating_busy)
-                upd_one.setCursor(Qt.CursorShape.PointingHandCursor)
-                upd_one.clicked.connect(
-                    lambda _=False, tool_obj=t: self.update_ctrl.run_batch_update([tool_obj], install_if_missing=True)
+            if not is_inst:
+                warn_badge_style = (
+                    "background-color: #fffbeb; color: #b45309; border: 1px solid #fde68a; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                    if is_light
+                    else "background-color: #291d09; color: #fbbf24; border: 1px solid #78350f; border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
                 )
-                row.addWidget(upd_one)
+                nd_lbl = QLabel(tr(self.lang, "plug_badge_not_dl"))
+                nd_lbl.setFixedHeight(26)
+                nd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                nd_lbl.setStyleSheet(warn_badge_style)
+                row.addWidget(nd_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+                if t.id == "trellis":
+                    dl_txt = tr(self.lang, "plug_btn_trellis_setup")
+                    dl_tip = tr(self.lang, "plug_btn_trellis_setup_tip")
+                elif is_manual_local_tool(t):
+                    dl_txt = tr(self.lang, "plug_btn_manual_setup")
+                    dl_tip = tr(self.lang, "plug_btn_manual_tip")
+                else:
+                    dl_txt = tr(self.lang, "plug_btn_installing" if is_busy_this else "plug_btn_install_add")
+                    dl_tip = tr(self.lang, "plug_btn_install_add_tip")
+                dl_btn = QPushButton(dl_txt.replace("&", "&&"))
+                dl_btn.setObjectName("primaryBtn")
+                dl_btn.setEnabled(not self.updating_busy and not is_busy_this and not is_uninst)
+                dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                dl_btn.setToolTip(dl_tip)
+                dl_btn.clicked.connect(lambda _=False, tool_obj=t: self.install_and_add_tool(tool_obj))
+                row.addWidget(dl_btn)
+            else:
+                ws_lbl = QLabel(tr(self.lang, "plug_badge_in_ws"))
+                ws_lbl.setFixedHeight(26)
+                ws_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ws_lbl.setStyleSheet(ws_badge_style)
+                row.addWidget(ws_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+                if t.has_update:
+                    upd_one = QPushButton(tr(self.lang, "plug_btn_update"))
+                    upd_one.setObjectName("warnBtn")
+                    upd_one.setEnabled(not is_uninst and not is_upd and not self.updating_busy)
+                    upd_one.setCursor(Qt.CursorShape.PointingHandCursor)
+                    upd_one.clicked.connect(
+                        lambda _=False, tool_obj=t: self.update_ctrl.run_batch_update([tool_obj], install_if_missing=True)
+                    )
+                    row.addWidget(upd_one)
 
             rem_txt = tr(self.lang, "plug_btn_uninstalling" if is_uninst else "plug_btn_remove_ws")
             rem_btn = QPushButton(rem_txt)
-            rem_btn.setEnabled(not is_uninst and not is_upd)
+            rem_btn.setEnabled(not is_uninst and not is_upd and not is_busy_this)
             rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rem_btn.setToolTip(tr(self.lang, "plug_btn_remove_ws_tip"))
             rem_btn.clicked.connect(

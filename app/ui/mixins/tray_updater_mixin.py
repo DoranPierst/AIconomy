@@ -10,7 +10,7 @@ from typing import Any
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QSystemTrayIcon
 
-from ...catalog import PROFILES, build_default_catalog, default_projects_map, profile_title
+from ...catalog import PROFILES, ToolSpec, build_default_catalog, default_projects_map, profile_title
 from ...i18n import normalize_language, tr
 from ...mcp_config import (
     sync_blender_skills_on_disk,
@@ -18,8 +18,10 @@ from ...mcp_config import (
     sync_custom_skill_tools_on_disk,
     sync_mcp_json_clients,
 )
+from ...plugins import is_manual_local_tool
 from ...processes import resolve_disk_location
 from ...storage import _atomic_write_text
+from ...tokens import is_tool_installed_for_tokens
 from ..theme import create_app_icon
 from ..workers import safe_emit
 
@@ -255,13 +257,54 @@ class TrayUpdaterMixin:
         if not path:
             return
         try:
-            self.import_from_file(pathlib.Path(path))
+            missing_tools = self.import_from_file(pathlib.Path(path))
             self.set_status(tr(self.lang, "msg_imported", path=path))
-            QMessageBox.information(self, tr(self.lang, "msg_import_ok_title"), tr(self.lang, "msg_import_ok_msg"))
+            if missing_tools:
+                self._prompt_install_missing_imported_tools(missing_tools)
+            else:
+                QMessageBox.information(
+                    self, tr(self.lang, "msg_import_ok_title"), tr(self.lang, "msg_import_ok_msg")
+                )
         except Exception as exc:
-            QMessageBox.warning(self, tr(self.lang, "msg_import_err_title"), tr(self.lang, "msg_import_err_msg", err=exc))
+            QMessageBox.warning(
+                self, tr(self.lang, "msg_import_err_title"), tr(self.lang, "msg_import_err_msg", err=exc)
+            )
 
-    def import_from_file(self, source_path: pathlib.Path) -> None:
+    def _prompt_install_missing_imported_tools(self, missing_tools: list[ToolSpec]) -> bool:
+        """Ask the user whether to download/install missing workspace tools found in an imported settings JSON."""
+        auto_missing = [t for t in missing_tools if not is_manual_local_tool(t)]
+        manual_missing = [t for t in missing_tools if is_manual_local_tool(t)]
+        shown_names = ", ".join(t.name for t in missing_tools[:6])
+        if len(missing_tools) > 6:
+            shown_names += f" (+{len(missing_tools) - 6})"
+
+        body = tr(self.lang, "msg_import_missing_body", n=len(missing_tools), names=shown_names)
+        if manual_missing:
+            man_names = ", ".join(t.name for t in manual_missing)
+            body += "\n\n" + tr(self.lang, "msg_import_missing_manual_note", names=man_names)
+
+        if not auto_missing:
+            QMessageBox.information(self, tr(self.lang, "msg_import_missing_title"), body)
+            return False
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr(self.lang, "msg_import_missing_title"))
+        box.setText(body)
+        btn_yes = box.addButton(tr(self.lang, "btn_import_install_now"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr(self.lang, "btn_import_keep_uninstalled"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_yes)
+        box.exec()
+        if box.clickedButton() != btn_yes:
+            return False
+
+        desired_enabled_ids = {t.id for t in auto_missing if t.enabled}
+        if hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(1)
+        self.update_ctrl.run_library_install(auto_missing, enable_after=False, enable_after_ids=desired_enabled_ids)
+        return True
+
+    def import_from_file(self, source_path: pathlib.Path, *, home_dir: pathlib.Path | None = None) -> list[ToolSpec]:
         txt = source_path.read_text(encoding="utf-8")
         raw_doc = json.loads(txt)
         if not isinstance(raw_doc, dict) or (
@@ -274,7 +317,7 @@ class TrayUpdaterMixin:
             self.clear_plugin_card_cache()
         self.tools = build_default_catalog(data_dir=self.data_dir)
         self.default_ids = {t.id for t in self.tools}
-        self.active_skills, self.meta = self.store.load_into(self.tools, vault=self.vault)
+        self.active_skills, self.meta = self.store.load_into(self.tools, vault=self.vault, home_dir=home_dir)
         merged_presets = self._get_custom_presets()
         for p_name, p_data in prev_presets.items():
             merged_presets.setdefault(p_name, p_data)
@@ -289,6 +332,25 @@ class TrayUpdaterMixin:
         self.sort_desc = bool(self.meta.get("sort_desc", True))
         self.lang = normalize_language(str(self.meta.get("lang") or self.lang))
         self.meta["lang"] = self.lang
+
+        missing_tools: list[ToolSpec] = []
+        if self.sync_live_environment or home_dir is not None:
+            which_cache: dict[str, bool] = {}
+            for t in self.tools:
+                if not getattr(t, "in_workspace", True):
+                    continue
+                on_disk = is_tool_installed_for_tokens(
+                    t,
+                    self.projects_map,
+                    home_dir=home_dir,
+                    which_cache=which_cache,
+                    require_cached_package=True,
+                    ignore_installed_flag=True,
+                )
+                t.installed = bool(on_disk)
+                if not on_disk:
+                    missing_tools.append(t)
+
         self._save_state()
         self._apply_theme(self.meta.get("theme", "dark"))
 
@@ -296,7 +358,10 @@ class TrayUpdaterMixin:
         for t in self.tools:
             if getattr(t, "in_workspace", True):
                 t.live_location_detail = resolve_disk_location(t, self.projects_map, {}, lang=self.lang)
-                if not t.enabled:
+                if not getattr(t, "installed", True):
+                    t.last_ping = tr(self.lang, "st_not_installed")
+                    t.health_state = "warn"
+                elif not t.enabled:
                     t.last_ping = tr(self.lang, "st_disabled")
                     t.health_state = "off"
                 elif self._tool_blocked_by_locked_vault(t):
@@ -323,3 +388,4 @@ class TrayUpdaterMixin:
         self._refresh_table()
         self._refresh_plugins_tab(lazy=True)
         self.run_health_scan()
+        return missing_tools

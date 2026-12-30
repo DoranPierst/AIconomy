@@ -260,6 +260,7 @@ def is_tool_installed_for_tokens(
     which_fn: Callable[[str], str | None] = _default_which_no_cwd,
     *,
     require_cached_package: bool = False,
+    ignore_installed_flag: bool = False,
 ) -> bool:
     """Fast filesystem/PATH check so uninstalled tools are never counted as fake 'Saved' tokens."""
     explicit_home = home_dir is not None
@@ -273,7 +274,7 @@ def is_tool_installed_for_tokens(
             which_cache[cmd] = found
         return found
 
-    if not getattr(tool, "installed", True):
+    if not ignore_installed_flag and not getattr(tool, "installed", True):
         return False
 
     if tool.id == "blender_skills":

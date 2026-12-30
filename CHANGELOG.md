@@ -2,6 +2,18 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.2] - 2026-12-30
+
+Truthful on-disk installation verification during Settings JSON import, interactive Yes/No download prompt for missing imported tools, and real Download & Install buttons on uninstalled Plugins tab cards.
+
+- **Import Disk Audit & Interactive Install Prompt (`app/ui/mixins/tray_updater_mixin.py`, `app/tokens.py`, `app/storage.py`, `app/ui/controllers/update_controller.py`, `app/i18n.py`):**
+  - Added `ignore_installed_flag=True` to `is_tool_installed_for_tokens()` and verified every imported workspace tool against real disk files/packages during `import_from_file()`.
+  - Auto-promoted tools where an AI flipped `enabled: true` in an edited JSON into the workspace and surfaced an interactive **Yes, Download & Install / No, Keep Uninstalled** dialog whenever imported tools are missing on disk.
+  - Added per-tool `enable_after_ids` support to `run_library_install()` so clicking **Yes** downloads all missing tools with live `%` progress and automatically activates their imported `enabled` state, clients, and skill/sub-skill selections on disk.
+- **No More Fake Green `Installed` Badges (`app/ui/tabs/plugins_tab.py`, `app/ui/controllers/health_controller.py`):**
+  - Fixed `_build_plugin_card()` so workspace tools with `installed=False` show an amber **Not downloaded** badge + 1-click **Download & Install** button (instead of a green **Installed** badge with no install action).
+  - Self-healed stale `installed=True` flags automatically during health scans whenever a tool reports `Not installed`.
+
 ## [1.11.1] - 2026-12-29
 
 Live host-app health detection, status badges, and 1-click Launch/Install banners across all companion desktop engines & apps (`Blockbench`, `Unreal Editor`, `Docker Desktop`, `Obsidian`, `Godot`, `FFmpeg`).

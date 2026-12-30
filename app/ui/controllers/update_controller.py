@@ -316,26 +316,35 @@ class UpdateController:
 
     # --- LIBRARY INSTALL / UNINSTALL / WORKSPACE ORCHESTRATION ---
     def install_and_add_tool(self, tool: ToolSpec) -> None:
-        """Download & install an uninstalled library plugin onto the PC, then add it to the Tools workspace."""
+        """Download & install an uninstalled library/workspace plugin onto the PC, then add/sync it."""
         win = self._win
-        if getattr(tool, "in_workspace", True):
+        in_ws = bool(getattr(tool, "in_workspace", True))
+        is_inst = bool(getattr(tool, "installed", False))
+        if in_ws and is_inst:
             return
-        if getattr(tool, "installed", False):
+        if is_inst:
             self.add_tool_to_workspace(tool)
             return
+        want_enable = bool(in_ws and tool.enabled)
         if tool.id == "trellis":
             if not win.sync_live_environment or not win.isVisible():
-                self.run_library_install([tool], enable_after=False)
+                self.run_library_install([tool], enable_after=want_enable)
                 return
             win.open_trellis_installer(tool)
             return
         if is_manual_local_tool(tool):
             found, _found_path = detect_manual_tool_installed(tool, win.projects_map)
             if found:
-                self.add_tool_to_workspace(tool)
+                tool.installed = True
+                if not in_ws:
+                    self.add_tool_to_workspace(tool)
+                else:
+                    win._save_state()
+                    win._refresh_table()
+                    win._refresh_plugins_tab(lazy=True)
                 return
             if not win.sync_live_environment or not win.isVisible():
-                self.run_library_install([tool], enable_after=False)
+                self.run_library_install([tool], enable_after=want_enable)
                 return
             title_key = "manual_unity_pipe_title"
             body_key = "manual_unity_pipe_body"
@@ -364,9 +373,15 @@ class UpdateController:
                 tool.param_value = prev_val
                 QMessageBox.warning(win, tr(win.lang, title_key), tr(win.lang, "manual_folder_invalid_unity", path=folder))
                 return
-            self.add_tool_to_workspace(tool)
+            tool.installed = True
+            if not in_ws:
+                self.add_tool_to_workspace(tool)
+            else:
+                win._save_state()
+                win._refresh_table()
+                win._refresh_plugins_tab(lazy=True)
             return
-        self.run_library_install([tool], enable_after=False)
+        self.run_library_install([tool], enable_after=want_enable)
 
     def add_tool_to_workspace(self, tool: ToolSpec) -> None:
         """Add an installed tool to the active Tools workspace."""
@@ -558,16 +573,23 @@ class UpdateController:
                     win.set_status(st_msg)
         win._refresh_logs_tab()
 
-    def run_library_install(self, target_tools: list[ToolSpec], enable_after: bool = False) -> None:
+    def run_library_install(
+        self,
+        target_tools: list[ToolSpec],
+        enable_after: bool = False,
+        *,
+        enable_after_ids: set[str] | None = None,
+    ) -> None:
         """Download & install library tools on demand (never runs subprocesses when sync_live_environment=False)."""
         win = self._win
         if not target_tools:
             return
+        en_ids = set(enable_after_ids or set())
         if not win.sync_live_environment:
             for t in target_tools:
                 t.installed = True
                 self.add_tool_to_workspace(t)
-                if enable_after:
+                if enable_after or t.id in en_ids:
                     t.enabled = True
                     if not any(t.clients.values()):
                         t.clients["AGY"] = True
@@ -626,6 +648,7 @@ class UpdateController:
                 if cancel_ev.is_set():
                     msg = tr(lang_snap, "msg_install_cancelled")
                     ok = False
+                item_enable = bool(enable_after or (tool_snap.id in en_ids))
                 safe_emit(
                     win.bridge.lib_install_item_done,
                     tool_snap.id,
@@ -633,7 +656,7 @@ class UpdateController:
                     new_ver,
                     msg,
                     raw_log,
-                    enable_after,
+                    item_enable,
                 )
                 if ok:
                     ok_cnt += 1
@@ -670,9 +693,11 @@ class UpdateController:
                 if clean_v:
                     tool_obj.version = f"v{clean_v}"
                     sync_pinned_version_on_tool(tool_obj, clean_v)
+            was_in_ws = bool(getattr(tool_obj, "in_workspace", False))
             tool_obj.installed = True
             self.add_tool_to_workspace(tool_obj)
-            if enable_after:
+            should_enable = bool(enable_after or (was_in_ws and tool_obj.enabled))
+            if should_enable:
                 is_rt_running = bool(win.runtime_started and win._runtime_state == "running")
                 tool_obj.enabled = True
                 if not any(tool_obj.clients.values()):
@@ -692,6 +717,13 @@ class UpdateController:
                 win.runtime_ctrl.sync_live_environment_async(target_tools=[tool_obj])
             elif tool_obj.id in ("caveman", "blender_skills") or tool_obj.kind in ("skill_pack", "rule"):
                 win.runtime_ctrl.sync_live_environment_async(target_tools=[tool_obj])
+            if was_in_ws:
+                tool_obj.live_location_detail = resolve_disk_location(
+                    tool_obj, win.projects_map, win._latest_live_map, lang=win.lang
+                )
+                win._save_state()
+                win._refresh_table()
+                win._refresh_plugins_tab(lazy=True)
             win.logs.add(
                 "INFO",
                 t_name,

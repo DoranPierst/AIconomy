@@ -1028,7 +1028,7 @@ class StateStore:
                     if tdata.get("auth_mode") in ("key", "oauth"):
                         t.auth_mode = str(tdata["auth_mode"])
                     t.enabled = bool(tdata.get("enabled", t.enabled))
-                    if t.enabled and t.installed and not t.in_workspace:
+                    if t.enabled and not t.in_workspace:
                         t.in_workspace = True
                     if not t.in_workspace:
                         t.enabled = False

@@ -176,6 +176,7 @@ class HealthController:
             win.host_ctrl.reconcile_suggested_profile_with_live_map(live_map)
         by_id = {t.id: t for t in win.tools}
         state_changed = False
+        installed_changed = False
 
         for tid, ok, h_state, ping_str, ms, detail, loc_detail in results:
             if tid in by_id:
@@ -197,6 +198,16 @@ class HealthController:
                 t.last_ping = ping_str
                 t.last_latency_ms = ms
                 t.live_location_detail = loc_detail
+                if win.sync_live_environment and getattr(t, "in_workspace", True):
+                    not_inst_lbl = tr(win.lang, "st_not_installed")
+                    if h_state == "warn" and ping_str == not_inst_lbl and getattr(t, "installed", False):
+                        t.installed = False
+                        state_changed = True
+                        installed_changed = True
+                    elif ok and not getattr(t, "installed", True):
+                        t.installed = True
+                        state_changed = True
+                        installed_changed = True
                 now_mono = time.monotonic()
                 if t.enabled and t.port and not ok and h_state in ("warn", "error") and tid != "trellis":
                     if not silent and now_mono - win._last_warn_time.get(tid, 0.0) > 300.0:
@@ -246,11 +257,15 @@ class HealthController:
                 win.host_ctrl.refresh_host_dep_banner()
                 if state_changed:
                     win._refresh_table()
+                if installed_changed:
+                    win._refresh_plugins_tab(lazy=True)
             return
 
         if not has_open_popup:
             win._refresh_table()
             win.host_ctrl.refresh_host_dep_banner()
+            if installed_changed:
+                win._refresh_plugins_tab(lazy=True)
         win._refresh_logs_tab()
         win.host_ctrl.update_vram_bar()
         win.set_status(tr(win.lang, "msg_scan_done"))
