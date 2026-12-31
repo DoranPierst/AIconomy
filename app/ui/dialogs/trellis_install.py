@@ -431,6 +431,7 @@ class TrellisInstallerDialog(QDialog):
         self.prog_lbl.setText(tr(self.lang, "trellis_inst_preparing"))
 
         lang_snap = self.lang
+        port_snap = int(self.tool.port or 8790)
 
         def worker() -> None:
             ok, ver_tag, msg = install_trellis_local(
@@ -438,6 +439,7 @@ class TrellisInstallerDialog(QDialog):
                 backend_id,
                 dest_dir,
                 lang=lang_snap,
+                port=port_snap,
                 cancel_event=self._cancel_event,
                 progress_cb=lambda bd, bt, fi, ft, fn, ph, sp: safe_emit(
                     self._bridge.progress, bd, bt, fi, ft, fn, ph, sp

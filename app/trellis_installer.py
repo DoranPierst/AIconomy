@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import threading
@@ -554,12 +555,175 @@ def _safe_extract_zip(zip_path: pathlib.Path, target_dir: pathlib.Path) -> None:
                 shutil.copyfileobj(src, out, length=1024 * 1024)
 
 
+_LEGACY_IWR_NO_BASIC_RE = re.compile(
+    r"(Invoke-WebRequest)(?![^\r\n]*-UseBasicParsing\b)",
+    re.IGNORECASE,
+)
+
+
+def repair_legacy_trellis_start_script(dest_dir: str | pathlib.Path) -> bool:
+    """Patch legacy ``start.ps1`` files that call PowerShell 5.1 ``Invoke-WebRequest`` without ``-UseBasicParsing``.
+
+    Without ``-UseBasicParsing``, Windows PowerShell 5.1 initializes IE/MSHTML in headless/background
+    shells and hangs indefinitely on ``/health`` probes. Returns True when the file was repaired.
+    """
+    if not dest_dir:
+        return False
+    ps1_path = pathlib.Path(dest_dir) / "start.ps1"
+    if not ps1_path.is_file():
+        return False
+    try:
+        orig = ps1_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    patched = _LEGACY_IWR_NO_BASIC_RE.sub(r"\1 -UseBasicParsing", orig)
+    if patched == orig:
+        return False
+    try:
+        ps1_path.write_text(patched, encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def write_trellis_helper_scripts(
+    dest_dir: str | pathlib.Path,
+    *,
+    port: int = 8790,
+    default_res: int = 1024,
+) -> None:
+    """Write PowerShell 5.1-safe ``start.ps1`` / ``stop.ps1`` and stdlib-only ``generate.py`` helpers."""
+    root = pathlib.Path(dest_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    eff_port = int(port or 8790)
+    eff_res = int(default_res) if int(default_res or 0) in (512, 1024, 1536) else 1024
+
+    start_ps1 = (
+        "param(\n"
+        f"    [int]$Port = {eff_port},\n"
+        f"    [int]$Resolution = {eff_res},\n"
+        "    [int]$Gpu = 0\n"
+        ")\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$root = $PSScriptRoot\n"
+        "$healthUrl = \"http://127.0.0.1:$Port/health\"\n"
+        "try {\n"
+        "    if ((Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2).Content.Trim() -eq 'ok') {\n"
+        "        Write-Output \"TRELLIS already ready at http://127.0.0.1:$Port\"\n"
+        "        exit 0\n"
+        "    }\n"
+        "} catch {}\n"
+        "$exe = Join-Path $root 'runtime/trellis-server.exe'\n"
+        "$logsDir = Join-Path $root 'logs'\n"
+        "New-Item -ItemType Directory -Force -Path $logsDir | Out-Null\n"
+        "$argsList = @('--host','127.0.0.1','--port',\"$Port\",'--models',(Join-Path $root 'models'),'--gpu',\"$Gpu\",'--res',\"$Resolution\")\n"
+        "$process = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory (Join-Path $root 'runtime') -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logsDir 'server-out.log') -RedirectStandardError (Join-Path $logsDir 'server-error.log') -PassThru\n"
+        "$process.Id | Set-Content -LiteralPath (Join-Path $root 'server.pid') -Encoding utf8\n"
+        "for ($i = 0; $i -lt 30; $i++) {\n"
+        "    Start-Sleep -Seconds 1\n"
+        "    if ($process.HasExited) { throw 'TRELLIS server exited. Read logs/server-error.log' }\n"
+        "    try {\n"
+        "        if ((Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2).Content.Trim() -eq 'ok') {\n"
+        "            Write-Output \"TRELLIS ready at http://127.0.0.1:$Port\"\n"
+        "            exit 0\n"
+        "        }\n"
+        "    } catch {}\n"
+        "}\n"
+        "throw 'TRELLIS health check timed out'\n"
+    )
+
+    stop_ps1 = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$pidPath = Join-Path $PSScriptRoot 'server.pid'\n"
+        "if (Test-Path -LiteralPath $pidPath) {\n"
+        "    $serverProcessId = [int](Get-Content -LiteralPath $pidPath)\n"
+        "    $process = Get-Process -Id $serverProcessId -ErrorAction SilentlyContinue\n"
+        "    $expected = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'runtime/trellis-server.exe'))\n"
+        "    if ($process -and $process.Path -eq $expected) { Stop-Process -Id $serverProcessId }\n"
+        "    Remove-Item -LiteralPath $pidPath -Force\n"
+        "}\n"
+    )
+
+    generate_py = (
+        "import argparse, datetime, json, os, time, urllib.request, uuid\n"
+        "from pathlib import Path\n\n"
+        "p = argparse.ArgumentParser(description='Generate a 3D GLB mesh via the local TRELLIS.2 HTTP server.')\n"
+        "p.add_argument('image', type=Path)\n"
+        "p.add_argument('output', type=Path)\n"
+        f"p.add_argument('--resolution', type=int, choices=[512, 1024, 1536], default={eff_res})\n"
+        "p.add_argument('--seed', type=int, default=42)\n"
+        f"p.add_argument('--port', type=int, default=int(os.environ.get('TRELLIS_PORT', '{eff_port}')))\n"
+        "p.add_argument('--bg-removal', choices=['birefnet', 'threshold'], default='birefnet')\n"
+        "p.add_argument('--uv', choices=['xatlas', 'box'], default='xatlas')\n"
+        "p.add_argument('--webp', choices=['off', 'on'], default='off')\n"
+        "p.add_argument('--overwrite', action='store_true')\n"
+        "a = p.parse_args()\n"
+        "if not a.image.is_file():\n"
+        "    p.error('input image does not exist')\n"
+        "if a.output.exists() and not a.overwrite:\n"
+        "    p.error('output already exists; pass --overwrite or choose a new filename')\n"
+        "started = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
+        "boundary = 'AIconomyTrellis' + uuid.uuid4().hex\n"
+        "body = bytearray()\n"
+        "for key, value in [\n"
+        "    ('seed', str(a.seed)),\n"
+        "    ('resolution', str(a.resolution)),\n"
+        "    ('bg_removal', a.bg_removal),\n"
+        "    ('uv', a.uv),\n"
+        "    ('webp', a.webp),\n"
+        "]:\n"
+        "    body.extend((\n"
+        "        f'--{boundary}\\r\\nContent-Disposition: form-data; name=\"{key}\"\\r\\n\\r\\n{value}\\r\\n'\n"
+        "    ).encode('utf-8'))\n"
+        "body.extend((\n"
+        "    f'--{boundary}\\r\\nContent-Disposition: form-data; name=\"image\"; filename=\"{a.image.name}\"\\r\\n'\n"
+        "    'Content-Type: application/octet-stream\\r\\n\\r\\n'\n"
+        ").encode('utf-8'))\n"
+        "body.extend(a.image.read_bytes())\n"
+        "body.extend(f'\\r\\n--{boundary}--\\r\\n'.encode('utf-8'))\n"
+        "req = urllib.request.Request(\n"
+        "    f'http://127.0.0.1:{a.port}/generate',\n"
+        "    data=body,\n"
+        "    headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},\n"
+        ")\n"
+        "t0 = time.monotonic()\n"
+        "report = {\n"
+        "    'startedUtc': started,\n"
+        "    'input': str(a.image.resolve()),\n"
+        "    'output': str(a.output.resolve()),\n"
+        "    'resolution': a.resolution,\n"
+        "    'seed': a.seed,\n"
+        "    'port': a.port,\n"
+        "}\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=7200) as resp:\n"
+        "        data = resp.read()\n"
+        "    if data[:4] != b'glTF':\n"
+        "        raise RuntimeError('Response was not a valid GLB file')\n"
+        "    a.output.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    a.output.write_bytes(data)\n"
+        "    report.update(status='complete', bytes=len(data))\n"
+        "except Exception as exc:\n"
+        "    report.update(status='failed', error=str(exc))\n"
+        "    raise\n"
+        "finally:\n"
+        "    report['seconds'] = round(time.monotonic() - t0, 2)\n"
+        "    a.output.with_suffix('.report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')\n"
+        "    print(json.dumps(report), flush=True)\n"
+    )
+
+    (root / "start.ps1").write_text(start_ps1, encoding="utf-8")
+    (root / "stop.ps1").write_text(stop_ps1, encoding="utf-8")
+    (root / "generate.py").write_text(generate_py, encoding="utf-8")
+
+
 def install_trellis_local(
     tier_id: str,
     backend_id: str,
     dest_dir: str | pathlib.Path,
     *,
     lang: str = "en",
+    port: int = 8790,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, int, int, str, str, float], None] | None = None,
 ) -> tuple[bool, str, str]:
@@ -817,6 +981,7 @@ def install_trellis_local(
             json.dumps(meta_doc, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        write_trellis_helper_scripts(root, port=port, default_res=tier.default_res)
 
         ver_tag = f"v{rel_tag.lstrip('vV')}"
         ok_msg = (

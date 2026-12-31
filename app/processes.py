@@ -985,11 +985,45 @@ def enforce_tool_runtime_state(
             return ""
         return f" ({', '.join(killed)} {'durduruldu' if is_tr else 'stopped'})"
 
-    if tool.id == "trellis" and not tool.enabled:
-        if not allow_stop:
+    if tool.id == "trellis":
+        port = int(tool.port or 8790)
+        if not tool.enabled:
+            if not allow_stop:
+                return ""
+            ok, msg = free_trellis_vram(lang=lang)
+            return f" ({msg})" if ok and "PID" in msg else ""
+        if not allow_start:
             return ""
-        ok, msg = free_trellis_vram(lang=lang)
-        return f" ({msg})" if ok and "PID" in msg else ""
+        root_str = (tool.param_value or "").strip()
+        if not root_str:
+            return ""
+        root_dir = pathlib.Path(root_str)
+        srv_exe = root_dir / "runtime" / "trellis-server.exe"
+        if not srv_exe.is_file():
+            return ""
+        from .host_apps import launch_host_app_for_tool
+        from .trellis_installer import repair_legacy_trellis_start_script
+
+        repair_legacy_trellis_start_script(root_dir)
+        if restart_if_running:
+            free_trellis_vram(lang=lang)
+            _wait_for_port_release(port, timeout=2.5)
+        owner_pid, _owner_name = find_port_owner(port)
+        if not owner_pid:
+            tr_res_map = {0: 512, 1: 1024, 2: 1536}
+            eff_res = tr_res_map.get(int(getattr(tool, "mode_index", 1)), 1024)
+            ok_l, _msg_l = launch_host_app_for_tool(
+                "trellis",
+                projects_map,
+                headless=True,
+                trellis_root=str(root_dir),
+                lang=lang,
+                trellis_port=port,
+                trellis_res=eff_res,
+            )
+            if ok_l:
+                return f" (TRELLIS :{port} {'başlatıldı' if is_tr else 'started'})"
+        return ""
 
     if tool.id == "unity_mcp":
         port = int(tool.port or 8080)

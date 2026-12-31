@@ -1052,6 +1052,100 @@ def sync_caveman_on_disk(
         return True, msg
 
 
+_TRELLIS_RES_BY_MODE: dict[int, int] = {0: 512, 1: 1024, 2: 1536}
+
+
+def _build_trellis_always_on_rule(
+    root_dir: pathlib.Path,
+    port: int,
+    default_res: int,
+) -> str:
+    """Build compact Always-On agent instructions for an AIconomy-managed local TRELLIS.2 GPU server."""
+    base_url = f"http://127.0.0.1:{int(port or 8790)}"
+    gen_py = root_dir / "generate.py"
+    cli_exe = root_dir / "runtime" / "trellis-cli.exe"
+    lines = [
+        "# AIconomy Local 3D Engine: TRELLIS.2 GPU Server (ALWAYS ON)",
+        "",
+        f"- **Managed Server URL:** `{base_url}` (default resolution: `{default_res}px`, install dir: `{root_dir}`).",
+        "- **Lifecycle Managed by AIconomy:** `trellis-server.exe` is started and stopped automatically by AIconomy (per-stage GPU load/free; near-zero idle VRAM). **NEVER** run `start.ps1` or `stop.ps1` to restart or kill the server between batches.",
+        f"- **Health Check (Zero-Hang):** Use `curl.exe -s {base_url}/health`, `Invoke-RestMethod {base_url}/health`, or `Invoke-WebRequest -UseBasicParsing -Uri '{base_url}/health' -TimeoutSec 2`. **NEVER** call `Invoke-WebRequest` without `-UseBasicParsing` in Windows PowerShell 5.1 (it hangs headless shells waiting on IE/MSHTML).",
+        f"- **Direct HTTP 3D Generation (No Python Needed):** `curl.exe -fS -X POST {base_url}/generate -F \"image=@input.png\" -F \"resolution={default_res}\" -F \"seed=42\" -F \"bg_removal=birefnet\" -F \"webp=off\" -o output.glb`",
+    ]
+    if gen_py.is_file():
+        lines.append(
+            f"- **Python Helper:** `python \"{gen_py}\" <input.png> <output.glb> --resolution {default_res} --port {int(port or 8790)}`"
+        )
+    if cli_exe.is_file():
+        lines.append(
+            f"- **Offline CLI Fallback (only if server unreachable):** `\"{cli_exe}\" -m \"{root_dir / 'models'}\" -i <input.png> -o <output.glb> --res {default_res}`"
+        )
+    return "\n".join(lines)
+
+
+def sync_trellis_rule_on_disk(
+    tool: ToolSpec,
+    *,
+    home_dir: pathlib.Path | None = None,
+    agy_plugins_root: pathlib.Path | None = None,
+    runtime_active: bool = True,
+    projects_map: dict[str, str] | None = None,
+    lang: str = "en",
+    installed_clients: set[str] | None = None,
+) -> str:
+    """Sync the Always-On TRELLIS.2 agent rule across enabled AI clients and auto-repair legacy ``start.ps1``."""
+    home = home_dir or pathlib.Path.home()
+    eff_agy_plugins = agy_plugins_root or (home / ".gemini" / "config" / "plugins")
+    eff_installed = installed_clients if installed_clients is not None else detect_installed_ai_clients(home)
+
+    root_str = (tool.param_value or "").strip()
+    root_p = pathlib.Path(root_str) if root_str else None
+    has_runtime = bool(
+        root_p is not None
+        and (
+            (root_p / "runtime" / "trellis-server.exe").is_file()
+            or (root_p / "runtime" / "trellis-cli.exe").is_file()
+        )
+    )
+    want_on = bool(runtime_active and getattr(tool, "in_workspace", True) and tool.enabled and has_runtime)
+    want_agy = bool(want_on and tool.clients.get("AGY", False))
+    want_cdx = bool(want_on and tool.clients.get("CDX", False))
+    want_cld = bool(want_on and tool.clients.get("CLD", False))
+    want_cur = bool(want_on and tool.clients.get("CUR", False))
+
+    rule_body: str | None = None
+    if want_on and root_p is not None and (want_agy or want_cdx or want_cld or want_cur):
+        from .trellis_installer import repair_legacy_trellis_start_script
+
+        repair_legacy_trellis_start_script(root_p)
+        eff_port = int(tool.port or 8790)
+        eff_res = _TRELLIS_RES_BY_MODE.get(int(getattr(tool, "mode_index", 1)), 1024)
+        rule_body = _build_trellis_always_on_rule(root_p, eff_port, eff_res)
+
+    _sync_skill_tool_always_on_rules(
+        tool_id="trellis",
+        tool_name=tool.name,
+        home=home,
+        agy_plugins_root=eff_agy_plugins,
+        installed_clients=eff_installed,
+        want_agy=want_agy,
+        want_cdx=want_cdx,
+        want_cld=want_cld,
+        want_cur=want_cur,
+        is_global_scope=True,
+        proj_scope="GLOBAL",
+        projects_map=projects_map,
+        rule_body=rule_body,
+    )
+    if rule_body is not None:
+        return (
+            f"TRELLIS kuralı senkronize edildi (:{int(tool.port or 8790)})"
+            if lang == "tr"
+            else f"Synced TRELLIS rule (:{int(tool.port or 8790)})"
+        )
+    return ""
+
+
 def sync_custom_skill_tools_on_disk(
     tools: list[ToolSpec],
     agents_root: pathlib.Path | None = None,
@@ -1089,6 +1183,19 @@ def sync_custom_skill_tools_on_disk(
         messages: list[str] = []
         for t in tools:
             if t.id in ("blender_skills", "caveman"):
+                continue
+            if t.id == "trellis":
+                tr_msg = sync_trellis_rule_on_disk(
+                    t,
+                    home_dir=home,
+                    agy_plugins_root=agy_plugins_root,
+                    runtime_active=runtime_active,
+                    projects_map=projects_map,
+                    lang=lang,
+                    installed_clients=installed_clients,
+                )
+                if tr_msg:
+                    messages.append(tr_msg)
                 continue
             is_skill_tool = (
                 t.kind in ("skill_pack", "rule")

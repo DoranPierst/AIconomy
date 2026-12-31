@@ -5662,6 +5662,182 @@ class AuditRegressionTests(unittest.TestCase):
                 win.deleteLater()
                 app.processEvents()
 
+    def test_trellis_fresh_install_scripts_always_on_rule_and_autostart(self) -> None:
+        """Fresh TRELLIS install writes safe PowerShell/Python helpers, repairs legacy start.ps1, writes Always-On agent rules, and auto-starts/restarts trellis-server.exe."""
+        import hashlib
+        import io
+        import zipfile
+        from app.mcp_config import (
+            AGY_ACTIVE_SKILLS_PLUGIN_DIR,
+            skill_rule_tags,
+            sync_custom_skill_tools_on_disk,
+        )
+        from app.processes import enforce_tool_runtime_state
+        from app.trellis_installer import (
+            TrellisDownloadItem,
+            install_trellis_local,
+            repair_legacy_trellis_start_script,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            dest = base / "TrellisFresh"
+            home = base / "home"
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir(parents=True)
+            (home / ".cursor").mkdir(parents=True)
+
+            # 1. Fresh install generates start.ps1 (-UseBasicParsing), stop.ps1, and generate.py (no stop.ps1 call)
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr("trellis-server.exe", b"MZ_TRELLIS_SERVER")
+                zf.writestr("trellis-cli.exe", b"MZ_TRELLIS_CLI")
+            zip_bytes = zbuf.getvalue()
+            zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+            gguf_bytes = b"GGUF_FAKE_WEIGHTS_123456"
+            gguf_sha = hashlib.sha256(gguf_bytes).hexdigest()
+
+            plan_items = [
+                TrellisDownloadItem(
+                    label="trellis-cuda-windows-x64.zip",
+                    url="https://github.com/pwilkin/trellis.cpp/releases/download/v0.8.1/trellis-cuda-windows-x64.zip",
+                    dest_path=dest / "downloads" / "trellis-cuda-windows-x64.zip",
+                    expected_bytes=len(zip_bytes),
+                    expected_sha256=zip_sha,
+                    is_runtime_zip=True,
+                ),
+                TrellisDownloadItem(
+                    label="birefnet.gguf",
+                    url="https://huggingface.co/ilintar/trellis2-gguf/resolve/main/q8/birefnet.gguf",
+                    dest_path=dest / "models" / "birefnet.gguf",
+                    expected_bytes=len(gguf_bytes),
+                    expected_sha256=gguf_sha,
+                    is_runtime_zip=False,
+                ),
+            ]
+
+            class _FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._bio = io.BytesIO(payload)
+                    self.status = 200
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._bio.read(n)
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_a: Any) -> bool:
+                    return False
+
+            class _FakeOpener:
+                def open(self, req: Any, timeout: float = 60) -> _FakeResp:
+                    u = req.full_url if hasattr(req, "full_url") else str(req)
+                    return _FakeResp(zip_bytes if u.endswith(".zip") else gguf_bytes)
+
+            with mock.patch("app.trellis_installer.resolve_trellis_download_plan", return_value=("v0.8.1", plan_items)), \
+                 mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+                ok_i, _ver, _msg = install_trellis_local("q8", "cuda", dest, lang="tr")
+            self.assertTrue(ok_i)
+
+            start_ps1 = dest / "start.ps1"
+            stop_ps1 = dest / "stop.ps1"
+            gen_py = dest / "generate.py"
+            self.assertTrue(start_ps1.is_file())
+            self.assertTrue(stop_ps1.is_file())
+            self.assertTrue(gen_py.is_file())
+
+            start_txt = start_ps1.read_text(encoding="utf-8")
+            self.assertIn("-UseBasicParsing", start_txt)
+            self.assertNotRegex(start_txt, r"Invoke-WebRequest(?![^\r\n]*-UseBasicParsing)")
+            gen_txt = gen_py.read_text(encoding="utf-8")
+            self.assertIn("/generate", gen_txt)
+            self.assertNotIn("stop.ps1", gen_txt)
+
+            # 2. Legacy broken start.ps1 (missing -UseBasicParsing) is auto-repaired idempotently
+            legacy_dir = base / "LegacyTrellis"
+            (legacy_dir / "runtime").mkdir(parents=True)
+            (legacy_dir / "runtime" / "trellis-server.exe").write_bytes(b"MZ")
+            legacy_ps1 = legacy_dir / "start.ps1"
+            legacy_ps1.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "try { if ((Invoke-WebRequest -Uri 'http://127.0.0.1:8790/health' -TimeoutSec 2).Content.Trim() -eq 'ok') { exit 0 } } catch {}\n"
+                "try { if ((Invoke-WebRequest -Uri 'http://127.0.0.1:8790/health' -TimeoutSec 2).Content.Trim() -eq 'ok') { exit 0 } } catch {}\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(repair_legacy_trellis_start_script(legacy_dir))
+            repaired_txt = legacy_ps1.read_text(encoding="utf-8")
+            self.assertEqual(repaired_txt.count("-UseBasicParsing"), 2)
+            self.assertNotRegex(repaired_txt, r"Invoke-WebRequest(?![^\r\n]*-UseBasicParsing)")
+            # Second call is a no-op (idempotent)
+            self.assertFalse(repair_legacy_trellis_start_script(legacy_dir))
+
+            # 3. Always-On TRELLIS rule syncs to enabled clients only, includes port/res/API/warnings, and cleans up on pause/disable
+            tr_tool = next(t for t in build_default_catalog() if t.id == "trellis")
+            tr_tool.in_workspace = True
+            tr_tool.installed = True
+            tr_tool.enabled = True
+            tr_tool.param_value = str(dest)
+            tr_tool.port = 8795
+            tr_tool.mode_index = 1  # 1024px
+            tr_tool.clients = {"AGY": True, "CDX": True, "CLD": False, "CUR": True}
+
+            sync_custom_skill_tools_on_disk([tr_tool], runtime_active=True, home_dir=home)
+            begin_tag, _end_tag = skill_rule_tags("trellis")
+            agy_md = home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR / "rules" / "AGENTS.md"
+            cdx_md = home / ".codex" / "AGENTS.md"
+            cld_md = home / ".claude" / "CLAUDE.md"
+            cur_mdc = home / ".cursor" / "rules" / "aiconomy-skill-trellis.mdc"
+
+            self.assertTrue(agy_md.is_file())
+            agy_txt = agy_md.read_text(encoding="utf-8")
+            self.assertIn(begin_tag, agy_txt)
+            self.assertIn("http://127.0.0.1:8795", agy_txt)
+            self.assertIn("1024", agy_txt)
+            self.assertIn(str(dest), agy_txt)
+            self.assertIn("/generate", agy_txt)
+            self.assertIn("-UseBasicParsing", agy_txt)
+            self.assertIn("stop.ps1", agy_txt)
+            self.assertTrue(cdx_md.is_file() and begin_tag in cdx_md.read_text(encoding="utf-8"))
+            self.assertFalse(cld_md.is_file())
+            self.assertTrue(cur_mdc.is_file() and begin_tag in cur_mdc.read_text(encoding="utf-8"))
+
+            # Stopping runtime removes TRELLIS rule cleanly across all clients
+            sync_custom_skill_tools_on_disk([tr_tool], runtime_active=False, home_dir=home)
+            self.assertFalse((home / ".gemini" / "config" / "plugins" / AGY_ACTIVE_SKILLS_PLUGIN_DIR).exists())
+            self.assertFalse(cur_mdc.exists())
+            if cdx_md.is_file():
+                self.assertNotIn(begin_tag, cdx_md.read_text(encoding="utf-8"))
+
+            # 4. enforce_tool_runtime_state auto-starts TRELLIS when enabled+allow_start, restarts on restart_if_running, stops on disabled
+            with mock.patch("app.processes.find_port_owner", return_value=(0, "")), \
+                 mock.patch("app.host_apps.subprocess.Popen") as m_popen:
+                note = enforce_tool_runtime_state(
+                    tr_tool, {}, allow_stop=False, allow_start=True, lang="tr"
+                )
+            self.assertIn("8795", note)
+            m_popen.assert_called_once()
+            cmd_used = m_popen.call_args.args[0]
+            self.assertIn("--port", cmd_used)
+            self.assertIn("8795", cmd_used)
+            self.assertIn("--res", cmd_used)
+            self.assertIn("1024", cmd_used)
+
+            # Restart kills old instance then starts with new resolution
+            tr_tool.mode_index = 0  # 512px
+            with mock.patch("app.processes.free_trellis_vram", return_value=(True, "stopped PID 1")) as m_free, \
+                 mock.patch("app.processes._wait_for_port_release"), \
+                 mock.patch("app.processes.find_port_owner", return_value=(0, "")), \
+                 mock.patch("app.host_apps.subprocess.Popen") as m_popen_r:
+                note_r = enforce_tool_runtime_state(
+                    tr_tool, {}, allow_stop=True, allow_start=True, restart_if_running=True, lang="en"
+                )
+            m_free.assert_called_once()
+            m_popen_r.assert_called_once()
+            self.assertIn("512", m_popen_r.call_args.args[0])
+            self.assertIn("8795", note_r)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

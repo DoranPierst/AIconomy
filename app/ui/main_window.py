@@ -817,7 +817,7 @@ class MainWindow(ToolsTabMixin, PluginsTabMixin, LogsTabMixin, ProfilesMixin, Tr
                 self._refresh_logs_tab()
                 self.runtime_ctrl.sync_live_environment_async(
                     target_tools=[tool],
-                    restart_running=(changed and tool.id in ("serena", "unity_mcp") and tool.enabled),
+                    restart_running=(changed and tool.id in ("serena", "unity_mcp", "trellis") and tool.enabled),
                 )
 
     def open_settings(self, initial_tab: int = 0, focus_key: str = "") -> None:

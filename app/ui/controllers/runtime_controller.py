@@ -267,7 +267,7 @@ class RuntimeController:
                     sync_custom_skill_tools_on_disk(tools_snap, lang=lang_snap, projects_map=proj_snap)
                     sync_mcp_json_clients(tools_snap, win.vault, proj_snap, lang=lang_snap)
                     if started_ports:
-                        wait_for_started_ports(started_ports, timeout=2.5)
+                        wait_for_started_ports(started_ports, timeout=6.0)
                     for t_obj in ws_snap:
                         if t_obj.enabled and t_obj.id in ("serena", "unity_mcp"):
                             tok_val = measure_tool_schema_tokens(t_obj, win.vault)
@@ -497,7 +497,7 @@ class RuntimeController:
                     extra_managed_keys=removed_keys,
                 )
                 if started_ports:
-                    wait_for_started_ports(started_ports, timeout=2.5)
+                    wait_for_started_ports(started_ports, timeout=6.0)
                 for t_http in restarted_http:
                     tok_val = measure_tool_schema_tokens(t_http, win.vault)
                     if isinstance(tok_val, int) and tok_val > 0:

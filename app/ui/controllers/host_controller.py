@@ -73,6 +73,8 @@ class HostController:
             win._save_state()
             win._refresh_table()
             win._refresh_plugins_tab(lazy=True)
+            if tool.enabled:
+                win.runtime_ctrl.sync_live_environment_async(target_tools=[tool])
         self.update_vram_visibility()
         return True
 
