@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.4] - 2027-01-01
+
+Adds required `BBMCP_TOKEN` DPAPI Vault support and plugin file guidance for Blockbench MCP, and fixes stdio E2E diagnostics so JSON-RPC error replies fail immediately instead of waiting 30 seconds for a timeout.
+
+- **Blockbench MCP Token & Plugin Guidance (`assets/catalog.json`, `assets/catalog.sha256`, `app/environment.py`, `app/diagnostics.py`):**
+  - Updated `blockbench_mcp` (catalog revision `168`) with `vault_key_name: "BBMCP_TOKEN"`, `vault_key_required: true`, `has_gear: true`, and EN/TR instructions showing where to load `blockbench_mcp.js` and copy `MCP Access Token`.
+  - Added `find_blockbench_mcp_plugin_js()` to locate the bundled `@anningui/blockbench-mcp/dist/blockbench_mcp.js` plugin path and display it in Diagnostics when port `39742` is unreachable or returns `401`.
+- **Fast-Fail Stdio JSON-RPC Error Reporting (`app/diagnostics.py`):**
+  - Updated `_run_stdio_handshake()` to stop reading as soon as a JSON-RPC `error` payload arrives on stdout, surfacing the real error message in under a second instead of masking it as a 30s handshake timeout.
+
 ## [1.11.3] - 2027-01-01
 
 Out-of-the-box TRELLIS.2 setup for fresh installs: PowerShell 5.1-safe helper scripts, automatic repair of hanging legacy `start.ps1` files, Always-On agent rules across AI clients, and automatic server startup and restart.

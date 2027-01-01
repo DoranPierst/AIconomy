@@ -1853,6 +1853,40 @@ def inspect_blender_readiness(*, appdata_dir: pathlib.Path | None = None) -> Ble
 # ---------------------------------------------------------------------------
 
 
+def find_blockbench_mcp_plugin_js(
+    home_dir: pathlib.Path | None = None,
+    appdata_dir: pathlib.Path | None = None,
+) -> str:
+    """Locate the bundled ``@anningui/blockbench-mcp`` desktop plugin JS file (``dist/blockbench_mcp.js``)."""
+    home = home_dir or pathlib.Path.home()
+    roaming = (
+        appdata_dir
+        if appdata_dir is not None
+        else pathlib.Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    )
+    local_app = (
+        home / "AppData" / "Local"
+        if home_dir is not None
+        else pathlib.Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    )
+    global_cand = roaming / "npm" / "node_modules" / "@anningui" / "blockbench-mcp" / "dist" / "blockbench_mcp.js"
+    if global_cand.is_file():
+        return str(global_cand)
+    for npx_root in (local_app / "npm-cache" / "_npx", home / ".npm" / "_npx"):
+        if not npx_root.is_dir():
+            continue
+        try:
+            for child in npx_root.iterdir():
+                if not child.is_dir():
+                    continue
+                cand = child / "node_modules" / "@anningui" / "blockbench-mcp" / "dist" / "blockbench_mcp.js"
+                if cand.is_file():
+                    return str(cand)
+        except OSError:
+            continue
+    return ""
+
+
 def detect_companion_app_exe(app_id: str, home_dir: pathlib.Path | None = None) -> str:
     """Detect whether a desktop engine/app companion (Godot, Blockbench, Unreal, Docker, Obsidian, FFmpeg, Figma) is installed."""
     home = home_dir or pathlib.Path.home()

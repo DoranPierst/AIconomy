@@ -337,7 +337,26 @@ def test_tool_connection_e2e(
             return False, -1, lbl, f"'{raw_bin}' is not on PATH."
         env = build_isolated_child_env(eff_env, allowed_secret_key=tool.vault_key_name)
 
-        return _run_stdio_handshake(cmd_bin, eff_args, env, t0, cfg_note, app_ver, lang=lang)
+        ok_s, ms_s, lbl_s, det_s = _run_stdio_handshake(cmd_bin, eff_args, env, t0, cfg_note, app_ver, lang=lang)
+        if not ok_s and tool.id == "blockbench_mcp" and any(
+            tok in det_s.lower() for tok in ("39742", "cannot reach blockbench", "401", "unauthorized")
+        ):
+            from .environment import find_blockbench_mcp_plugin_js
+
+            plugin_js = find_blockbench_mcp_plugin_js(home_dir=home)
+            hint = (
+                f"\nBlockbench eklentisini yükleyin: File -> Plugins -> Load Plugin from File -> {plugin_js} "
+                "(Tools -> MCP Server Status / Token'dan BBMCP_TOKEN kopyalayın)."
+                if is_tr
+                else f"\nLoad the Blockbench plugin: File -> Plugins -> Load Plugin from File -> {plugin_js} "
+                "(copy BBMCP_TOKEN from Tools -> MCP Server Status / Token)."
+            ) if plugin_js else (
+                "\nBlockbench'te blockbench_mcp.js eklentisinin açık ve BBMCP_TOKEN'ın eşleştiğini doğrulayın."
+                if is_tr
+                else "\nVerify the blockbench_mcp.js plugin is loaded in Blockbench and BBMCP_TOKEN matches."
+            )
+            det_s = f"{det_s}{hint}"
+        return ok_s, ms_s, lbl_s, det_s
 
     if tool.id == "blender_skills":
         plugin_dir = home / ".gemini" / "config" / "plugins" / "blender-skills"
@@ -787,7 +806,7 @@ def _run_stdio_handshake(
         if proc.stdout:
             for line in proc.stdout:
                 out_lines.append(line.strip())
-                if '"result"' in line or '"serverInfo"' in line:
+                if '"result"' in line or '"serverInfo"' in line or ('"jsonrpc"' in line and '"error"' in line):
                     break
 
     def _err_reader() -> None:
@@ -812,6 +831,29 @@ def _run_stdio_handshake(
         joined = "\n".join(out_lines)
         if '"result"' in joined or '"serverInfo"' in joined:
             return True, ms, f"stdio MCP Handshake OK ({ms}ms){cfg_note}", joined[:400]
+        rpc_err_msg = ""
+        for raw_ln in out_lines:
+            if '"error"' in raw_ln:
+                try:
+                    parsed_err = json.loads(raw_ln)
+                    err_obj = parsed_err.get("error") if isinstance(parsed_err, dict) else None
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        rpc_err_msg = str(err_obj["message"]).strip()
+                        break
+                    if err_obj is not None:
+                        rpc_err_msg = str(err_obj).strip()
+                        break
+                except Exception:
+                    rpc_err_msg = raw_ln[:300]
+                    break
+        if rpc_err_msg:
+            et.join(timeout=0.3)
+            err_txt = "\n".join(err_lines)[:300].strip()
+            lbl = (
+                f"MCP hata yanıtı ({ms}ms)" if is_tr else f"MCP error response ({ms}ms)"
+            )
+            det = f"{rpc_err_msg}\n{err_txt}".strip() if err_txt and err_txt not in rpc_err_msg else rpc_err_msg
+            return False, ms, lbl, det[:600]
         rc = proc.poll()
         if rc is None and not rt.is_alive():
             with contextlib.suppress(Exception):

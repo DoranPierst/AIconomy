@@ -1,5 +1,5 @@
 {
-  "version": "1.11.3",
+  "version": "1.11.4",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.11.3 release: adds out-of-the-box PowerShell 5.1-safe TRELLIS helper scripts (start.ps1 with -UseBasicParsing, stop.ps1, generate.py), auto-repairs legacy hanging start.ps1 scripts, writes Always-On TRELLIS agent rules across enabled AI clients, and auto-starts/restarts trellis-server.exe with configured port and resolution."
+  "changelog": "v1.11.4 release: adds BBMCP_TOKEN vault credential support and plugin path guidance for Blockbench Low-Poly 3D MCP (catalog rev 168), and fixes stdio MCP diagnostics to surface JSON-RPC error replies immediately instead of hanging until the 30s timeout."
 }

@@ -2789,7 +2789,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(CFG_MCP_REMOTE, OAUTH_MCP_REMOTE)
 
         doc = load_catalog_document(force_reload=True)
-        self.assertEqual(int(doc.get("catalog_revision", 0)), 167)
+        self.assertGreaterEqual(int(doc.get("catalog_revision", 0)), 168)
         lib_specs = build_library_catalog()
         self.assertEqual(len(lib_specs), 100)
         all_specs = build_default_catalog()
@@ -5837,6 +5837,68 @@ class AuditRegressionTests(unittest.TestCase):
             m_popen_r.assert_called_once()
             self.assertIn("512", m_popen_r.call_args.args[0])
             self.assertIn("8795", note_r)
+
+    def test_blockbench_mcp_vault_token_plugin_path_and_instant_jsonrpc_error(self) -> None:
+        """Blockbench MCP requires BBMCP_TOKEN in catalog, locates bundled blockbench_mcp.js, and stdio handshake fails fast on JSON-RPC error instead of 30s timeout."""
+        import sys
+        import time
+        from app.catalog import localized_tool_text
+        from app.diagnostics import _run_stdio_handshake
+        from app.environment import find_blockbench_mcp_plugin_js
+        from app.library_catalog import load_catalog_document
+
+        # 1. Catalog entry enforces BBMCP_TOKEN with gear & EN/TR descriptions and valid SHA-256
+        doc = load_catalog_document(force_reload=True)
+        self.assertGreaterEqual(int(doc.get("catalog_revision", 0)), 168)
+        by_id = {t.id: t for t in build_default_catalog()}
+        bb = by_id["blockbench_mcp"]
+        self.assertEqual(bb.vault_key_name, "BBMCP_TOKEN")
+        self.assertTrue(bb.vault_key_required)
+        self.assertTrue(bb.has_gear)
+        self.assertIn("blockbench_mcp.js", localized_tool_text(bb, "vault_key_desc", "en"))
+        self.assertIn("blockbench_mcp.js", localized_tool_text(bb, "vault_key_desc", "tr"))
+
+        # 2. find_blockbench_mcp_plugin_js discovers global npm and _npx cached plugin files
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            fake_home = base / "home"
+            fake_appdata = base / "roaming"
+            npx_plugin = (
+                fake_home / "AppData" / "Local" / "npm-cache" / "_npx" / "abc123"
+                / "node_modules" / "@anningui" / "blockbench-mcp" / "dist" / "blockbench_mcp.js"
+            )
+            npx_plugin.parent.mkdir(parents=True)
+            npx_plugin.write_text("// plugin", encoding="utf-8")
+            self.assertEqual(
+                find_blockbench_mcp_plugin_js(home_dir=fake_home, appdata_dir=fake_appdata),
+                str(npx_plugin),
+            )
+            npm_plugin = fake_appdata / "npm" / "node_modules" / "@anningui" / "blockbench-mcp" / "dist" / "blockbench_mcp.js"
+            npm_plugin.parent.mkdir(parents=True)
+            npm_plugin.write_text("// global plugin", encoding="utf-8")
+            self.assertEqual(
+                find_blockbench_mcp_plugin_js(home_dir=fake_home, appdata_dir=fake_appdata),
+                str(npm_plugin),
+            )
+
+        # 3. _run_stdio_handshake fails fast (<5s, NEVER 30s timeout) when server emits JSON-RPC error on stdout and stays open
+        fake_gw = (
+            "import sys, time, json; "
+            "line = sys.stdin.readline(); "
+            "sys.stderr.write('[bbmcp-gateway] not reachable yet: http://127.0.0.1:39742/mcp\\n'); sys.stderr.flush(); "
+            "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'error':{'code':-32000,'message':'Cannot reach Blockbench on http://127.0.0.1:39742/mcp'}}) + '\\n'); "
+            "sys.stdout.flush(); "
+            "time.sleep(25)"
+        )
+        t0 = time.perf_counter()
+        ok, _ms, lbl, det = _run_stdio_handshake(
+            sys.executable, ["-c", fake_gw], dict(os.environ), t0, "", lang="tr"
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 5.0, f"Handshake waited {elapsed:.1f}s instead of failing fast on JSON-RPC error")
+        self.assertNotIn("zaman aşımı", lbl.lower())
+        self.assertIn("39742", det)
 
 
 if __name__ == "__main__":

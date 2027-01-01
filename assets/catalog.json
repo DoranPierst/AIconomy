@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 167,
+  "catalog_revision": 168,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -2582,7 +2582,7 @@
       "fixed_location_label": "",
       "modes": [],
       "mode_index": 0,
-      "has_gear": false,
+      "has_gear": true,
       "gear_kind": "standard",
       "port": null,
       "health_url": null,
@@ -2591,9 +2591,9 @@
       "param_help": "",
       "param_arg_flag": "",
       "param_env_var": "",
-      "vault_key_name": "",
-      "vault_key_required": false,
-      "vault_key_desc": "",
+      "vault_key_name": "BBMCP_TOKEN",
+      "vault_key_required": true,
+      "vault_key_desc": "Blockbench MCP Access Token (In Blockbench: File -> Plugins -> Load Plugin from File -> blockbench_mcp.js, then copy from Tools -> MCP Server Status / Token)",
       "install_cmd": "npx -y @anningui/blockbench-mcp@1.0.3",
       "mcp_server_key": "blockbench",
       "mcp_command": "npx",
@@ -5068,7 +5068,8 @@
     "blockbench_mcp": {
       "summary": "Blockbench içinde low-poly, voxel ve piksel dokulu 3D modeller ile animasyonlar üretir.",
       "details": "Stilize retro/PSX/voxel oyun objeleri, piksel UV atlasları ve iskelet animasyonları hazırlamak için Blockbench'e bağlanır.",
-      "when_to_use": "Low-poly, voxel veya retro piksel dokulu 3D oyun varlıkları tasarlarken açın."
+      "when_to_use": "Low-poly, voxel veya retro piksel dokulu 3D oyun varlıkları tasarlarken açın.",
+      "vault_key_desc": "Blockbench MCP Erişim Anahtarı (Blockbench'te File -> Plugins -> Load Plugin from File -> blockbench_mcp.js yükleyin, ardından Tools -> MCP Server Status / Token'dan kopyalayın)"
     },
     "ffmpeg_media_mcp": {
       "summary": "Oyun seslerini (.ogg/.wav) ve video kliplerini yerelde dönüştürür, kırpar ve normalize eder.",
