@@ -6014,6 +6014,70 @@ class AuditRegressionTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_v1117_windowless_blockbench_reported_closed_and_updater_refreshes_asset_url(self) -> None:
+        """Windowless or helper-only Blockbench.exe processes must report Blockbench as closed (not 'Plugin inactive'), and apply_self_update re-queries GitHub release assets when cached exe_download_url is empty."""
+        from app.processes import scan_live_process_locations
+        from app.updater import UpdateCheckResult, apply_self_update
+
+        class _FakeProc:
+            def __init__(self, pid: int, name: str, exe: str, cmd: list[str]) -> None:
+                self.pid = pid
+                self.info = {"pid": pid, "name": name}
+                self._exe = exe
+                self._cmd = cmd
+
+            def exe(self) -> str:
+                return self._exe
+
+            def cmdline(self) -> list[str]:
+                return self._cmd
+
+        # 1. Windowless / helper-only Blockbench processes with :39742 closed MUST NOT set blockbench_open="1"
+        helper_proc = _FakeProc(201, "Blockbench.exe", r"C:\Apps\Blockbench.exe", [r"C:\Apps\Blockbench.exe", "--type=renderer"])
+        zombie_main = _FakeProc(200, "Blockbench.exe", r"C:\Apps\Blockbench.exe", [r"C:\Apps\Blockbench.exe"])
+        with mock.patch("app.processes.psutil.process_iter", return_value=[zombie_main, helper_proc]), \
+             mock.patch("app.processes.get_gui_window_titles", return_value={}), \
+             mock.patch("app.processes.socket.create_connection", side_effect=OSError("refused")):
+            live_closed = scan_live_process_locations(lang="tr")
+        self.assertNotIn("blockbench_open", live_closed)
+        self.assertNotIn("blockbench_mcp_ready", live_closed)
+
+        # Visible GUI Blockbench window with :39742 refused -> blockbench_open="1", blockbench_mcp_ready="0"
+        with mock.patch("app.processes.psutil.process_iter", return_value=[zombie_main, helper_proc]), \
+             mock.patch("app.processes.get_gui_window_titles", return_value={200: "Blockbench"}), \
+             mock.patch("app.processes.socket.create_connection", side_effect=OSError("refused")):
+            live_open_no_plug = scan_live_process_locations(lang="tr")
+        self.assertEqual(live_open_no_plug.get("blockbench_open"), "1")
+        self.assertEqual(live_open_no_plug.get("blockbench_mcp_ready"), "0")
+
+        # 2. apply_self_update re-queries release asset URL live when check_res had stale empty exe_download_url
+        stale_res = UpdateCheckResult(
+            ok=True,
+            has_update=True,
+            local_version="1.11.5",
+            remote_version="1.11.6",
+            changelog="test",
+            release_notes_url="https://github.com/DoranPierst/AIconomy/releases/tag/v1.11.6",
+            exe_download_url="",
+            repo_url="https://github.com/DoranPierst/AIconomy",
+            can_git_pull=False,
+            message="update",
+            exe_sha256="",
+        )
+        fresh_url = "https://github.com/DoranPierst/AIconomy/releases/download/v1.11.6/AIconomy.exe"
+        fresh_sha = "a" * 64
+        with mock.patch("sys.frozen", True, create=True), \
+             mock.patch(
+                 "app.updater._fetch_release_exe_metadata_api",
+                 return_value=("1.11.6", "", "", fresh_url, fresh_sha),
+             ) as m_meta, \
+             mock.patch("app.updater.check_directory_writable", return_value=(False, "readonly-stop-test")):
+            ok_u, _mode, msg_u = apply_self_update(stale_res, lang="tr")
+        m_meta.assert_called_once()
+        self.assertFalse(ok_u)
+        self.assertIn("yazma izni yok", msg_u)
+        self.assertNotIn("derlenmiş AIconomy.exe bulunamadı", msg_u)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

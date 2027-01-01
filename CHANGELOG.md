@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.7] - 2027-01-01
+
+Fixes closed or windowless `Blockbench.exe` helper processes falsely triggering the `Plugin inactive (:39742)` banner instead of `Blockbench closed`, and refreshes stale GitHub Release asset URLs live when applying an update.
+
+- **Accurate Blockbench Window Detection (`app/processes.py`):**
+  - Updated `scan_live_process_locations()` to ignore Electron `--type=` helper processes for `Blockbench.exe` and require an actual visible GUI window (via `get_gui_window_titles`, matching Blender/Unity) or an active `:39742` listener before marking Blockbench open.
+  - Prevents closed/exiting Blockbench instances from showing `Plugin inactive (:39742)` and opening Explorer for `blockbench_mcp.js` instead of showing `Launch Blockbench`.
+- **Live Release Asset Refresh in Self-Updater (`app/updater.py`):**
+  - Updated `apply_self_update()` to re-query GitHub Releases API live when a cached `UpdateCheckResult` has an empty `exe_download_url` (for example, when checked while CI was still compiling the new release), eliminating false `No compiled AIconomy.exe asset was found` errors.
+
 ## [1.11.6] - 2027-01-01
 
 Shows step-by-step token setup instructions directly inside Tool Settings, guards `BBMCP_TOKEN` against accidentally pasted file paths, stops overwriting the clipboard when revealing `blockbench_mcp.js`, and removes background `gh auth status` polling for disabled OAuth tools.

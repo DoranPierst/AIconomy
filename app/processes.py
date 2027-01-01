@@ -425,18 +425,10 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                 )
 
             elif nm == "blockbench.exe":
-                live["blockbench_open"] = "1"
-                live["blockbench"] = (
-                    f"Blockbench açık: {exe} (PID {pid})"
-                    if is_tr
-                    else f"Blockbench open: {exe} (PID {pid})"
-                )
-                if "blockbench_mcp_ready" not in live:
-                    try:
-                        with socket.create_connection(("127.0.0.1", 39742), timeout=0.15):
-                            live["blockbench_mcp_ready"] = "1"
-                    except OSError:
-                        live["blockbench_mcp_ready"] = "0"
+                if any(str(a).startswith("--type=") for a in cmdline):
+                    continue
+                pids_by_img.setdefault("Blockbench.exe", []).append(pid)
+                dcc_procs.append((pid, "blockbench", exe, cmdline))
 
             elif nm in ("unrealeditor.exe", "ue4editor.exe"):
                 live["unreal_open"] = "1"
@@ -523,6 +515,25 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                     f"Penceresiz asılı süreç: blender.exe (PID {pid})"
                     if is_tr
                     else f"Windowless stuck process: blender.exe (PID {pid})"
+                )
+
+        elif kind == "blockbench":
+            bb_port_ok = False
+            if "blockbench_mcp_ready" in live:
+                bb_port_ok = live["blockbench_mcp_ready"] == "1"
+            else:
+                try:
+                    with socket.create_connection(("127.0.0.1", 39742), timeout=0.15):
+                        bb_port_ok = True
+                except OSError:
+                    bb_port_ok = False
+            if w_title or bb_port_ok:
+                live["blockbench_open"] = "1"
+                live["blockbench_mcp_ready"] = "1" if bb_port_ok else "0"
+                live["blockbench"] = (
+                    f"Blockbench açık: {w_title or _exe} (PID {pid})"
+                    if is_tr
+                    else f"Blockbench open: {w_title or _exe} (PID {pid})"
                 )
 
     return live

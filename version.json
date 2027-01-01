@@ -1,5 +1,5 @@
 {
-  "version": "1.11.6",
+  "version": "1.11.7",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.11.6 release: displays step-by-step API key / token setup instructions directly inside Tool Settings (with a Blockbench plugin Explorer shortcut that does not overwrite the clipboard), rejects accidentally pasted .js paths in BBMCP_TOKEN (catalog rev 169), and stops disabled CLI OAuth tools from spawning background auth-status subprocesses every 60s."
+  "changelog": "v1.11.7 release: fixes closed/windowless Blockbench.exe helper processes falsely reporting 'Plugin inactive (:39742)' instead of 'Blockbench closed', and refreshes stale empty GitHub Release download URLs live inside apply_self_update()."
 }

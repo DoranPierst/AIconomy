@@ -582,8 +582,28 @@ def apply_self_update(
         )
         return False, "none", msg
 
-    if is_frozen and check_res.exe_download_url:
-        if not _is_trusted_download_url(check_res.exe_download_url):
+    exe_download_url = (check_res.exe_download_url or "").strip()
+    exe_sha256 = (check_res.exe_sha256 or "").strip()
+    if is_frozen and not exe_download_url and check_res.remote_version:
+        refresh_headers = {"User-Agent": f"AIconomy/{local_ver}", "Accept": "application/vnd.github+json"}
+        if github_token:
+            refresh_headers["Authorization"] = f"Bearer {github_token}"
+        tag_str = f"v{check_res.remote_version.lstrip('vV')}"
+        try:
+            _rv, _rb, _rh, fresh_url, fresh_sha = _fetch_release_exe_metadata_api(
+                OFFICIAL_OWNER,
+                OFFICIAL_REPO,
+                refresh_headers,
+                tag_name=tag_str,
+            )
+            if fresh_url:
+                exe_download_url = fresh_url
+                exe_sha256 = fresh_sha or exe_sha256
+        except Exception:
+            pass
+
+    if is_frozen and exe_download_url:
+        if not _is_trusted_download_url(exe_download_url):
             msg = (
                 "Güvenlik engeli: İndirme adresi resmi GitHub kaynağına ait değil."
                 if is_tr
@@ -608,7 +628,7 @@ def apply_self_update(
         if github_token:
             headers["Authorization"] = f"Bearer {github_token}"
 
-        expected_sha = _normalize_sha256_digest(check_res.exe_sha256)
+        expected_sha = _normalize_sha256_digest(exe_sha256)
         if not expected_sha and check_res.remote_version:
             tag_str = f"v{check_res.remote_version.lstrip('vV')}"
             try:
@@ -639,10 +659,10 @@ def apply_self_update(
 
         try:
             dl_headers = {"User-Agent": f"AIconomy/{local_ver}"}
-            req_host = (urllib.parse.urlparse(check_res.exe_download_url).hostname or "").lower()
+            req_host = (urllib.parse.urlparse(exe_download_url).hostname or "").lower()
             if github_token and req_host in ("github.com", "api.github.com"):
                 dl_headers["Authorization"] = f"Bearer {github_token}"
-            req = urllib.request.Request(check_res.exe_download_url, headers=dl_headers)
+            req = urllib.request.Request(exe_download_url, headers=dl_headers)
             dl_opener = urllib.request.build_opener(_SafeCrossOriginRedirectHandler)
             hasher = hashlib.sha256()
             with dl_opener.open(req, timeout=60) as resp:
