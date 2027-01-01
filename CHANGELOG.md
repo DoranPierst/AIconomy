@@ -2,6 +2,20 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.3] - 2027-01-01
+
+Out-of-the-box TRELLIS.2 setup for fresh installs: PowerShell 5.1-safe helper scripts, automatic repair of hanging legacy `start.ps1` files, Always-On agent rules across AI clients, and automatic server startup and restart.
+
+- **Fresh TRELLIS Helper Scripts & Legacy Repair (`app/trellis_installer.py`, `app/ui/dialogs/trellis_install.py`):**
+  - `install_trellis_local()` now writes `start.ps1` (using `Invoke-WebRequest -UseBasicParsing` so Windows PowerShell 5.1 headless shells do not hang on IE/MSHTML), `stop.ps1`, and a zero-dependency `generate.py` client configured to the tool's port and default resolution.
+  - Added `repair_legacy_trellis_start_script()` to patch pre-existing `start.ps1` files that call `Invoke-WebRequest` without `-UseBasicParsing`.
+- **Always-On TRELLIS Agent Rules (`app/mcp_config.py`):**
+  - Added `sync_trellis_rule_on_disk()` (called by `sync_custom_skill_tools_on_disk()`) to write a managed TRELLIS rule block into enabled AI clients (`AGY`, `CDX`, `CLD`, `CUR`) with the active `http://127.0.0.1:<port>` endpoint, install directory, resolution, direct `curl.exe /generate` command, PowerShell `-UseBasicParsing` requirement, and a rule against calling `start.ps1` or `stop.ps1`.
+  - Cleanly removes the rule block when tools stop or TRELLIS is disabled.
+- **Auto-Start & Settings Restart (`app/processes.py`, `app/ui/main_window.py`, `app/ui/controllers/runtime_controller.py`, `app/ui/controllers/host_controller.py`):**
+  - `enforce_tool_runtime_state()` now starts `trellis-server.exe` automatically when TRELLIS is enabled and running, and restarts it whenever port, resolution, or install path changes in Tool Settings.
+  - Raised `wait_for_started_ports()` timeout to `6.0s` (returns immediately once ports open) so cold GPU binds complete before health probing.
+
 ## [1.11.2] - 2026-12-30
 
 Truthful on-disk installation verification during Settings JSON import, interactive Yes/No download prompt for missing imported tools, and real Download & Install buttons on uninstalled Plugins tab cards.

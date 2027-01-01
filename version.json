@@ -1,5 +1,5 @@
 {
-  "version": "1.11.2",
+  "version": "1.11.3",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.11.2 release: verifies real on-disk installation status on Settings JSON import, prompts the user to download/install any missing tools (preserving their imported enabled state and active skills on completion), and replaces fake green 'Installed' badges on uninstalled workspace cards in the Plugins tab with an amber 'Not downloaded' badge and 1-click 'Download & Install' button."
+  "changelog": "v1.11.3 release: adds out-of-the-box PowerShell 5.1-safe TRELLIS helper scripts (start.ps1 with -UseBasicParsing, stop.ps1, generate.py), auto-repairs legacy hanging start.ps1 scripts, writes Always-On TRELLIS agent rules across enabled AI clients, and auto-starts/restarts trellis-server.exe with configured port and resolution."
 }
