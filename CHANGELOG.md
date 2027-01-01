@@ -2,6 +2,17 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.6] - 2027-01-01
+
+Shows step-by-step token setup instructions directly inside Tool Settings, guards `BBMCP_TOKEN` against accidentally pasted file paths, stops overwriting the clipboard when revealing `blockbench_mcp.js`, and removes background `gh auth status` polling for disabled OAuth tools.
+
+- **In-Dialog Setup Guides & `BBMCP_TOKEN` Paste Guard (`app/ui/dialogs/tool_settings.py`, `app/ui/dialogs/settings.py`, `app/ui/controllers/host_controller.py`, `assets/catalog.json`, `assets/catalog.sha256`):**
+  - Rendered `vault_key_desc` directly inside `ToolGearDialog` for all vault-key tools, plus an inline `Open Plugin File (blockbench_mcp.js)` button for `blockbench_mcp`.
+  - Updated `blockbench_mcp` EN/TR descriptions (catalog revision `169`) with numbered steps pointing to `File -> Preferences -> Settings -> General -> MCP Access Token`, and stopped `reveal_blockbench_plugin` from overwriting the user's clipboard with the `.js` path.
+  - Added `sanitize_and_validate_vault_key_value()` to strip accidental `Bearer ` prefixes and block saving a `.js` file path or URL into `BBMCP_TOKEN`.
+- **Zero Subprocess Churn for Disabled CLI OAuth Tools (`app/tokens.py`):**
+  - Disabled CLI-OAuth tools (`github_mcp`, `azure_mcp`, `gcloud_mcp`) now use zero-subprocess file hints during token-economy refreshes instead of spawning `gh auth status` every 60 seconds.
+
 ## [1.11.5] - 2027-01-01
 
 Auto-launches Blockbench minimized on Start Tools, probes live `:39742` MCP plugin readiness, and adds a 1-click Explorer shortcut to load `blockbench_mcp.js`.

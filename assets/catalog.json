@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_revision": 168,
+  "catalog_revision": 169,
   "tools": [
     {
       "id": "filesystem_mcp",
@@ -2569,7 +2569,7 @@
       "repo_url": "https://github.com/AnNingUI/blockbench-mcp-pro",
       "schema_tokens": 2100,
       "summary": "Builds low-poly, voxel, and pixel-textured 3D models and animations inside Blockbench.",
-      "details": "Connects AI agents to Blockbench for crafting stylized retro/PSX/voxel props, UV pixel atlases, and skeletal animations.",
+      "details": "Connects AI agents to Blockbench for crafting stylized retro/PSX/voxel props, UV pixel atlases, and skeletal animations. One-time setup: 1) Drag dist/blockbench_mcp.js onto Blockbench (click Always allow). 2) Copy the token from File -> Preferences -> Settings -> General -> MCP Access Token. 3) Paste it into BBMCP_TOKEN here.",
       "when_to_use": "Enable when creating low-poly, voxel, or retro pixel-art 3D game assets.",
       "clients": {
         "AGY": true,
@@ -2593,7 +2593,7 @@
       "param_env_var": "",
       "vault_key_name": "BBMCP_TOKEN",
       "vault_key_required": true,
-      "vault_key_desc": "Blockbench MCP Access Token (In Blockbench: File -> Plugins -> Load Plugin from File -> blockbench_mcp.js, then copy from Tools -> MCP Server Status / Token)",
+      "vault_key_desc": "1) Drag blockbench_mcp.js onto Blockbench (Always allow). 2) Open Blockbench: File -> Preferences -> Settings -> General -> MCP Access Token (Ctrl+A, Ctrl+C). 3) Paste only that token here (NOT the .js file path).",
       "install_cmd": "npx -y @anningui/blockbench-mcp@1.0.3",
       "mcp_server_key": "blockbench",
       "mcp_command": "npx",
@@ -5067,9 +5067,9 @@
     },
     "blockbench_mcp": {
       "summary": "Blockbench içinde low-poly, voxel ve piksel dokulu 3D modeller ile animasyonlar üretir.",
-      "details": "Stilize retro/PSX/voxel oyun objeleri, piksel UV atlasları ve iskelet animasyonları hazırlamak için Blockbench'e bağlanır.",
+      "details": "Stilize retro/PSX/voxel oyun objeleri, piksel UV atlasları ve iskelet animasyonları hazırlamak için Blockbench'e bağlanır. Tek seferlik kurulum: 1) blockbench_mcp.js dosyasını Blockbench penceresine sürükleyip Always allow onaylayın. 2) Blockbench'te File -> Preferences -> Settings -> General -> MCP Access Token içindeki anahtarı kopyalayın. 3) Buradaki BBMCP_TOKEN alanına yapıştırın.",
       "when_to_use": "Low-poly, voxel veya retro piksel dokulu 3D oyun varlıkları tasarlarken açın.",
-      "vault_key_desc": "Blockbench MCP Erişim Anahtarı (Blockbench'te File -> Plugins -> Load Plugin from File -> blockbench_mcp.js yükleyin, ardından Tools -> MCP Server Status / Token'dan kopyalayın)"
+      "vault_key_desc": "1) blockbench_mcp.js dosyasını Blockbench'e sürükleyin (Always allow). 2) Blockbench: File -> Preferences -> Settings -> General -> MCP Access Token kutusundan anahtarı kopyalayın (Ctrl+A, Ctrl+C). 3) Yalnızca o anahtarı buraya yapıştırın (.js dosya yolunu DEĞİL)."
     },
     "ffmpeg_media_mcp": {
       "summary": "Oyun seslerini (.ogg/.wav) ve video kliplerini yerelde dönüştürür, kırpar ve normalize eder.",

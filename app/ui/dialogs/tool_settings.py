@@ -225,13 +225,33 @@ class ToolGearDialog(QDialog):
         if tool.vault_key_name:
             v_card = QFrame()
             v_card.setObjectName("card")
-            v_lay = QHBoxLayout(v_card)
-            v_lay.setContentsMargins(12, 8, 12, 8)
+            v_outer = QVBoxLayout(v_card)
+            v_outer.setContentsMargins(12, 8, 12, 8)
+            v_outer.setSpacing(6)
+            v_lay = QHBoxLayout()
+            v_lay.setSpacing(8)
             self._key_status_lbl = QLabel()
             v_lay.addWidget(self._key_status_lbl, stretch=1)
             btn_set_key = QPushButton(tr(self.lang, "gear_set_key_btn"))
             btn_set_key.clicked.connect(self._open_api_keys)
             v_lay.addWidget(btn_set_key)
+            v_outer.addLayout(v_lay)
+            vk_desc = localized_tool_text(tool, "vault_key_desc", self.lang)
+            if vk_desc:
+                vk_guide = QLabel(vk_desc)
+                vk_guide.setWordWrap(True)
+                vk_guide.setStyleSheet("color:#94a3b8; font-size:11px;")
+                v_outer.addWidget(vk_guide)
+            if tool.id == "blockbench_mcp":
+                btn_bb_plug = QPushButton(
+                    "Eklenti Dosyasını Aç (blockbench_mcp.js)"
+                    if self.lang == "tr"
+                    else "Open Plugin File (blockbench_mcp.js)"
+                )
+                btn_bb_plug.clicked.connect(
+                    lambda: self.main_win.host_ctrl.handle_host_dep_action({"action": "reveal_blockbench_plugin"})
+                )
+                v_outer.addWidget(btn_bb_plug, alignment=Qt.AlignmentFlag.AlignLeft)
             lay.addWidget(v_card)
             self._vault_card = v_card
             self._refresh_key_status()

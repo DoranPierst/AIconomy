@@ -50,6 +50,43 @@ if TYPE_CHECKING:
     from ..main_window import MainWindow
 
 
+def sanitize_and_validate_vault_key_value(
+    key_name: str,
+    raw_value: str,
+    lang: str = "en",
+) -> tuple[bool, str, str]:
+    """Normalize accidental prefixes (e.g. 'Bearer ') and reject obvious non-token pastes such as file paths."""
+    val = (raw_value or "").strip()
+    if not val:
+        return True, "", ""
+    is_tr = lang == "tr"
+    if key_name == "BBMCP_TOKEN":
+        for pref in ("Authorization:", "Bearer ", "Access token:", "BBMCP_TOKEN="):
+            if val.lower().startswith(pref.lower()):
+                val = val[len(pref) :].strip().strip('"').strip("'")
+        low = val.lower()
+        looks_like_path = (
+            low.endswith(".js")
+            or "\\" in val
+            or "/" in val
+            or low.startswith("http://")
+            or low.startswith("https://")
+            or (len(val) >= 2 and val[1] == ":" and val[0].isalpha())
+        )
+        if looks_like_path:
+            err = (
+                "BBMCP_TOKEN alanına blockbench_mcp.js dosya yolu veya URL yapıştırıldı. "
+                "Blockbench'te File -> Preferences -> Settings -> General -> MCP Access Token "
+                "kutusundaki rastgele anahtarı kopyalayıp yapıştırın."
+                if is_tr
+                else "You pasted a file path or URL instead of the Blockbench token. "
+                "In Blockbench open File -> Preferences -> Settings -> General -> MCP Access Token, "
+                "copy that random token, and paste it here."
+            )
+            return False, val, err
+    return True, val, ""
+
+
 class SettingsDialog(QDialog):
     """Application settings hosting General, API Keys, Projects, and Backup/Config controls."""
 
@@ -469,7 +506,8 @@ class SettingsDialog(QDialog):
             info = QLabel(
                 f"<b>{key_name}</b><br><span style='color:#94a3b8; font-size:11px;'>{desc_txt}</span>"
             )
-            info.setFixedWidth(250)
+            info.setMinimumWidth(270)
+            info.setMaximumWidth(340)
             info.setWordWrap(True)
             r.addWidget(info)
 
@@ -642,7 +680,13 @@ class SettingsDialog(QDialog):
         if self.main_win.vault.is_locked():
             if not self._prompt_unlock_pin():
                 return
-        val = self.vault_inputs[key_name].text().strip()
+        raw_val = self.vault_inputs[key_name].text().strip()
+        ok_v, val, err_v = sanitize_and_validate_vault_key_value(key_name, raw_val, lang=self.lang)
+        if not ok_v:
+            QMessageBox.warning(self, key_name, err_v)
+            return
+        if val != raw_val:
+            self.vault_inputs[key_name].setText(val)
         self.main_win.vault.set_secret(key_name, val)
         if val:
             msg = tr(self.lang, "msg_key_saved", key=key_name)

@@ -1,5 +1,5 @@
 {
-  "version": "1.11.5",
+  "version": "1.11.6",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.11.5 release: auto-launches Blockbench minimized when Start Tools runs with Blockbench MCP enabled, protects Blockbench.exe from accidental termination, probes live port 39742 plugin readiness, and adds a 1-click banner to reveal blockbench_mcp.js in Explorer with path copied."
+  "changelog": "v1.11.6 release: displays step-by-step API key / token setup instructions directly inside Tool Settings (with a Blockbench plugin Explorer shortcut that does not overwrite the clipboard), rejects accidentally pasted .js paths in BBMCP_TOKEN (catalog rev 169), and stops disabled CLI OAuth tools from spawning background auth-status subprocesses every 60s."
 }

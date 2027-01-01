@@ -16,7 +16,7 @@ from .catalog import (
     BLENDER_SKILLS_94,
     ToolSpec,
 )
-from .oauth import check_cli_oauth_ready, get_oauth_spec, supports_oauth
+from .oauth import _fast_cli_oauth_file_hint, check_cli_oauth_ready, get_oauth_spec, supports_oauth
 from .security import (
     NTFS_RACY_WINDOW_NS,
     is_racy_stat_ns,
@@ -382,12 +382,17 @@ def compute_token_breakdown(
             and t.vault_key_name
             and t.vault_key_name in locked_keys
         )
-        has_missing_oauth = bool(
-            is_oauth
-            and ospec is not None
-            and ospec.kind == "cli_login"
-            and not check_cli_oauth_ready(t.id, home_dir=home_dir, ui_nonblocking=_is_ui_main_thread())
-        )
+        if is_oauth and ospec is not None and ospec.kind == "cli_login":
+            if t.enabled:
+                has_missing_oauth = not check_cli_oauth_ready(
+                    t.id, home_dir=home_dir, ui_nonblocking=_is_ui_main_thread()
+                )
+            else:
+                has_missing_oauth = not _fast_cli_oauth_file_hint(
+                    ospec.cli_binary, home_dir or pathlib.Path.home(), explicit_home=home_dir is not None
+                )
+        else:
+            has_missing_oauth = False
         has_missing_key = bool(
             not has_locked_vault
             and (

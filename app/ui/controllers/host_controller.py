@@ -617,15 +617,11 @@ class HostController:
             return
         if action == "reveal_blockbench_plugin":
             import subprocess
-            from PySide6.QtWidgets import QApplication
             from ...environment import find_blockbench_mcp_plugin_js
             from ...host_apps import clean_desktop_launch_env
 
             plug_path = str(dep_info.get("plugin_path") or "") or find_blockbench_mcp_plugin_js()
             if plug_path and pathlib.Path(plug_path).is_file():
-                cb = QApplication.clipboard()
-                if cb is not None:
-                    cb.setText(plug_path)
                 if os.name == "nt":
                     subprocess.Popen(
                         ["explorer.exe", f"/select,{plug_path}"],
@@ -633,9 +629,11 @@ class HostController:
                         close_fds=True,
                     )
                 msg_bb = (
-                    f"blockbench_mcp.js seçili açıldı ve yol kopyalandı: {plug_path} — Blockbench penceresine sürükleyin."
+                    "1) Açılan blockbench_mcp.js dosyasını Blockbench penceresine sürükleyin (Always allow). "
+                    "2) Blockbench -> File -> Preferences -> Settings -> General -> MCP Access Token'ı kopyalayıp BBMCP_TOKEN'a yapıştırın."
                     if lang_snap == "tr"
-                    else f"Opened blockbench_mcp.js in Explorer and copied path: {plug_path} — drag onto Blockbench."
+                    else "1) Drag blockbench_mcp.js onto Blockbench (Always allow). "
+                    "2) Copy the token from Blockbench -> File -> Preferences -> Settings -> General -> MCP Access Token and paste into BBMCP_TOKEN."
                 )
             else:
                 msg_bb = (

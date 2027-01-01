@@ -5954,6 +5954,66 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(st_rd, "ok")
             self.assertEqual(get_missing_host_dependencies([bb], live_ready, {}, lang="tr"), [])
 
+    def test_v1116_gear_vault_guide_bbmcp_token_guard_and_disabled_oauth_no_churn(self) -> None:
+        """ToolGearDialog renders vault_key_desc, SettingsDialog blocks pasted .js paths in BBMCP_TOKEN (and strips Bearer prefix), and disabled OAuth tools do not trigger gh auth status churn."""
+        from PySide6.QtWidgets import QApplication, QLabel
+        from app.catalog import localized_tool_text
+        from app.library_catalog import load_catalog_document
+        from app.ui.dialogs.settings import sanitize_and_validate_vault_key_value
+        from app.ui.dialogs.tool_settings import ToolGearDialog
+        from app.ui.main_window import MainWindow
+
+        doc = load_catalog_document(force_reload=True)
+        self.assertGreaterEqual(int(doc.get("catalog_revision", 0)), 169)
+
+        # 1. BBMCP_TOKEN validator blocks accidentally pasted blockbench_mcp.js file path and strips 'Bearer ' prefix
+        ok_p, _v_p, err_p = sanitize_and_validate_vault_key_value(
+            "BBMCP_TOKEN",
+            r"C:\Users\AnilC\AppData\Roaming\npm\node_modules\@anningui\blockbench-mcp\dist\blockbench_mcp.js",
+            lang="tr",
+        )
+        self.assertFalse(ok_p)
+        self.assertIn("MCP Access Token", err_p)
+
+        ok_b, v_b, err_b = sanitize_and_validate_vault_key_value("BBMCP_TOKEN", "Bearer abcdef1234567890", lang="en")
+        self.assertTrue(ok_b)
+        self.assertEqual(v_b, "abcdef1234567890")
+        self.assertEqual(err_b, "")
+
+        # 2. ToolGearDialog displays vault_key_desc right inside the gear card + disabled OAuth tool causes zero probes
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            win = MainWindow(data_dir=pathlib.Path(td) / "d", sync_live_environment=False)
+            try:
+                bb = next(t for t in win.tools if t.id == "blockbench_mcp")
+                bb.in_workspace = True
+                bb.enabled = True
+                desc_tr = localized_tool_text(bb, "vault_key_desc", "tr")
+                self.assertIn("Preferences", desc_tr)
+                self.assertIn("MCP Access Token", desc_tr)
+
+                dlg = ToolGearDialog(win, bb, "Global")
+                try:
+                    lbls = " ".join(lbl.text() for lbl in dlg.findChildren(QLabel))
+                    self.assertIn("MCP Access Token", lbls)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+
+                # Disabled github_mcp (oauth) must NOT spawn gh auth status via check_cli_oauth_ready during token economy scan
+                gh = next(t for t in win.tools if t.id == "github_mcp")
+                gh.in_workspace = True
+                gh.enabled = False
+                gh.auth_mode = "oauth"
+                with mock.patch("app.tokens.check_cli_oauth_ready") as m_oauth:
+                    win._calculate_token_economy()
+                m_oauth.assert_not_called()
+            finally:
+                win.force_quit = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
