@@ -5900,6 +5900,60 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("zaman aşımı", lbl.lower())
         self.assertIn("39742", det)
 
+    def test_blockbench_auto_launch_protected_and_39742_plugin_probe(self) -> None:
+        """Blockbench MCP auto-launches Blockbench minimized on Start Tools, protects Blockbench.exe from kill, and surfaces :39742 plugin banner when plugin is inactive."""
+        from app.host_apps import get_missing_host_dependencies
+        from app.processes import PROTECTED_EXES, enforce_tool_runtime_state, probe_tool_health
+
+        self.assertIn("blockbench.exe", PROTECTED_EXES)
+
+        by_id = {t.id: t for t in build_default_catalog()}
+        bb = by_id["blockbench_mcp"]
+        bb.in_workspace = True
+        bb.installed = True
+        bb.enabled = True
+
+        # 1. Start Tools auto-launches Blockbench minimized when installed and not already running
+        with mock.patch("app.processes.psutil.process_iter", return_value=[]), \
+             mock.patch("app.environment.detect_companion_app_exe", return_value=r"C:\Apps\Blockbench.exe"), \
+             mock.patch("app.host_apps.launch_host_app_for_tool", return_value=(True, "Launched Blockbench")) as m_launch:
+            note = enforce_tool_runtime_state(bb, {}, allow_stop=False, allow_start=True, lang="tr")
+        m_launch.assert_called_once()
+        self.assertEqual(m_launch.call_args.args[0], "blockbench")
+        self.assertIn("Blockbench", note)
+
+        # 2. Already running Blockbench is NOT launched twice
+        fake_proc = mock.MagicMock()
+        fake_proc.info = {"name": "Blockbench.exe"}
+        with mock.patch("app.processes.psutil.process_iter", return_value=[fake_proc]), \
+             mock.patch("app.environment.detect_companion_app_exe", return_value=r"C:\Apps\Blockbench.exe"), \
+             mock.patch("app.host_apps.launch_host_app_for_tool") as m_launch2:
+            note2 = enforce_tool_runtime_state(bb, {}, allow_stop=False, allow_start=True, lang="en")
+        m_launch2.assert_not_called()
+        self.assertEqual(note2, "")
+
+        # 3. Open Blockbench with :39742 plugin inactive -> warn + 1-click reveal_blockbench_plugin banner
+        with mock.patch("app.environment.detect_companion_app_exe", return_value=r"C:\Apps\Blockbench.exe"), \
+             mock.patch("app.diagnostics.inspect_stdio_package_integrity", return_value=(True, "")), \
+             mock.patch("app.processes.resolve_executable_no_cwd", return_value=r"C:\node\npx.cmd"), \
+             mock.patch("app.environment.find_blockbench_mcp_plugin_js", return_value=r"C:\npm\blockbench_mcp.js"):
+            live_no_plug = {"blockbench_open": "1", "blockbench_mcp_ready": "0"}
+            ok_np, st_np, lbl_np, _ms, det_np, _loc = probe_tool_health(bb, 0, {}, live_no_plug, lang="tr", runtime_active=True)
+            self.assertFalse(ok_np)
+            self.assertEqual(st_np, "warn")
+            self.assertIn("39742", lbl_np)
+            self.assertIn("blockbench_mcp.js", det_np)
+            deps = get_missing_host_dependencies([bb], live_no_plug, {}, lang="tr")
+            self.assertEqual([(d["host"], d["action"]) for d in deps], [("blockbench", "reveal_blockbench_plugin")])
+            self.assertEqual(deps[0].get("plugin_path"), r"C:\npm\blockbench_mcp.js")
+
+            # Once :39742 plugin is listening -> green OK and zero banners
+            live_ready = {"blockbench_open": "1", "blockbench_mcp_ready": "1"}
+            ok_rd, st_rd, *_ = probe_tool_health(bb, 0, {}, live_ready, lang="tr", runtime_active=True)
+            self.assertTrue(ok_rd)
+            self.assertEqual(st_rd, "ok")
+            self.assertEqual(get_missing_host_dependencies([bb], live_ready, {}, lang="tr"), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,5 +1,5 @@
 {
-  "version": "1.11.4",
+  "version": "1.11.5",
   "update_repo": "https://github.com/DoranPierst/AIconomy",
-  "changelog": "v1.11.4 release: adds BBMCP_TOKEN vault credential support and plugin path guidance for Blockbench Low-Poly 3D MCP (catalog rev 168), and fixes stdio MCP diagnostics to surface JSON-RPC error replies immediately instead of hanging until the 30s timeout."
+  "changelog": "v1.11.5 release: auto-launches Blockbench minimized when Start Tools runs with Blockbench MCP enabled, protects Blockbench.exe from accidental termination, probes live port 39742 plugin readiness, and adds a 1-click banner to reveal blockbench_mcp.js in Explorer with path copied."
 }

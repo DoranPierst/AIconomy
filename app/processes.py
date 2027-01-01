@@ -25,6 +25,7 @@ from .storage import _atomic_write_text
 PROTECTED_EXES = {
     "unity.exe",
     "blender.exe",
+    "blockbench.exe",
     "code.exe",
     "antigravity.exe",
     "cursor.exe",
@@ -430,6 +431,12 @@ def scan_live_process_locations(lang: str = "en") -> dict[str, str]:
                     if is_tr
                     else f"Blockbench open: {exe} (PID {pid})"
                 )
+                if "blockbench_mcp_ready" not in live:
+                    try:
+                        with socket.create_connection(("127.0.0.1", 39742), timeout=0.15):
+                            live["blockbench_mcp_ready"] = "1"
+                    except OSError:
+                        live["blockbench_mcp_ready"] = "0"
 
             elif nm in ("unrealeditor.exe", "ue4editor.exe"):
                 live["unreal_open"] = "1"
@@ -1023,6 +1030,27 @@ def enforce_tool_runtime_state(
             )
             if ok_l:
                 return f" (TRELLIS :{port} {'başlatıldı' if is_tr else 'started'})"
+        return ""
+
+    if tool.id == "blockbench_mcp":
+        if not tool.enabled or not allow_start:
+            return ""
+        bb_running = False
+        try:
+            for p in psutil.process_iter(["name"]):
+                if (p.info.get("name") or "").lower() == "blockbench.exe":
+                    bb_running = True
+                    break
+        except Exception:
+            bb_running = False
+        if not bb_running:
+            from .environment import detect_companion_app_exe
+            from .host_apps import launch_host_app_for_tool
+
+            if detect_companion_app_exe("blockbench"):
+                ok_bb, _msg_bb = launch_host_app_for_tool("blockbench", projects_map, lang=lang)
+                if ok_bb:
+                    return f" (Blockbench {'başlatıldı' if is_tr else 'started'})"
         return ""
 
     if tool.id == "unity_mcp":
@@ -1775,5 +1803,19 @@ def probe_tool_health(
                 else f"{comp_label} must be running for {tool.name} to connect."
             )
             return False, "idle", tr(lang, "st_app_closed", app=comp_label), -1, closed_app, loc_detail
+        if tool.id == "blockbench_mcp" and live_map.get("blockbench_mcp_ready") == "0":
+            from .environment import find_blockbench_mcp_plugin_js
+
+            plug_js = find_blockbench_mcp_plugin_js()
+            plug_hint = f" ({plug_js})" if plug_js else ""
+            plug_lbl = "Eklenti kapalı (:39742)" if lang == "tr" else "Plugin inactive (:39742)"
+            plug_det = (
+                f"Blockbench açık ama blockbench_mcp.js eklentisi :39742 portunda dinlemiyor{plug_hint}. "
+                "Blockbench penceresine sürükleyip 'Always allow' onaylayın, sonra Tools -> MCP Server Status / Token'dan BBMCP_TOKEN kopyalayın."
+                if lang == "tr"
+                else f"Blockbench is running, but the blockbench_mcp.js plugin is not listening on :39742{plug_hint}. "
+                "Drag it onto Blockbench (Always allow), then copy BBMCP_TOKEN from Tools -> MCP Server Status / Token."
+            )
+            return False, "warn", plug_lbl, -1, plug_det, loc_detail
 
     return True, "ok", tr(lang, "st_ready"), 2, tool.mcp_command or tool.install_cmd or "stdio", loc_detail

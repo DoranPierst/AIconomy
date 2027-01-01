@@ -2,6 +2,16 @@
 
 All notable changes to **AIconomy** are documented in this file.
 
+## [1.11.5] - 2027-01-01
+
+Auto-launches Blockbench minimized on Start Tools, probes live `:39742` MCP plugin readiness, and adds a 1-click Explorer shortcut to load `blockbench_mcp.js`.
+
+- **Blockbench Auto-Launch & Protection (`app/processes.py`):**
+  - `enforce_tool_runtime_state()` now starts `Blockbench.exe` minimized (`SW_SHOWMINNOACTIVE`) whenever `blockbench_mcp` is enabled and tools start, while protecting `blockbench.exe` in `PROTECTED_EXES` so unsaved models are never closed on stop.
+- **Live `:39742` Plugin Readiness & 1-Click Plugin Reveal (`app/processes.py`, `app/host_apps.py`, `app/ui/controllers/host_controller.py`):**
+  - `scan_live_process_locations()` checks loopback port `39742` when Blockbench is running and reports `Plugin inactive (:39742)` instead of a false green `Ready` badge when the plugin is not loaded yet.
+  - Added a 1-click `Open Plugin File (blockbench_mcp.js)` banner action that opens Explorer with `blockbench_mcp.js` selected and copies its path to the clipboard so users can drag it onto Blockbench once; future launches start the MCP server automatically.
+
 ## [1.11.4] - 2027-01-01
 
 Adds required `BBMCP_TOKEN` DPAPI Vault support and plugin file guidance for Blockbench MCP, and fixes stdio E2E diagnostics so JSON-RPC error replies fail immediately instead of waiting 30 seconds for a timeout.

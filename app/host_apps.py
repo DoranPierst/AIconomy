@@ -515,6 +515,26 @@ def get_missing_host_dependencies(
                     "scope": ct.project_scope,
                 }
             )
+        elif cid == "blockbench" and live_map.get("blockbench_mcp_ready") == "0":
+            from .environment import find_blockbench_mcp_plugin_js
+
+            plug_path = find_blockbench_mcp_plugin_js()
+            missing.append(
+                {
+                    "action": "reveal_blockbench_plugin",
+                    "host": "blockbench",
+                    "plugin_path": plug_path,
+                    "title": "Blockbench MCP eklentisi kapalı (:39742)" if is_tr else "Blockbench MCP plugin inactive (:39742)",
+                    "detail": (
+                        "Blockbench açık ama blockbench_mcp.js eklentisi :39742 portunda dinlemiyor. Dosyayı açıp Blockbench penceresine sürükleyin (Always allow) ve BBMCP_TOKEN'ı kasaya girin; sonraki açılışlarda otomatik başlar."
+                        if is_tr
+                        else "Blockbench is open, but blockbench_mcp.js is not listening on :39742. Open the plugin file, drag it onto Blockbench (Always allow), and save BBMCP_TOKEN once; future launches connect automatically."
+                    ),
+                    "btn_label": "Eklenti Dosyasını Aç (blockbench_mcp.js)" if is_tr else "Open Plugin File (blockbench_mcp.js)",
+                    "headless": False,
+                    "scope": ct.project_scope,
+                }
+            )
 
     return missing
 

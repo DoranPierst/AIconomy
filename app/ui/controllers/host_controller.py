@@ -615,6 +615,38 @@ class HostController:
                 lambda p=u_port: enable_unity_mcp_auto_start(port=p, lang=lang_snap),
             )
             return
+        if action == "reveal_blockbench_plugin":
+            import subprocess
+            from PySide6.QtWidgets import QApplication
+            from ...environment import find_blockbench_mcp_plugin_js
+            from ...host_apps import clean_desktop_launch_env
+
+            plug_path = str(dep_info.get("plugin_path") or "") or find_blockbench_mcp_plugin_js()
+            if plug_path and pathlib.Path(plug_path).is_file():
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(plug_path)
+                if os.name == "nt":
+                    subprocess.Popen(
+                        ["explorer.exe", f"/select,{plug_path}"],
+                        env=clean_desktop_launch_env(),
+                        close_fds=True,
+                    )
+                msg_bb = (
+                    f"blockbench_mcp.js seçili açıldı ve yol kopyalandı: {plug_path} — Blockbench penceresine sürükleyin."
+                    if lang_snap == "tr"
+                    else f"Opened blockbench_mcp.js in Explorer and copied path: {plug_path} — drag onto Blockbench."
+                )
+            else:
+                msg_bb = (
+                    "blockbench_mcp.js henüz indirilmemiş. Önce Eklentiler sekmesinden Blockbench Low-Poly 3D MCP paketini kurun."
+                    if lang_snap == "tr"
+                    else "blockbench_mcp.js is not downloaded yet. Install Blockbench Low-Poly 3D MCP from the Plugins tab first."
+                )
+            win.logs.add("INFO", tr(win.lang, "log_src_host"), msg_bb)
+            win.set_status(msg_bb)
+            win._refresh_logs_tab()
+            return
 
         tr_tool = next((t for t in win.tools if t.id == "trellis"), None)
         bm_tool = next((t for t in win.tools if t.id == "blender_mcp"), None)
